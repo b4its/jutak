@@ -27,7 +27,8 @@
 		| 'chevron-right'
 		| 'plus'
 		| 'sun'
-		| 'moon';
+		| 'moon'
+		| 'send';
 
 	interface Props {
 		name: IconName;
@@ -152,5 +153,8 @@
 		<path d="m19.07 4.93-1.41 1.41" />
 	{:else if name === 'moon'}
 		<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+	{:else if name === 'send'}
+		<path d="m22 2-7 20-4-9-9-4Z" />
+		<path d="M22 2 11 13" />
 	{/if}
 </svg>

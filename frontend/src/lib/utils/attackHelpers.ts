@@ -1,3 +1,5 @@
+export type AttackSessionMode = 'editor' | 'uploader';
+
 export type EditorMode = 'source' | 'split' | 'rich';
 
 export type FormatKind =
@@ -14,6 +16,13 @@ export interface FormatInfo {
 	label: string;
 }
 
+export interface AttachedFileAnalysis extends HtmlAnalysis {
+	formatLabel: string;
+	isBinaryLikely: boolean;
+	lineCount: number;
+	inspected: boolean;
+}
+
 export interface AttachedFileItem {
 	id: string;
 	file: File;
@@ -23,6 +32,31 @@ export interface AttachedFileItem {
 	extension: string;
 	sha256: string;
 	addedAt: string;
+	analysis: AttachedFileAnalysis;
+}
+
+export interface UploaderAggregateAnalysis {
+	fileCount: number;
+	totalBytes: number;
+	textFileCount: number;
+	binaryFileCount: number;
+	htmlFileCount: number;
+	tagCount: number;
+	scriptCount: number;
+	styleCount: number;
+	formCount: number;
+	iframeCount: number;
+	uniqueTags: string[];
+	extensions: string[];
+}
+
+export interface SessionSubmissionReceipt {
+	id: string;
+	session: AttackSessionMode;
+	target: string;
+	summary: string;
+	digest: string;
+	submittedAt: string;
 }
 
 export interface HtmlAnalysis {
@@ -228,6 +262,123 @@ export async function readFileAsTextSmart(
 	return {
 		text: decoder.decode(bytes),
 		isBinaryLikely
+	};
+}
+
+export async function inspectUploadedFile(file: File): Promise<AttachedFileAnalysis> {
+	const maxInspectBytes = 2 * 1024 * 1024;
+	const textCandidate = isLikelyTextExtension(file.name, file.type);
+
+	if (file.size > maxInspectBytes && !textCandidate) {
+		return {
+			isFullDoc: false,
+			tagCount: 0,
+			scriptCount: 0,
+			styleCount: 0,
+			formCount: 0,
+			iframeCount: 0,
+			uniqueTags: [],
+			formatLabel: 'LARGE BINARY',
+			isBinaryLikely: true,
+			lineCount: 0,
+			inspected: false
+		};
+	}
+
+	try {
+		const { text, isBinaryLikely } = await readFileAsTextSmart(file);
+		if (isBinaryLikely) {
+			return {
+				isFullDoc: false,
+				tagCount: 0,
+				scriptCount: 0,
+				styleCount: 0,
+				formCount: 0,
+				iframeCount: 0,
+				uniqueTags: [],
+				formatLabel: 'BINARY',
+				isBinaryLikely: true,
+				lineCount: 0,
+				inspected: true
+			};
+		}
+		const fmt = detectContentFormat(text, getFileExtension(file.name).toLowerCase());
+		const html = analyzeHtmlDocument(text);
+		return {
+			...html,
+			formatLabel: fmt.label,
+			isBinaryLikely: false,
+			lineCount: text === '' ? 0 : text.split('\n').length,
+			inspected: true
+		};
+	} catch {
+		return {
+			isFullDoc: false,
+			tagCount: 0,
+			scriptCount: 0,
+			styleCount: 0,
+			formCount: 0,
+			iframeCount: 0,
+			uniqueTags: [],
+			formatLabel: 'UNREADABLE',
+			isBinaryLikely: true,
+			lineCount: 0,
+			inspected: false
+		};
+	}
+}
+
+export function aggregateUploaderAnalysis(files: AttachedFileItem[]): UploaderAggregateAnalysis {
+	const tagSet = new Set<string>();
+	const extSet = new Set<string>();
+	let totalBytes = 0;
+	let textFileCount = 0;
+	let binaryFileCount = 0;
+	let htmlFileCount = 0;
+	let tagCount = 0;
+	let scriptCount = 0;
+	let styleCount = 0;
+	let formCount = 0;
+	let iframeCount = 0;
+
+	for (const item of files) {
+		totalBytes += item.size;
+		extSet.add(item.extension);
+
+		if (item.analysis.isBinaryLikely) {
+			binaryFileCount++;
+		} else {
+			textFileCount++;
+		}
+
+		if (item.analysis.tagCount > 0) {
+			htmlFileCount++;
+		}
+
+		tagCount += item.analysis.tagCount;
+		scriptCount += item.analysis.scriptCount;
+		styleCount += item.analysis.styleCount;
+		formCount += item.analysis.formCount;
+		iframeCount += item.analysis.iframeCount;
+
+		for (const tag of item.analysis.uniqueTags) {
+			tagSet.add(tag);
+		}
+	}
+
+	return {
+		fileCount: files.length,
+		totalBytes,
+		textFileCount,
+		binaryFileCount,
+		htmlFileCount,
+		tagCount,
+		scriptCount,
+		styleCount,
+		formCount,
+		iframeCount,
+		uniqueTags: Array.from(tagSet).slice(0, 12),
+		extensions: Array.from(extSet)
 	};
 }
 
