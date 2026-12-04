@@ -23,29 +23,29 @@
 
 			<h1 class="hub-title">Cyberpunk Terminal Workspace</h1>
 			<p class="hub-desc">
-				Access the <code>/attack</code> route for multi-format file ingestion and universal HTML &amp; text editing with live sandboxed rendering.
+				Access the <code>/attack</code> route for high-throughput CSV &amp; JSON dataset editing, inspection, and upload into <code>media/csv</code> and <code>media/json</code>.
 			</p>
 
 			<div class="hub-features">
 				<div class="feature-chip">
 					<CyberIcon name="upload" size={16} />
 					<div>
-						<div class="feat-title mono">FILE INPUT BAY</div>
-						<div class="feat-sub">Drag &amp; drop any file format, inspect SHA-256, and load into editor.</div>
+						<div class="feat-title mono">CSV &amp; JSON INGESTION</div>
+						<div class="feat-sub">Drag &amp; drop strictly .csv and .json files, inspect SHA-256, and stream to Rust.</div>
 					</div>
 				</div>
 				<div class="feature-chip">
 					<CyberIcon name="code" size={16} />
 					<div>
-						<div class="feat-title mono">UNIVERSAL HTML EDITOR</div>
-						<div class="feat-sub">Accepts full HTML5, scripts, styles, SVG, rich WYSIWYG, JSON, and plain text.</div>
+						<div class="feat-title mono">CSV &amp; JSON DATA EDITOR</div>
+						<div class="feat-sub">Edit structured JSON objects/arrays and CSV tables with syntax checks and presets.</div>
 					</div>
 				</div>
 				<div class="feature-chip">
 					<CyberIcon name="shield" size={16} />
 					<div>
-						<div class="feat-title mono">SANDBOXED PREVIEW</div>
-						<div class="feat-sub">Real-time split render with isolated script toggle and light/dark canvas.</div>
+						<div class="feat-title mono">LIVE TABLE &amp; JSON PREVIEW</div>
+						<div class="feat-sub">Real-time split render with light/dark canvas toggle and instant format validation.</div>
 					</div>
 				</div>
 			</div>

@@ -8,7 +8,7 @@
 	import {
 		EDITOR_PRESETS,
 		aggregateUploaderAnalysis,
-		analyzeHtmlDocument,
+		analyzeCsvJsonContent,
 		computeSha256,
 		detectContentFormat,
 		fetchRustHealth,
@@ -16,7 +16,7 @@
 		formatTimestamp,
 		getFileExtension,
 		inspectAndPrepareFile,
-		isLikelyTextExtension,
+		isAllowedCsvJsonFile,
 		uploadFilesInParallel,
 		uploadTextEditorPayload,
 		type AttackSessionMode,
@@ -87,7 +87,7 @@
 
 	// Session-scoped Text Editor derived analysis
 	let editorFormatInfo = $derived(detectContentFormat(editorContent, editorFormatSelector));
-	let editorHtmlAnalysis = $derived(analyzeHtmlDocument(editorContent));
+	let editorDataAnalysis = $derived(analyzeCsvJsonContent(editorContent, editorFormatSelector));
 	let editorByteSize = $derived(new TextEncoder().encode(editorContent).length);
 	let editorLineCount = $derived(editorContent === '' ? 0 : editorContent.split('\n').length);
 
@@ -195,17 +195,8 @@
 		setSession(activeSession === 'editor' ? 'uploader' : 'editor');
 	}
 
-	function revokeObjectUrl(url?: string) {
-		if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-			URL.revokeObjectURL(url);
-		}
-	}
-
 	onDestroy(() => {
 		uploadAbortController?.abort();
-		for (const item of attachedFiles) {
-			revokeObjectUrl(item.objectUrl);
-		}
 	});
 
 	async function ensureFilesPrepared(ids: string[]) {
@@ -243,7 +234,6 @@
 
 				const stillPresent = attachedFiles.some((f) => f.id === targetId);
 				if (!stillPresent) {
-					revokeObjectUrl(prepared.objectUrl);
 					continue;
 				}
 
@@ -256,7 +246,6 @@
 								previewKind: prepared.previewKind,
 								previewText: prepared.previewText,
 								hexPreview: prepared.hexPreview,
-								objectUrl: prepared.objectUrl,
 								analysis: prepared.analysis
 							}
 						: item
@@ -270,11 +259,42 @@
 	async function handleAddFiles(entries: DroppedFileEntry[]) {
 		if (entries.length === 0) return;
 
+		const accepted: DroppedFileEntry[] = [];
+		const rejected: DroppedFileEntry[] = [];
+		for (const entry of entries) {
+			if (isAllowedCsvJsonFile(entry.file.name)) {
+				accepted.push(entry);
+			} else {
+				rejected.push(entry);
+			}
+		}
+
+		if (rejected.length > 0) {
+			const sampleNames = rejected
+				.slice(0, 3)
+				.map((r) => r.file.name)
+				.join(', ');
+			const moreNote = rejected.length > 3 ? ` (+${rejected.length - 3} more)` : '';
+			const rejectMsg = `Rejected ${rejected.length} unsupported file(s): ${sampleNames}${moreNote}. Only CSV (.csv) and JSON (.json) files are allowed.`;
+			appendLog('WARN', rejectMsg);
+			notify(
+				accepted.length === 0 ? 'error' : 'warning',
+				'UNSUPPORTED FORMAT REJECTED',
+				rejectMsg,
+				6000
+			);
+			if (accepted.length === 0) {
+				uploadErrorMsg = rejectMsg;
+				return;
+			}
+		}
+
 		const now = Date.now();
 		const addedAt = formatTimestamp();
-		const queuedItems: AttachedFileItem[] = entries.map(({ file, relativePath }, idx) => {
+		const queuedItems: AttachedFileItem[] = accepted.map(({ file, relativePath }, idx) => {
 			const id = `${file.name}-${file.size}-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
-			const textLike = isLikelyTextExtension(file.name, file.type);
+			const ext = getFileExtension(file.name);
+			const formatKind = ext === 'CSV' ? 'csv' : 'json';
 			return {
 				id,
 				file,
@@ -282,24 +302,21 @@
 				relativePath,
 				size: file.size,
 				type: file.type,
-				extension: getFileExtension(file.name),
+				extension: ext,
 				sha256: '',
 				addedAt,
 				status: 'queued',
-				previewKind: textLike ? 'data-text' : 'binary',
+				previewKind: 'data-text',
 				previewText: '',
 				hexPreview: '',
 				analysis: {
-					isFullDoc: false,
-					tagCount: 0,
-					scriptCount: 0,
-					styleCount: 0,
-					formCount: 0,
-					iframeCount: 0,
-					uniqueTags: [],
-					formatLabel: textLike ? 'QUEUED TEXT' : 'QUEUED FILE',
-					formatKind: 'text',
-					isBinaryLikely: !textLike,
+					valid: true,
+					formatLabel: formatKind === 'csv' ? 'QUEUED CSV' : 'QUEUED JSON',
+					formatKind,
+					recordCount: 0,
+					fieldCount: 0,
+					fields: [],
+					isBinaryLikely: false,
 					lineCount: 0,
 					inspected: false
 				}
@@ -309,19 +326,16 @@
 		attachedFiles = [...attachedFiles, ...queuedItems];
 		uploadErrorMsg = null;
 		const addedBytes = queuedItems.reduce((sum, item) => sum + item.size, 0);
-		appendLog('FILE', `Queued ${queuedItems.length} file(s) instantaneously (lazy preview ready)`);
+		appendLog('FILE', `Queued ${queuedItems.length} CSV/JSON file(s) instantaneously`);
 		notify(
 			'info',
 			'FILES ADDED TO LIST',
-			`Queued ${queuedItems.length} file(s) (${formatBytes(addedBytes)}) · Total: ${attachedFiles.length} file(s).`
+			`Queued ${queuedItems.length} CSV/JSON file(s) (${formatBytes(addedBytes)}) · Total: ${attachedFiles.length} file(s).`
 		);
 	}
 
 	function handleRemoveFile(id: string) {
 		const target = attachedFiles.find((f) => f.id === id);
-		if (target) {
-			revokeObjectUrl(target.objectUrl);
-		}
 		attachedFiles = attachedFiles.filter((f) => f.id !== id);
 		if (selectedFileId === id) {
 			selectedFileId = null;
@@ -338,14 +352,7 @@
 	function handleRemoveFiles(ids: string[]) {
 		if (ids.length === 0) return;
 		const removeSet = new Set(ids);
-		let removedCount = 0;
-
-		for (const item of attachedFiles) {
-			if (removeSet.has(item.id)) {
-				revokeObjectUrl(item.objectUrl);
-				removedCount++;
-			}
-		}
+		const removedCount = attachedFiles.filter((item) => removeSet.has(item.id)).length;
 
 		attachedFiles = attachedFiles.filter((f) => !removeSet.has(f.id));
 		if (selectedFileId && removeSet.has(selectedFileId)) {
@@ -364,9 +371,6 @@
 
 	function handleClearFiles() {
 		const count = attachedFiles.length;
-		for (const item of attachedFiles) {
-			revokeObjectUrl(item.objectUrl);
-		}
 		attachedFiles = [];
 		selectedFileId = null;
 		uploaderReceipt = null;
@@ -417,6 +421,15 @@
 
 	async function handleSubmitTextEditor() {
 		if (!editorContent.trim() || isSubmittingEditor) return;
+		if (!editorDataAnalysis.valid) {
+			const invalidMsg =
+				editorDataAnalysis.error || 'Only valid CSV or JSON data is allowed.';
+			editorReceipt = null;
+			editorErrorMsg = invalidMsg;
+			appendLog('WARN', `Text editor validation rejected: ${invalidMsg}`);
+			notify('error', 'INVALID FORMAT', invalidMsg, 6000);
+			return;
+		}
 		if (!(await ensureRustReady('editor'))) return;
 
 		const target = targetLabel.trim() || 'session-alpha-01';
@@ -433,7 +446,7 @@
 			const savedMeta = response.files?.[0];
 			const savedRel = savedMeta?.relative_path || `${format.ext}/${filename}`;
 			const digest = savedMeta?.sha256 || fallbackDigest;
-			const summary = `${format.label} · ${formatBytes(savedMeta?.bytes ?? editorByteSize)} · ${editorHtmlAnalysis.tagCount} HTML tags -> media/${savedRel}`;
+			const summary = `${format.label} · ${formatBytes(savedMeta?.bytes ?? editorByteSize)} · ${editorDataAnalysis.recordCount} rec -> media/${savedRel}`;
 
 			editorReceipt = {
 				id: `ed-${Date.now()}`,
@@ -608,9 +621,9 @@
 					</span>
 					<span class="terminal-cursor" aria-hidden="true"></span>
 				</div>
-				<h1 class="page-title">Attack Payload Console</h1>
+				<h1 class="page-title">Attack Data Console</h1>
 				<p class="page-subtitle">
-					Switch between <strong>Text Editor</strong> and <strong>File Uploader</strong> sessions. Only the active session is analyzed and submitted.
+					Switch between <strong>Text Editor</strong> and <strong>File Uploader</strong> sessions. Strictly accepts <strong>CSV (.csv)</strong> and <strong>JSON (.json)</strong> datasets saved into <code>media/csv</code> &amp; <code>media/json</code>.
 				</p>
 			</div>
 
@@ -745,20 +758,16 @@
 
 						<div class="stat-grid">
 							<div class="stat-tile">
-								<span class="stat-label mono">HTML TAGS</span>
-								<span class="stat-val mono">{editorHtmlAnalysis.tagCount}</span>
+								<span class="stat-label mono">FORMAT STATUS</span>
+								<span class="stat-val mono">{editorDataAnalysis.formatLabel}</span>
 							</div>
 							<div class="stat-tile">
-								<span class="stat-label mono">&lt;SCRIPT&gt; / &lt;STYLE&gt;</span>
-								<span class="stat-val mono">
-									{editorHtmlAnalysis.scriptCount} / {editorHtmlAnalysis.styleCount}
-								</span>
+								<span class="stat-label mono">RECORDS / ROWS</span>
+								<span class="stat-val mono">{editorDataAnalysis.recordCount}</span>
 							</div>
 							<div class="stat-tile">
-								<span class="stat-label mono">&lt;FORM&gt; / &lt;IFRAME&gt;</span>
-								<span class="stat-val mono">
-									{editorHtmlAnalysis.formCount} / {editorHtmlAnalysis.iframeCount}
-								</span>
+								<span class="stat-label mono">FIELDS / COLS</span>
+								<span class="stat-val mono">{editorDataAnalysis.fieldCount}</span>
 							</div>
 							<div class="stat-tile">
 								<span class="stat-label mono">BUFFER SIZE</span>
@@ -771,12 +780,12 @@
 							<code class="digest-value mono" title={editorSha256}>{editorSha256}</code>
 						</div>
 
-						{#if editorHtmlAnalysis.uniqueTags.length > 0}
+						{#if editorDataAnalysis.fields.length > 0}
 							<div class="tag-cloud">
-								<span class="digest-label mono">DETECTED HTML ELEMENTS</span>
+								<span class="digest-label mono">DETECTED FIELDS / HEADERS</span>
 								<div class="tag-list">
-									{#each editorHtmlAnalysis.uniqueTags as tag (tag)}
-										<span class="tag-pill mono">&lt;{tag}&gt;</span>
+									{#each editorDataAnalysis.fields as field (field)}
+										<span class="tag-pill mono">{field}</span>
 									{/each}
 								</div>
 							</div>
@@ -889,14 +898,12 @@
 									<span class="stat-val mono">{formatBytes(inspectedFile.size)}</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">HTML TAGS</span>
-									<span class="stat-val mono">{inspectedFile.analysis.tagCount}</span>
+									<span class="stat-label mono">RECORDS / ROWS</span>
+									<span class="stat-val mono">{inspectedFile.analysis.recordCount}</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">&lt;SCRIPT&gt; / &lt;STYLE&gt;</span>
-									<span class="stat-val mono">
-										{inspectedFile.analysis.scriptCount} / {inspectedFile.analysis.styleCount}
-									</span>
+									<span class="stat-label mono">FIELDS / COLS</span>
+									<span class="stat-val mono">{inspectedFile.analysis.fieldCount}</span>
 								</div>
 							</div>
 
@@ -907,12 +914,12 @@
 								</code>
 							</div>
 
-							{#if inspectedFile.analysis.uniqueTags.length > 0}
+							{#if inspectedFile.analysis.fields.length > 0}
 								<div class="tag-cloud">
-									<span class="digest-label mono">DETECTED FILE ELEMENTS</span>
+									<span class="digest-label mono">DETECTED FIELDS / HEADERS</span>
 									<div class="tag-list">
-										{#each inspectedFile.analysis.uniqueTags as tag (tag)}
-											<span class="tag-pill mono">&lt;{tag}&gt;</span>
+										{#each inspectedFile.analysis.fields as field (field)}
+											<span class="tag-pill mono">{field}</span>
 										{/each}
 									</div>
 								</div>
@@ -928,14 +935,14 @@
 									<span class="stat-val mono">{formatBytes(uploaderStats.totalBytes)}</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">TEXT / BINARY</span>
+									<span class="stat-label mono">JSON / CSV FILES</span>
 									<span class="stat-val mono">
-										{uploaderStats.textFileCount} / {uploaderStats.binaryFileCount}
+										{uploaderStats.jsonFileCount} / {uploaderStats.csvFileCount}
 									</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">HTML TAGS FOUND</span>
-									<span class="stat-val mono">{uploaderStats.tagCount}</span>
+									<span class="stat-label mono">PARSED RECORDS</span>
+									<span class="stat-val mono">{uploaderStats.totalRecords}</span>
 								</div>
 							</div>
 
@@ -948,7 +955,7 @@
 
 							{#if uploaderStats.extensions.length > 0}
 								<div class="tag-cloud">
-									<span class="digest-label mono">QUEUED FILE TYPES</span>
+									<span class="digest-label mono">ALLOWED QUEUED TYPES</span>
 									<div class="tag-list">
 										{#each uploaderStats.extensions as ext (ext)}
 											<span class="tag-pill mono">.{ext.toLowerCase()}</span>
@@ -957,12 +964,12 @@
 								</div>
 							{/if}
 
-							{#if uploaderStats.uniqueTags.length > 0}
+							{#if uploaderStats.uniqueFields.length > 0}
 								<div class="tag-cloud">
-									<span class="digest-label mono">HTML TAGS ACROSS FILES</span>
+									<span class="digest-label mono">FIELDS ACROSS FILES</span>
 									<div class="tag-list">
-										{#each uploaderStats.uniqueTags as tag (tag)}
-											<span class="tag-pill mono">&lt;{tag}&gt;</span>
+										{#each uploaderStats.uniqueFields as field (field)}
+											<span class="tag-pill mono">{field}</span>
 										{/each}
 									</div>
 								</div>
