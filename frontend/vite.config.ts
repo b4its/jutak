@@ -1,4 +1,4 @@
-import adapter from '@sveltejs/adapter-auto';
+import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig, type Plugin, type ProxyOptions } from 'vite';
 
@@ -48,6 +48,7 @@ interface ProxyErrorEventTarget {
 const nodeProcess = (globalThis as { process?: NodeProcessLike }).process;
 const backendUrl = new URL('../backend/', import.meta.url);
 const backendDirPath = decodeURIComponent(backendUrl.pathname);
+const defaultMediaDirPath = decodeURIComponent(new URL('../media', import.meta.url).pathname);
 const backendReleasePath = decodeURIComponent(
 	new URL('./target/release/backend', backendUrl).pathname
 );
@@ -170,7 +171,11 @@ async function ensureLocalRustBackend(
 	try {
 		child = cpMod.spawn(cmd, args, {
 			cwd: backendDirPath,
-			env: { ...(nodeProcess?.env ?? {}), JUTAK_PORT: String(port) },
+			env: {
+				JUTAK_MEDIA_DIR: defaultMediaDirPath,
+				...(nodeProcess?.env ?? {}),
+				JUTAK_PORT: String(port)
+			},
 			stdio: ['ignore', 'pipe', 'pipe']
 		});
 		state.child = child;
@@ -223,10 +228,13 @@ export default defineConfig({
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
 
-			// adapter-auto only supports some environments, see https://svelte.dev/docs/kit/adapter-auto for a list.
-			// If your environment is not supported, or you settled on a specific environment, switch out the adapter.
-			// See https://svelte.dev/docs/kit/adapters for more information about adapters.
-			adapter: adapter()
+			adapter: adapter({
+				pages: 'build',
+				assets: 'build',
+				fallback: '200.html',
+				precompress: false,
+				strict: true
+			})
 		})
 	]
 });
