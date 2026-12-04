@@ -232,6 +232,28 @@
 		}
 	}
 
+	function handleRemoveFiles(ids: string[]) {
+		if (ids.length === 0) return;
+		const removeSet = new Set(ids);
+		let removedCount = 0;
+
+		for (const item of attachedFiles) {
+			if (removeSet.has(item.id)) {
+				revokeObjectUrl(item.objectUrl);
+				removedCount++;
+			}
+		}
+
+		attachedFiles = attachedFiles.filter((f) => !removeSet.has(f.id));
+		if (selectedFileId && removeSet.has(selectedFileId)) {
+			selectedFileId = null;
+		}
+		if (attachedFiles.length === 0) {
+			uploaderReceipt = null;
+		}
+		appendLog('FILE', `Deleted ${removedCount} selected file(s) from File Uploader list`);
+	}
+
 	function handleClearFiles() {
 		const count = attachedFiles.length;
 		for (const item of attachedFiles) {
@@ -410,6 +432,7 @@
 					{selectedFileId}
 					onAddFiles={handleAddFiles}
 					onRemoveFile={handleRemoveFile}
+					onRemoveFiles={handleRemoveFiles}
 					onClearFiles={handleClearFiles}
 					onSelectFile={(id) => (selectedFileId = id)}
 				/>
