@@ -3,7 +3,7 @@
 	import {
 		extractDroppedFiles,
 		formatBytes,
-		isLikelyTextExtension,
+		isAllowedCsvJsonFile,
 		type AttachedFileItem,
 		type DroppedFileEntry
 	} from '#lib/utils/attackHelpers.ts';
@@ -226,9 +226,10 @@
 		<input
 			bind:this={fileInputEl}
 			type="file"
+			accept=".csv,.json,text/csv,application/json"
 			multiple
 			class="sr-only"
-			aria-label="Upload payload or HTML files"
+			aria-label="Upload CSV or JSON files"
 			onchange={handleFileChange}
 		/>
 
@@ -263,7 +264,7 @@
 					{/if}
 				</p>
 				<p class="drop-subtitle mono">
-					UNLIMITED MULTI-FILE &amp; FOLDER DROP · HTML / CSV / JSON / MD / IMAGES / PDF / BINARY
+					UNLIMITED MULTI-FILE &amp; FOLDER DROP · ONLY CSV (.csv) &amp; JSON (.json) ALLOWED
 				</p>
 			</div>
 
@@ -334,7 +335,7 @@
 
 			<ul class="file-list" aria-label="Uploaded files">
 				{#each visibleFilteredFiles as item, idx (item.id)}
-					{@const textCapable = isLikelyTextExtension(item.name, item.type)}
+					{@const dataCapable = isAllowedCsvJsonFile(item.name)}
 					{@const isSelected = selectedFileId === item.id}
 					{@const isChecked = Boolean(checkedIds[item.id])}
 					<li
@@ -356,7 +357,7 @@
 								onclick={(e) => handleToggleCheck(item.id, idx, e)}
 							/>
 							<span class="row-num mono">#{String(idx + 1).padStart(2, '0')}</span>
-							<span class="ext-pill mono" class:ext-text={textCapable}>
+							<span class="ext-pill mono" class:ext-text={dataCapable}>
 								{item.extension}
 							</span>
 							<div class="file-info">
@@ -375,9 +376,9 @@
 										<span>·</span>
 										<span>{item.analysis.lineCount}L</span>
 									{/if}
-									{#if item.analysis.tagCount > 0}
+									{#if item.analysis.inspected}
 										<span>·</span>
-										<span>{item.analysis.tagCount} tags</span>
+										<span>{item.analysis.recordCount} rec</span>
 									{/if}
 									{#if item.sha256}
 										<span>·</span>
@@ -454,7 +455,7 @@
 		{:else}
 			<div class="empty-queue mono">
 				<span class="prompt">&gt;_</span>
-				<span>No files queued yet. Drop or select any file format to inspect &amp; submit via File Uploader.</span>
+				<span>No files queued yet. Drop or select .csv or .json files to inspect &amp; upload to media/csv and media/json.</span>
 			</div>
 		{/if}
 	</div>

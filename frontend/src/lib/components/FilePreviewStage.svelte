@@ -28,11 +28,8 @@
 
 	let viewScope: 'all' | 'single' = $state('all');
 	let previewDark = $state(true);
-	let allowScripts = $state(false);
 	let visibleLimit = $state(PAGE_SIZE);
 	let cardTabs = $state<Record<string, CardTab>>({});
-	let imageDims = $state<Record<string, string>>({});
-	let loadedFonts = $state<Record<string, string>>({});
 	let lastSyncedTheme: 'dark' | 'light' | null = null;
 	let prevSelectedId: string | null = null;
 
@@ -46,31 +43,6 @@
 	$effect(() => {
 		if (files.length <= PAGE_SIZE) {
 			visibleLimit = PAGE_SIZE;
-		}
-	});
-
-	// Load uploaded web fonts safely via FontFace API
-	$effect(() => {
-		if (typeof FontFace === 'undefined' || typeof document === 'undefined') return;
-		for (const item of files) {
-			if (
-				item.previewKind === 'font' &&
-				item.objectUrl &&
-				item.objectUrl.startsWith('blob:') &&
-				!loadedFonts[item.id]
-			) {
-				const safeFamily = `JutakFont_${item.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-				const face = new FontFace(safeFamily, `url(${item.objectUrl})`);
-				face
-					.load()
-					.then((loaded) => {
-						document.fonts.add(loaded);
-						loadedFonts = { ...loadedFonts, [item.id]: safeFamily };
-					})
-					.catch(() => {
-						// Fallback handled gracefully by hex dump / default font
-					});
-			}
 		}
 	});
 
@@ -111,18 +83,11 @@
 	});
 
 	function getCardTab(item: AttachedFileItem): CardTab {
-		return cardTabs[item.id] ?? (item.previewKind === 'binary' ? 'hex' : 'render');
+		return cardTabs[item.id] ?? (item.analysis.isBinaryLikely ? 'hex' : 'render');
 	}
 
 	function setCardTab(id: string, tab: CardTab) {
 		cardTabs = { ...cardTabs, [id]: tab };
-	}
-
-	function handleImageLoad(id: string, event: Event) {
-		const img = event.currentTarget as HTMLImageElement;
-		if (img.naturalWidth && img.naturalHeight) {
-			imageDims = { ...imageDims, [id]: `${img.naturalWidth}×${img.naturalHeight}px` };
-		}
 	}
 
 	function stepFile(delta: number) {
@@ -134,15 +99,10 @@
 			onSelectFile(target.id);
 		}
 	}
-
-	function isTextBased(item: AttachedFileItem): boolean {
-		return item.previewKind === 'markup' || item.previewKind === 'data-text';
-	}
 </script>
 
 {#snippet previewCard(item: AttachedFileItem, index: number)}
 	{@const activeTab = getCardTab(item)}
-	{@const textFile = isTextBased(item)}
 	<article class="preview-card" class:preview-card-single={viewScope === 'single'}>
 		<header class="card-head">
 			<div class="card-identity">
@@ -154,12 +114,9 @@
 			<div class="card-meta-actions">
 				<span class="cyber-badge">{item.analysis.formatLabel}</span>
 				<span class="meta-size mono">{formatBytes(item.size)}</span>
-				{#if imageDims[item.id]}
-					<span class="cyber-badge cyber-badge-cyan">{imageDims[item.id]}</span>
-				{/if}
 
 				<div class="subtab-group" role="group" aria-label={`Preview format for ${item.name}`}>
-					{#if item.previewKind !== 'binary'}
+					{#if !item.analysis.isBinaryLikely}
 						<button
 							type="button"
 							class="subtab mono"
@@ -168,8 +125,6 @@
 						>
 							RENDER
 						</button>
-					{/if}
-					{#if textFile}
 						<button
 							type="button"
 							class="subtab mono"
@@ -198,60 +153,18 @@
 				<div class="stage-placeholder mono">
 					&gt;_ Reading &amp; building preview on demand for {item.name}...
 				</div>
-			{:else if activeTab === 'hex'}
-				<pre class="code-dump mono">{item.hexPreview || '// Empty binary buffer (0 bytes)'}</pre>
-			{:else if activeTab === 'raw' && textFile}
-				<pre class="code-dump mono">{item.previewText || '// Empty text file'}</pre>
-			{:else if item.previewKind === 'image' && item.objectUrl}
-				<div class="media-stage" class:media-light={!previewDark}>
-					<img
-						src={item.objectUrl}
-						alt={item.name}
-						loading="lazy"
-						class="image-preview"
-						onload={(e) => handleImageLoad(item.id, e)}
-					/>
-				</div>
-			{:else if item.previewKind === 'font' && item.objectUrl}
-				<div
-					class="font-specimen"
-					class:media-light={!previewDark}
-					style={loadedFonts[item.id] ? `font-family: '${loadedFonts[item.id]}', sans-serif;` : ''}
-				>
-					<div class="font-badge mono">
-						WEB FONT SPECIMEN · {loadedFonts[item.id] ? 'LOADED' : 'LOADING...'}
-					</div>
-					<p class="font-display">Aa Bb Cc Dd Ee Ff Gg 0123456789</p>
-					<p class="font-sample">
-						The quick brown fox jumps over the lazy dog. Modern Cyberpunk Blue Terminal.
-					</p>
-				</div>
-			{:else if item.previewKind === 'pdf' && item.objectUrl}
+			{:else if activeTab === 'hex' || item.analysis.isBinaryLikely}
+				<pre class="code-dump mono">{item.hexPreview || '// Invalid binary content'}</pre>
+			{:else if activeTab === 'raw'}
+				<pre class="code-dump mono">{item.previewText || '// Empty file'}</pre>
+			{:else}
 				<iframe
-					title={`PDF preview for ${item.name}`}
-					src={item.objectUrl}
-					loading="lazy"
-					class="pdf-frame"
-				></iframe>
-			{:else if item.previewKind === 'audio' && item.objectUrl}
-				<div class="media-stage">
-					<audio controls src={item.objectUrl} class="audio-player"></audio>
-				</div>
-			{:else if item.previewKind === 'video' && item.objectUrl}
-				<div class="media-stage">
-					<!-- svelte-ignore a11y_media_has_caption -->
-					<video controls src={item.objectUrl} class="video-player"></video>
-				</div>
-			{:else if textFile}
-				<iframe
-					title={`Sandboxed preview for ${item.name}`}
+					title={`Sandboxed CSV/JSON preview for ${item.name}`}
 					class="markup-frame"
 					loading="lazy"
-					sandbox={allowScripts ? 'allow-scripts allow-forms' : ''}
+					sandbox=""
 					srcdoc={buildPreviewSrcDoc(item.previewText, previewDark, item.analysis.formatKind)}
 				></iframe>
-			{:else}
-				<pre class="code-dump mono">{item.hexPreview || '// Binary file preview unavailable'}</pre>
 			{/if}
 		</div>
 	</article>
@@ -262,7 +175,7 @@
 		<div class="header-title-wrap">
 			<div class="terminal-label" id="file-preview-heading">
 				<CyberIcon name="eye" size={15} />
-				<span>02 // UNIVERSAL_FILE_PREVIEW</span>
+				<span>02 // CSV_&_JSON_PREVIEW</span>
 			</div>
 			<span class="cyber-badge cyber-badge-cyan">
 				{#if viewScope === 'all' && files.length > visibleLimit}
@@ -316,15 +229,6 @@
 			>
 				BG: {previewDark ? 'DARK' : 'LIGHT'}
 			</button>
-			<button
-				type="button"
-				class="cyber-btn btn-compact"
-				class:btn-warn={allowScripts}
-				onclick={() => (allowScripts = !allowScripts)}
-				title="Enable or isolate interactive website scripts inside sandbox"
-			>
-				JS: {allowScripts ? 'SANDBOX ON' : 'OFF'}
-			</button>
 		</div>
 	</header>
 
@@ -333,7 +237,7 @@
 			<div class="empty-preview mono">
 				<CyberIcon name="file-code" size={20} />
 				<p>
-					Drop or select files above to preview all results automatically — HTML, SVG, CSV tables, Markdown, JSON, XML, YAML, CSS, JS, SQL, Images, PDF, Media, and Hex dumps.
+					Drop or select .csv or .json files above to preview formatted JSON trees, live CSV tables, raw text, and hex dumps.
 				</p>
 			</div>
 		{:else if viewScope === 'single' && activeSingleFile}
@@ -608,13 +512,7 @@
 		color: var(--text-muted);
 	}
 
-	.btn-warn {
-		border-color: var(--status-warn);
-		color: var(--status-warn);
-	}
-
-	.markup-frame,
-	.pdf-frame {
+	.markup-frame {
 		display: block;
 		width: 100%;
 		height: 340px;
@@ -622,8 +520,7 @@
 		background: var(--bg-input);
 	}
 
-	.preview-card-single .markup-frame,
-	.preview-card-single .pdf-frame {
+	.preview-card-single .markup-frame {
 		height: 480px;
 	}
 
@@ -641,70 +538,6 @@
 
 	.preview-card-single .code-dump {
 		max-height: 480px;
-	}
-
-	.media-stage {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		padding: 1rem;
-		background: #061128;
-		min-height: 160px;
-	}
-
-	.media-stage.media-light,
-	.font-specimen.media-light {
-		background: #f8fafc;
-		color: #0f172a;
-	}
-
-	.font-specimen {
-		padding: 1.25rem;
-		background: #061128;
-		color: #e6f4ff;
-		display: flex;
-		flex-direction: column;
-		gap: 0.6rem;
-	}
-
-	.font-badge {
-		font-size: 0.68rem;
-		color: var(--cyber-cyan);
-	}
-
-	.font-display {
-		margin: 0;
-		font-size: 1.7rem;
-		line-height: 1.25;
-	}
-
-	.font-sample {
-		margin: 0;
-		font-size: 1.05rem;
-		opacity: 0.9;
-	}
-
-	.image-preview {
-		max-width: 100%;
-		max-height: 280px;
-		object-fit: contain;
-		border-radius: 6px;
-		border: 1px solid var(--border-dim);
-	}
-
-	.preview-card-single .image-preview {
-		max-height: 400px;
-	}
-
-	.audio-player {
-		width: 100%;
-		max-width: 520px;
-	}
-
-	.video-player {
-		width: 100%;
-		max-height: 320px;
-		border-radius: 6px;
 	}
 
 	.pagination-bar {
