@@ -24,8 +24,18 @@ export interface FormatInfo {
 	mime: string;
 }
 
+export type FilePreviewKind =
+	| 'markup'
+	| 'data-text'
+	| 'image'
+	| 'pdf'
+	| 'audio'
+	| 'video'
+	| 'binary';
+
 export interface AttachedFileAnalysis extends HtmlAnalysis {
 	formatLabel: string;
+	formatKind: FormatKind;
 	isBinaryLikely: boolean;
 	lineCount: number;
 	inspected: boolean;
@@ -35,11 +45,17 @@ export interface AttachedFileItem {
 	id: string;
 	file: File;
 	name: string;
+	relativePath?: string;
 	size: number;
 	type: string;
 	extension: string;
 	sha256: string;
 	addedAt: string;
+	status: 'analyzing' | 'ready';
+	previewKind: FilePreviewKind;
+	previewText: string;
+	hexPreview: string;
+	objectUrl?: string;
 	analysis: AttachedFileAnalysis;
 }
 
@@ -327,30 +343,130 @@ export async function readFileAsTextSmart(
 	};
 }
 
-export async function inspectUploadedFile(file: File): Promise<AttachedFileAnalysis> {
-	const maxInspectBytes = 2 * 1024 * 1024;
-	const textCandidate = isLikelyTextExtension(file.name, file.type);
+const IMAGE_EXTENSIONS = new Set([
+	'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'tiff', 'tif'
+]);
 
-	if (file.size > maxInspectBytes && !textCandidate) {
-		return {
-			isFullDoc: false,
-			tagCount: 0,
-			scriptCount: 0,
-			styleCount: 0,
-			formCount: 0,
-			iframeCount: 0,
-			uniqueTags: [],
-			formatLabel: 'LARGE BINARY',
-			isBinaryLikely: true,
-			lineCount: 0,
-			inspected: false
-		};
+const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'opus']);
+const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'mkv', 'ogv', 'm4v']);
+
+export function formatHexDump(bytes: Uint8Array, maxBytes = 512): string {
+	const limit = Math.min(bytes.length, maxBytes);
+	const lines: string[] = [];
+
+	for (let offset = 0; offset < limit; offset += 16) {
+		const slice = bytes.slice(offset, offset + 16);
+		const hexParts: string[] = [];
+		let ascii = '';
+
+		for (let i = 0; i < 16; i++) {
+			if (i < slice.length) {
+				const b = slice[i];
+				hexParts.push(b.toString(16).padStart(2, '0'));
+				ascii += b >= 32 && b <= 126 ? String.fromCharCode(b) : '.';
+			} else {
+				hexParts.push('  ');
+			}
+		}
+
+		const addr = offset.toString(16).padStart(6, '0');
+		const leftHex = hexParts.slice(0, 8).join(' ');
+		const rightHex = hexParts.slice(8).join(' ');
+		lines.push(`${addr}  ${leftHex}  ${rightHex}  |${ascii}|`);
 	}
 
+	if (bytes.length > limit) {
+		lines.push(`... (${formatBytes(bytes.length - limit)} remaining)`);
+	}
+
+	return lines.join('\n');
+}
+
+export function classifyFilePreviewKind(
+	file: File,
+	formatKind: FormatKind,
+	isBinaryLikely: boolean
+): FilePreviewKind {
+	const mime = (file.type || '').toLowerCase();
+	const ext = getFileExtension(file.name).toLowerCase();
+
+	if (ext === 'svg' || mime === 'image/svg+xml') {
+		return 'markup';
+	}
+	if (mime.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) {
+		return 'image';
+	}
+	if (mime === 'application/pdf' || ext === 'pdf') {
+		return 'pdf';
+	}
+	if (mime.startsWith('audio/') || AUDIO_EXTENSIONS.has(ext)) {
+		return 'audio';
+	}
+	if (mime.startsWith('video/') || VIDEO_EXTENSIONS.has(ext)) {
+		return 'video';
+	}
+	if (!isBinaryLikely) {
+		if (formatKind === 'html-doc' || formatKind === 'html-frag' || formatKind === 'svg-xml') {
+			return 'markup';
+		}
+		return 'data-text';
+	}
+	return 'binary';
+}
+
+export async function inspectAndPrepareFile(file: File): Promise<{
+	sha256: string;
+	previewKind: FilePreviewKind;
+	previewText: string;
+	hexPreview: string;
+	objectUrl?: string;
+	analysis: AttachedFileAnalysis;
+}> {
+	const maxFullHashBytes = 25 * 1024 * 1024;
+	const maxTextPreviewBytes = 512 * 1024;
+	const mime = (file.type || '').toLowerCase();
+	const ext = getFileExtension(file.name).toLowerCase();
+
+	const isSvg = ext === 'svg' || mime === 'image/svg+xml';
+	const isMediaOrPdf =
+		!isSvg &&
+		(mime.startsWith('image/') ||
+			mime.startsWith('audio/') ||
+			mime.startsWith('video/') ||
+			mime === 'application/pdf' ||
+			IMAGE_EXTENSIONS.has(ext) ||
+			AUDIO_EXTENSIONS.has(ext) ||
+			VIDEO_EXTENSIONS.has(ext) ||
+			ext === 'pdf');
+
+	const objectUrl =
+		isMediaOrPdf && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+			? URL.createObjectURL(file)
+			: undefined;
+
+	let sha256 = '';
+	let sampleBytes: Uint8Array;
+	let fullBuffer: ArrayBuffer | null = null;
+
 	try {
-		const { text, isBinaryLikely } = await readFileAsTextSmart(file);
-		if (isBinaryLikely) {
-			return {
+		if (file.size <= maxFullHashBytes) {
+			fullBuffer = await file.arrayBuffer();
+			sha256 = await computeSha256(fullBuffer);
+			sampleBytes = new Uint8Array(fullBuffer);
+		} else {
+			// Sample first 512 KB for preview/inspection on huge files without exhausting RAM
+			const headSlice = await file.slice(0, maxTextPreviewBytes).arrayBuffer();
+			sampleBytes = new Uint8Array(headSlice);
+			sha256 = `head:${(await computeSha256(headSlice)).slice(0, 16)}`;
+		}
+	} catch {
+		return {
+			sha256: '',
+			previewKind: isMediaOrPdf ? classifyFilePreviewKind(file, 'text', true) : 'binary',
+			previewText: '',
+			hexPreview: '',
+			objectUrl,
+			analysis: {
 				isFullDoc: false,
 				tagCount: 0,
 				scriptCount: 0,
@@ -358,36 +474,162 @@ export async function inspectUploadedFile(file: File): Promise<AttachedFileAnaly
 				formCount: 0,
 				iframeCount: 0,
 				uniqueTags: [],
-				formatLabel: 'BINARY',
+				formatLabel: 'UNREADABLE',
+				formatKind: 'text',
+				isBinaryLikely: true,
+				lineCount: 0,
+				inspected: false
+			}
+		};
+	}
+
+	// Binary check on first 4 KB
+	const checkLen = Math.min(sampleBytes.length, 4096);
+	let suspiciousBytes = 0;
+	for (let i = 0; i < checkLen; i++) {
+		const b = sampleBytes[i];
+		if (b === 0) {
+			suspiciousBytes += 10;
+			break;
+		}
+		if (b < 32 && b !== 9 && b !== 10 && b !== 13) {
+			suspiciousBytes++;
+		}
+	}
+
+	const isBinaryLikely =
+		(checkLen > 0 &&
+			(suspiciousBytes >= 10 || suspiciousBytes / checkLen > 0.15) &&
+			!isLikelyTextExtension(file.name, file.type)) ||
+		(isMediaOrPdf && ext !== 'svg' && mime !== 'image/svg+xml');
+
+	const hexPreview = formatHexDump(sampleBytes, 512);
+
+	if (isBinaryLikely) {
+		const kind = classifyFilePreviewKind(file, 'text', true);
+		return {
+			sha256,
+			previewKind: kind,
+			previewText: '',
+			hexPreview,
+			objectUrl,
+			analysis: {
+				isFullDoc: false,
+				tagCount: 0,
+				scriptCount: 0,
+				styleCount: 0,
+				formCount: 0,
+				iframeCount: 0,
+				uniqueTags: [],
+				formatLabel: kind === 'image' ? 'IMAGE' : kind.toUpperCase(),
+				formatKind: 'text',
 				isBinaryLikely: true,
 				lineCount: 0,
 				inspected: true
-			};
-		}
-		const fmt = detectContentFormat(text, getFileExtension(file.name).toLowerCase());
-		const html = analyzeHtmlDocument(text);
-		return {
-			...html,
-			formatLabel: fmt.label,
-			isBinaryLikely: false,
-			lineCount: text === '' ? 0 : text.split('\n').length,
-			inspected: true
-		};
-	} catch {
-		return {
-			isFullDoc: false,
-			tagCount: 0,
-			scriptCount: 0,
-			styleCount: 0,
-			formCount: 0,
-			iframeCount: 0,
-			uniqueTags: [],
-			formatLabel: 'UNREADABLE',
-			isBinaryLikely: true,
-			lineCount: 0,
-			inspected: false
+			}
 		};
 	}
+
+	const textBytes =
+		sampleBytes.length > maxTextPreviewBytes
+			? sampleBytes.slice(0, maxTextPreviewBytes)
+			: sampleBytes;
+	const decodedPreview = new TextDecoder('utf-8', { fatal: false }).decode(textBytes);
+	const fullTextForAnalysis =
+		sampleBytes.length <= maxTextPreviewBytes
+			? decodedPreview
+			: new TextDecoder('utf-8', { fatal: false }).decode(sampleBytes.slice(0, 1024 * 1024));
+
+	const fmt = detectContentFormat(fullTextForAnalysis, ext);
+	const html = analyzeHtmlDocument(fullTextForAnalysis);
+	const previewKind = classifyFilePreviewKind(file, fmt.kind, false);
+
+	return {
+		sha256,
+		previewKind,
+		previewText: decodedPreview,
+		hexPreview,
+		objectUrl,
+		analysis: {
+			...html,
+			formatLabel: fmt.label,
+			formatKind: fmt.kind,
+			isBinaryLikely: false,
+			lineCount: fullTextForAnalysis === '' ? 0 : fullTextForAnalysis.split('\n').length,
+			inspected: true
+		}
+	};
+}
+
+interface DropEntryLike {
+	isFile: boolean;
+	isDirectory: boolean;
+	name: string;
+	fullPath?: string;
+	file?: (cb: (f: File) => void, err?: () => void) => void;
+	createReader?: () => { readEntries: (cb: (entries: DropEntryLike[]) => void, err?: () => void) => void };
+}
+
+async function collectEntryFiles(entry: DropEntryLike): Promise<File[]> {
+	if (entry.isFile && typeof entry.file === 'function') {
+		return new Promise((resolve) => {
+			entry.file!(
+				(file) => resolve([file]),
+				() => resolve([])
+			);
+		});
+	}
+	if (entry.isDirectory && typeof entry.createReader === 'function') {
+		const reader = entry.createReader();
+		const allEntries: DropEntryLike[] = [];
+		const readBatch = (): Promise<DropEntryLike[]> =>
+			new Promise((resolve) => {
+				reader.readEntries(
+					(batch) => resolve(batch),
+					() => resolve([])
+				);
+			});
+
+		while (true) {
+			const batch = await readBatch();
+			if (batch.length === 0) break;
+			allEntries.push(...batch);
+		}
+
+		const nested = await Promise.all(allEntries.map((child) => collectEntryFiles(child)));
+		return nested.flat();
+	}
+	return [];
+}
+
+export async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
+	const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+	const entries: DropEntryLike[] = [];
+
+	for (const item of items) {
+		if (typeof item.webkitGetAsEntry === 'function') {
+			const rawEntry = item.webkitGetAsEntry() as unknown as DropEntryLike | null;
+			if (rawEntry) {
+				entries.push(rawEntry);
+			}
+		}
+	}
+
+	if (entries.length > 0 && entries.some((e) => e.isDirectory)) {
+		const nested = await Promise.all(entries.map((entry) => collectEntryFiles(entry)));
+		const flattened = nested.flat();
+		if (flattened.length > 0) return flattened;
+	}
+
+	return dataTransfer.files ? Array.from(dataTransfer.files) : [];
+}
+
+export async function inspectUploadedFile(file: File): Promise<AttachedFileAnalysis> {
+	const result = await inspectAndPrepareFile(file);
+	if (result.objectUrl && typeof URL !== 'undefined') {
+		URL.revokeObjectURL(result.objectUrl);
+	}
+	return result.analysis;
 }
 
 export function aggregateUploaderAnalysis(files: AttachedFileItem[]): UploaderAggregateAnalysis {

@@ -25,6 +25,9 @@
 		| 'play'
 		| 'shield'
 		| 'chevron-right'
+		| 'chevron-left'
+		| 'grid'
+		| 'search'
 		| 'plus'
 		| 'sun'
 		| 'moon'
@@ -138,6 +141,16 @@
 		<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
 	{:else if name === 'chevron-right'}
 		<polyline points="9 18 15 12 9 6" />
+	{:else if name === 'chevron-left'}
+		<polyline points="15 18 9 12 15 6" />
+	{:else if name === 'grid'}
+		<rect x="3" y="3" width="7" height="7" rx="1" />
+		<rect x="14" y="3" width="7" height="7" rx="1" />
+		<rect x="3" y="14" width="7" height="7" rx="1" />
+		<rect x="14" y="14" width="7" height="7" rx="1" />
+	{:else if name === 'search'}
+		<circle cx="11" cy="11" r="8" />
+		<line x1="21" y1="21" x2="16.65" y2="16.65" />
 	{:else if name === 'plus'}
 		<line x1="12" y1="5" x2="12" y2="19" />
 		<line x1="5" y1="12" x2="19" y2="12" />
