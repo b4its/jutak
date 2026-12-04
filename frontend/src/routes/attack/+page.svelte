@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { getContext } from 'svelte';
+	import { getContext, onDestroy } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import FileDropzone from '#lib/components/FileDropzone.svelte';
+	import FilePreviewStage from '#lib/components/FilePreviewStage.svelte';
 	import UniversalHtmlEditor from '#lib/components/UniversalHtmlEditor.svelte';
 	import {
 		EDITOR_PRESETS,
@@ -12,7 +13,7 @@
 		formatBytes,
 		formatTimestamp,
 		getFileExtension,
-		inspectUploadedFile,
+		inspectAndPrepareFile,
 		type AttackSessionMode,
 		type AttachedFileItem,
 		type FormatSelector,
@@ -129,55 +130,113 @@
 		setSession(activeSession === 'editor' ? 'uploader' : 'editor');
 	}
 
+	function revokeObjectUrl(url?: string) {
+		if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+			URL.revokeObjectURL(url);
+		}
+	}
+
+	onDestroy(() => {
+		for (const item of attachedFiles) {
+			revokeObjectUrl(item.objectUrl);
+		}
+	});
+
 	async function handleAddFiles(newFiles: File[]) {
-		const createdItems: AttachedFileItem[] = [];
+		if (newFiles.length === 0) return;
 
-		for (const file of newFiles) {
+		const pendingItems: AttachedFileItem[] = newFiles.map((file) => {
 			const id = `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-			let sha256 = '';
-			try {
-				const buf = await file.arrayBuffer();
-				sha256 = await computeSha256(buf);
-			} catch {
-				sha256 = '';
-			}
-
-			const analysis = await inspectUploadedFile(file);
-
-			createdItems.push({
+			return {
 				id,
 				file,
 				name: file.name,
 				size: file.size,
 				type: file.type,
 				extension: getFileExtension(file.name),
-				sha256,
+				sha256: '',
 				addedAt: formatTimestamp(),
-				analysis
-			});
+				status: 'analyzing',
+				previewKind: 'binary',
+				previewText: '',
+				hexPreview: '',
+				analysis: {
+					isFullDoc: false,
+					tagCount: 0,
+					scriptCount: 0,
+					styleCount: 0,
+					formCount: 0,
+					iframeCount: 0,
+					uniqueTags: [],
+					formatLabel: 'ANALYZING...',
+					formatKind: 'text',
+					isBinaryLikely: false,
+					lineCount: 0,
+					inspected: false
+				}
+			};
+		});
 
-			appendLog(
-				'FILE',
-				`Uploaded "${file.name}" (${formatBytes(file.size)}, ${analysis.formatLabel})`
-			);
+		attachedFiles = [...attachedFiles, ...pendingItems];
+		appendLog('FILE', `Queued ${pendingItems.length} file(s) to File Uploader list`);
+
+		// Process inspection, SHA-256, and preview payloads concurrently in bounded batches
+		let cursor = 0;
+		const workerCount = Math.min(4, pendingItems.length);
+
+		async function runWorker() {
+			while (cursor < pendingItems.length) {
+				const currentIdx = cursor++;
+				const entry = pendingItems[currentIdx];
+				const prepared = await inspectAndPrepareFile(entry.file);
+
+				// Guard if user removed/cleared while worker was inspecting
+				const stillPresent = attachedFiles.some((f) => f.id === entry.id);
+				if (!stillPresent) {
+					revokeObjectUrl(prepared.objectUrl);
+					continue;
+				}
+
+				attachedFiles = attachedFiles.map((item) =>
+					item.id === entry.id
+						? {
+								...item,
+								status: 'ready',
+								sha256: prepared.sha256,
+								previewKind: prepared.previewKind,
+								previewText: prepared.previewText,
+								hexPreview: prepared.hexPreview,
+								objectUrl: prepared.objectUrl,
+								analysis: prepared.analysis
+							}
+						: item
+				);
+			}
 		}
 
-		attachedFiles = [...attachedFiles, ...createdItems];
+		await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+		appendLog('FILE', `Prepared previews & digests for ${pendingItems.length} uploaded file(s)`);
 	}
 
 	function handleRemoveFile(id: string) {
 		const target = attachedFiles.find((f) => f.id === id);
+		if (target) {
+			revokeObjectUrl(target.objectUrl);
+		}
 		attachedFiles = attachedFiles.filter((f) => f.id !== id);
 		if (selectedFileId === id) {
 			selectedFileId = null;
 		}
 		if (target) {
-			appendLog('FILE', `Removed "${target.name}" from File Uploader queue`);
+			appendLog('FILE', `Removed "${target.name}" from File Uploader list`);
 		}
 	}
 
 	function handleClearFiles() {
 		const count = attachedFiles.length;
+		for (const item of attachedFiles) {
+			revokeObjectUrl(item.objectUrl);
+		}
 		attachedFiles = [];
 		selectedFileId = null;
 		uploaderReceipt = null;
@@ -352,6 +411,13 @@
 					onAddFiles={handleAddFiles}
 					onRemoveFile={handleRemoveFile}
 					onClearFiles={handleClearFiles}
+					onSelectFile={(id) => (selectedFileId = id)}
+				/>
+
+				<FilePreviewStage
+					files={attachedFiles}
+					{selectedFileId}
+					theme={themeCtx?.current ?? 'dark'}
 					onSelectFile={(id) => (selectedFileId = id)}
 				/>
 			{/if}
@@ -846,6 +912,9 @@
 	.primary-pane,
 	.inspector-rail {
 		min-width: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 1.05rem;
 	}
 
 	.analyzer-body {
