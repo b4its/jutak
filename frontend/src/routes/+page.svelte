@@ -99,9 +99,10 @@
 
 	.hub-title {
 		margin: 0;
-		font-size: clamp(1.55rem, 3.2vw, 2.3rem);
+		font-size: clamp(1.65rem, 3.2vw, 2.4rem);
 		font-weight: 700;
-		letter-spacing: -0.02em;
+		letter-spacing: 0.025em;
+		text-transform: uppercase;
 		color: var(--text-heading);
 	}
 
