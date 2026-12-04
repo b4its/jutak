@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, onDestroy } from 'svelte';
+	import { getContext, onDestroy, onMount } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import FileDropzone from '#lib/components/FileDropzone.svelte';
 	import FilePreviewStage from '#lib/components/FilePreviewStage.svelte';
@@ -10,13 +10,19 @@
 		analyzeHtmlDocument,
 		computeSha256,
 		detectContentFormat,
+		fetchRustHealth,
 		formatBytes,
 		formatTimestamp,
 		getFileExtension,
 		inspectAndPrepareFile,
+		isLikelyTextExtension,
+		uploadFilesInParallel,
 		type AttackSessionMode,
 		type AttachedFileItem,
+		type DroppedFileEntry,
 		type FormatSelector,
+		type ParallelUploadProgress,
+		type RustHealthStatus,
 		type SessionSubmissionReceipt
 	} from '#lib/utils/attackHelpers.ts';
 
@@ -46,6 +52,12 @@
 	let selectedFileId: string | null = $state(null);
 	let uploaderManifestSha256 = $state('no-files-queued');
 	let uploaderReceipt: SessionSubmissionReceipt | null = $state(null);
+	let rustHealth: RustHealthStatus | null = $state(null);
+	let isUploadingToRust = $state(false);
+	let uploadProgress: ParallelUploadProgress | null = $state(null);
+	let uploadErrorMsg: string | null = $state(null);
+	let uploadAbortController: AbortController | null = null;
+	const preparingIds = new Set<string>();
 
 	let logs: TerminalLogEntry[] = $state([
 		{
@@ -88,13 +100,19 @@
 	});
 
 	$effect(() => {
-		const manifest = attachedFiles
-			.map((item) => `${item.name}:${item.size}:${item.sha256}`)
-			.join('|');
-		if (!manifest) {
+		if (attachedFiles.length === 0) {
 			uploaderManifestSha256 = 'no-files-queued';
 			return;
 		}
+		// Keep manifest hash fast even when 100k+ files are queued
+		const sample =
+			attachedFiles.length <= 2000
+				? attachedFiles
+				: [...attachedFiles.slice(0, 1000), ...attachedFiles.slice(-1000)];
+		const manifest = `${attachedFiles.length}|${sample
+			.map((item) => `${item.relativePath || item.name}:${item.size}:${item.sha256}`)
+			.join('|')}`;
+
 		let cancelled = false;
 		computeSha256(manifest).then((digest) => {
 			if (!cancelled) {
@@ -104,6 +122,14 @@
 		return () => {
 			cancelled = true;
 		};
+	});
+
+	async function refreshRustHealth() {
+		rustHealth = await fetchRustHealth();
+	}
+
+	onMount(() => {
+		refreshRustHealth();
 	});
 
 	function appendLog(level: string, message: string) {
@@ -137,68 +163,53 @@
 	}
 
 	onDestroy(() => {
+		uploadAbortController?.abort();
 		for (const item of attachedFiles) {
 			revokeObjectUrl(item.objectUrl);
 		}
 	});
 
-	async function handleAddFiles(newFiles: File[]) {
-		if (newFiles.length === 0) return;
-
-		const pendingItems: AttachedFileItem[] = newFiles.map((file) => {
-			const id = `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-			return {
-				id,
-				file,
-				name: file.name,
-				size: file.size,
-				type: file.type,
-				extension: getFileExtension(file.name),
-				sha256: '',
-				addedAt: formatTimestamp(),
-				status: 'analyzing',
-				previewKind: 'binary',
-				previewText: '',
-				hexPreview: '',
-				analysis: {
-					isFullDoc: false,
-					tagCount: 0,
-					scriptCount: 0,
-					styleCount: 0,
-					formCount: 0,
-					iframeCount: 0,
-					uniqueTags: [],
-					formatLabel: 'ANALYZING...',
-					formatKind: 'text',
-					isBinaryLikely: false,
-					lineCount: 0,
-					inspected: false
-				}
-			};
+	async function ensureFilesPrepared(ids: string[]) {
+		const toPrepare = ids.filter((id) => {
+			if (preparingIds.has(id)) return false;
+			const found = attachedFiles.find((f) => f.id === id);
+			return Boolean(found && found.status === 'queued');
 		});
 
-		attachedFiles = [...attachedFiles, ...pendingItems];
-		appendLog('FILE', `Queued ${pendingItems.length} file(s) to File Uploader list`);
+		if (toPrepare.length === 0) return;
 
-		// Process inspection, SHA-256, and preview payloads concurrently in bounded batches
+		for (const id of toPrepare) {
+			preparingIds.add(id);
+		}
+
+		const prepSet = new Set(toPrepare);
+		attachedFiles = attachedFiles.map((item) =>
+			prepSet.has(item.id) ? { ...item, status: 'analyzing' } : item
+		);
+
 		let cursor = 0;
-		const workerCount = Math.min(4, pendingItems.length);
+		const workerCount = Math.min(4, toPrepare.length);
 
 		async function runWorker() {
-			while (cursor < pendingItems.length) {
-				const currentIdx = cursor++;
-				const entry = pendingItems[currentIdx];
-				const prepared = await inspectAndPrepareFile(entry.file);
+			while (cursor < toPrepare.length) {
+				const targetId = toPrepare[cursor++];
+				const currentItem = attachedFiles.find((f) => f.id === targetId);
+				if (!currentItem) {
+					preparingIds.delete(targetId);
+					continue;
+				}
 
-				// Guard if user removed/cleared while worker was inspecting
-				const stillPresent = attachedFiles.some((f) => f.id === entry.id);
+				const prepared = await inspectAndPrepareFile(currentItem.file);
+				preparingIds.delete(targetId);
+
+				const stillPresent = attachedFiles.some((f) => f.id === targetId);
 				if (!stillPresent) {
 					revokeObjectUrl(prepared.objectUrl);
 					continue;
 				}
 
 				attachedFiles = attachedFiles.map((item) =>
-					item.id === entry.id
+					item.id === targetId
 						? {
 								...item,
 								status: 'ready',
@@ -215,7 +226,50 @@
 		}
 
 		await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-		appendLog('FILE', `Prepared previews & digests for ${pendingItems.length} uploaded file(s)`);
+	}
+
+	async function handleAddFiles(entries: DroppedFileEntry[]) {
+		if (entries.length === 0) return;
+
+		const now = Date.now();
+		const addedAt = formatTimestamp();
+		const queuedItems: AttachedFileItem[] = entries.map(({ file, relativePath }, idx) => {
+			const id = `${file.name}-${file.size}-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+			const textLike = isLikelyTextExtension(file.name, file.type);
+			return {
+				id,
+				file,
+				name: file.name,
+				relativePath,
+				size: file.size,
+				type: file.type,
+				extension: getFileExtension(file.name),
+				sha256: '',
+				addedAt,
+				status: 'queued',
+				previewKind: textLike ? 'data-text' : 'binary',
+				previewText: '',
+				hexPreview: '',
+				analysis: {
+					isFullDoc: false,
+					tagCount: 0,
+					scriptCount: 0,
+					styleCount: 0,
+					formCount: 0,
+					iframeCount: 0,
+					uniqueTags: [],
+					formatLabel: textLike ? 'QUEUED TEXT' : 'QUEUED FILE',
+					formatKind: 'text',
+					isBinaryLikely: !textLike,
+					lineCount: 0,
+					inspected: false
+				}
+			};
+		});
+
+		attachedFiles = [...attachedFiles, ...queuedItems];
+		uploadErrorMsg = null;
+		appendLog('FILE', `Queued ${queuedItems.length} file(s) instantaneously (lazy preview ready)`);
 	}
 
 	function handleRemoveFile(id: string) {
@@ -293,27 +347,79 @@
 	}
 
 	async function handleSubmitFileUploader() {
-		if (attachedFiles.length === 0) return;
-		const manifest = attachedFiles
-			.map((item) => `${item.name}:${item.size}:${item.sha256}`)
-			.join('|');
-		const digest = await computeSha256(manifest);
-		const target = targetLabel.trim() || 'unnamed-target';
-		const summary = `${uploaderStats.fileCount} file(s) · ${formatBytes(uploaderStats.totalBytes)} · ${uploaderStats.extensions.join(', ')}`;
+		if (attachedFiles.length === 0 || isUploadingToRust) return;
 
-		uploaderReceipt = {
-			id: `up-${Date.now()}`,
-			session: 'uploader',
-			target,
-			summary,
-			digest,
-			submittedAt: formatTimestamp()
+		const target = targetLabel.trim() || 'session-alpha-01';
+		const controller = new AbortController();
+		uploadAbortController = controller;
+		isUploadingToRust = true;
+		uploadErrorMsg = null;
+		uploadProgress = {
+			uploadedFiles: 0,
+			failedFiles: 0,
+			uploadedBytes: 0,
+			totalFiles: attachedFiles.length,
+			totalBytes: uploaderStats.totalBytes,
+			completedBatches: 0,
+			totalBatches: Math.ceil(attachedFiles.length / 64),
+			throughputMbS: 0,
+			targetDir: '',
+			errors: []
 		};
 
 		appendLog(
 			'SUBMIT',
-			`[FILE UPLOADER SUBMIT] Target="${target}" · ${summary} · MANIFEST:${digest.slice(0, 12)}`
+			`Streaming ${attachedFiles.length} file(s) (${formatBytes(uploaderStats.totalBytes)}) to Rust engine -> media/${target}`
 		);
+
+		try {
+			const result = await uploadFilesInParallel(attachedFiles, target, {
+				concurrency: 6,
+				signal: controller.signal,
+				onProgress: (prog) => {
+					uploadProgress = prog;
+				}
+			});
+
+			uploadProgress = result;
+			const manifestSeed = `${result.uploadedFiles}:${result.uploadedBytes}:${result.targetDir}`;
+			const digest = await computeSha256(manifestSeed);
+			const summary = `${result.uploadedFiles}/${result.totalFiles} saved (${formatBytes(result.uploadedBytes)}) · ${result.throughputMbS} MB/s -> ${result.targetDir || '/media'}`;
+
+			uploaderReceipt = {
+				id: `up-${Date.now()}`,
+				session: 'uploader',
+				target,
+				summary,
+				digest,
+				submittedAt: formatTimestamp()
+			};
+
+			if (result.failedFiles > 0) {
+				uploadErrorMsg = `${result.failedFiles} file(s) failed: ${result.errors[0] ?? 'check server log'}`;
+				appendLog('WARN', `Rust upload completed with errors: ${result.failedFiles} failed`);
+			} else {
+				appendLog('SUBMIT', `[RUST MEDIA UPLOADED] ${summary}`);
+			}
+
+			await refreshRustHealth();
+		} catch (err) {
+			if (err instanceof DOMException && err.name === 'AbortError') {
+				uploadErrorMsg = 'Upload cancelled by user.';
+				appendLog('WARN', 'Rust multipart upload cancelled by user');
+			} else {
+				const msg = err instanceof Error ? err.message : 'Unable to reach Rust /api/upload';
+				uploadErrorMsg = `Rust upload error: ${msg}. Ensure backend server is running on port 8080.`;
+				appendLog('WARN', `Rust upload error: ${msg}`);
+			}
+		} finally {
+			isUploadingToRust = false;
+			uploadAbortController = null;
+		}
+	}
+
+	function handleCancelUpload() {
+		uploadAbortController?.abort();
 	}
 
 	function clearLogs() {
@@ -442,6 +548,7 @@
 					{selectedFileId}
 					theme={themeCtx?.current ?? 'dark'}
 					onSelectFile={(id) => (selectedFileId = id)}
+					onEnsurePrepared={ensureFilesPrepared}
 				/>
 			{/if}
 		</div>
@@ -566,6 +673,23 @@
 							<span class="off-pill">EDITOR: OFF</span>
 						</div>
 
+						<div class="rust-status-bar mono">
+							<span>
+								RUST ENGINE:
+								<strong class:rust-on={Boolean(rustHealth?.ok)} class:rust-off={!rustHealth?.ok}>
+									{rustHealth?.ok ? `ONLINE (${rustHealth.max_concurrent_io} IO)` : 'OFFLINE'}
+								</strong>
+							</span>
+							<button
+								type="button"
+								class="link-reset mono"
+								onclick={refreshRustHealth}
+								title={rustHealth?.media_dir || 'Check Rust backend /api/health'}
+							>
+								PING
+							</button>
+						</div>
+
 						{#if inspectedFile}
 							<div class="inspect-banner mono">
 								<span>INSPECTING: {inspectedFile.name}</span>
@@ -671,29 +795,68 @@
 						<!-- Dedicated Submit Section for File Uploader ONLY -->
 						<div class="submit-box">
 							<div class="submit-head mono">
-								<span>FILE UPLOADER SUBMIT</span>
+								<span>RUST MEDIA UPLOAD</span>
 								<span>{attachedFiles.length > 0 ? `${attachedFiles.length} READY` : 'NO FILES'}</span>
 							</div>
 							<button
 								id="submit-file-uploader"
 								type="button"
 								class="cyber-btn cyber-btn-primary submit-btn"
-								disabled={attachedFiles.length === 0}
+								disabled={attachedFiles.length === 0 || isUploadingToRust}
 								onclick={handleSubmitFileUploader}
 							>
 								<CyberIcon name="upload" size={15} />
-								<span>SUBMIT FILE UPLOADER</span>
+								<span>
+									{isUploadingToRust
+										? `UPLOADING (${uploadProgress?.uploadedFiles ?? 0}/${attachedFiles.length})...`
+										: 'SUBMIT FILE UPLOADER'}
+								</span>
 							</button>
+							{#if isUploadingToRust}
+								<button
+									type="button"
+									class="cyber-btn cyber-btn-danger reset-btn"
+									onclick={handleCancelUpload}
+								>
+									<span>CANCEL UPLOAD</span>
+								</button>
+							{/if}
 							<button
 								type="button"
 								class="cyber-btn cyber-btn-danger reset-btn"
-								disabled={attachedFiles.length === 0 && !uploaderReceipt}
+								disabled={(attachedFiles.length === 0 && !uploaderReceipt) || isUploadingToRust}
 								onclick={handleClearFiles}
 							>
 								<CyberIcon name="trash" size={14} />
 								<span>RESET FILE UPLOADER</span>
 							</button>
 						</div>
+
+						{#if uploadProgress && (isUploadingToRust || uploadProgress.completedBatches > 0)}
+							{@const pct =
+								uploadProgress.totalFiles > 0
+									? Math.round(
+											((uploadProgress.uploadedFiles + uploadProgress.failedFiles) /
+												uploadProgress.totalFiles) *
+												100
+										)
+									: 0}
+							<div class="upload-progress-box mono">
+								<div class="progress-meta">
+									<span>{uploadProgress.uploadedFiles} / {uploadProgress.totalFiles} FILES</span>
+									<span>{pct}% · {uploadProgress.throughputMbS} MB/s</span>
+								</div>
+								<div class="progress-track">
+									<div class="progress-fill" style={`width: ${pct}%`}></div>
+								</div>
+							</div>
+						{/if}
+
+						{#if uploadErrorMsg}
+							<div class="error-card mono" role="alert">
+								{uploadErrorMsg}
+							</div>
+						{/if}
 
 						{#if uploaderReceipt}
 							<div class="receipt-card mono" role="status">
@@ -963,6 +1126,71 @@
 	.off-pill {
 		color: var(--text-muted);
 		font-weight: 600;
+	}
+
+	.rust-status-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		padding: 0.45rem 0.68rem;
+		border-radius: var(--radius-sm);
+		background: var(--bg-subpanel);
+		border: 1px solid var(--border-dim);
+		font-size: 0.69rem;
+		color: var(--text-secondary);
+	}
+
+	.rust-on {
+		color: var(--status-ok);
+	}
+
+	.rust-off {
+		color: var(--status-warn);
+	}
+
+	.upload-progress-box {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		padding: 0.58rem 0.72rem;
+		border-radius: var(--radius-sm);
+		background: var(--bg-subpanel);
+		border: 1px solid var(--border-mid);
+		font-size: 0.68rem;
+		color: var(--text-secondary);
+	}
+
+	.progress-meta {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+	}
+
+	.progress-track {
+		width: 100%;
+		height: 7px;
+		border-radius: 999px;
+		background: var(--bg-input);
+		overflow: hidden;
+		border: 1px solid var(--border-subtle);
+	}
+
+	.progress-fill {
+		height: 100%;
+		background: linear-gradient(90deg, #0284c7, #00e5ff);
+		transition: width 120ms ease;
+	}
+
+	.error-card {
+		padding: 0.58rem 0.72rem;
+		border-radius: var(--radius-sm);
+		background: var(--btn-danger-bg);
+		border: 1px solid var(--btn-danger-border);
+		color: var(--btn-danger-text);
+		font-size: 0.7rem;
+		word-break: break-word;
 	}
 
 	.inspect-banner {
