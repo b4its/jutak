@@ -15,6 +15,7 @@
 		inspectUploadedFile,
 		type AttackSessionMode,
 		type AttachedFileItem,
+		type FormatSelector,
 		type SessionSubmissionReceipt
 	} from '#lib/utils/attackHelpers.ts';
 
@@ -35,6 +36,7 @@
 
 	// Session A: Text Editor state
 	let editorContent = $state(EDITOR_PRESETS[0].content);
+	let editorFormatSelector: FormatSelector = $state('auto');
 	let editorSha256 = $state('calculating...');
 	let editorReceipt: SessionSubmissionReceipt | null = $state(null);
 
@@ -60,7 +62,7 @@
 	]);
 
 	// Session-scoped Text Editor derived analysis
-	let editorFormatInfo = $derived(detectContentFormat(editorContent));
+	let editorFormatInfo = $derived(detectContentFormat(editorContent, editorFormatSelector));
 	let editorHtmlAnalysis = $derived(analyzeHtmlDocument(editorContent));
 	let editorByteSize = $derived(new TextEncoder().encode(editorContent).length);
 	let editorLineCount = $derived(editorContent === '' ? 0 : editorContent.split('\n').length);
@@ -339,6 +341,7 @@
 			{#if activeSession === 'editor'}
 				<UniversalHtmlEditor
 					bind:value={editorContent}
+					bind:formatSelector={editorFormatSelector}
 					theme={themeCtx?.current ?? 'dark'}
 					onLog={appendLog}
 				/>
@@ -713,9 +716,10 @@
 
 	.page-title {
 		margin: 0 0 0.25rem;
-		font-size: clamp(1.26rem, 2.4vw, 1.78rem);
+		font-size: clamp(1.38rem, 2.5vw, 1.92rem);
 		font-weight: 700;
-		letter-spacing: -0.02em;
+		letter-spacing: 0.03em;
+		text-transform: uppercase;
 		color: var(--text-heading);
 	}
 

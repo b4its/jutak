@@ -3,25 +3,28 @@
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import {
 		EDITOR_PRESETS,
-		HTML_TAG_SNIPPETS,
+		FORMAT_OPTIONS,
 		SOURCE_PLACEHOLDER,
 		analyzeHtmlDocument,
-		beautifyHtml,
 		buildPreviewSrcDoc,
 		detectContentFormat,
 		escapeHtml,
 		extractBodyHtml,
 		formatBytes,
+		formatContentByKind,
+		getSnippetsForFormat,
 		mergeBodyHtml,
 		unescapeHtml,
 		wrapHtml5Document,
-		type EditorMode
+		type EditorMode,
+		type FormatSelector
 	} from '#lib/utils/attackHelpers.ts';
 
 	interface Props {
 		value?: string;
 		activeFilename?: string | null;
 		theme?: 'dark' | 'light';
+		formatSelector?: FormatSelector;
 		onLog?: (category: string, message: string) => void;
 	}
 
@@ -29,6 +32,7 @@
 		value = $bindable(''),
 		activeFilename = null,
 		theme = 'dark',
+		formatSelector = $bindable<FormatSelector>('auto'),
 		onLog
 	}: Props = $props();
 
@@ -61,10 +65,11 @@
 	let lastRichOutput = '';
 	let savedRange: Range | null = null;
 
-	let formatInfo = $derived(detectContentFormat(value));
+	let formatInfo = $derived(detectContentFormat(value, formatSelector));
 	let htmlStats = $derived(analyzeHtmlDocument(value));
 	let wrapperInfo = $derived(extractBodyHtml(value));
-	let previewSrcDoc = $derived(buildPreviewSrcDoc(value, previewDark));
+	let previewSrcDoc = $derived(buildPreviewSrcDoc(value, previewDark, formatSelector));
+	let activeSnippets = $derived(getSnippetsForFormat(formatInfo.kind));
 
 	let lineCount = $derived(value === '' ? 1 : value.split('\n').length);
 	let charCount = $derived(value.length);
@@ -187,20 +192,22 @@
 		const preset = EDITOR_PRESETS.find((item) => item.id === selectedPresetId);
 		if (!preset) return;
 		value = preset.content;
+		formatSelector = 'auto';
 		if (mode === 'rich') {
 			syncRichDomFromValue();
 		}
-		emitLog('TEMPLATE', `Loaded "${preset.label}" template (${formatBytes(preset.content.length)})`);
+		emitLog('TEMPLATE', `Loaded "${preset.label}" (${formatBytes(preset.content.length)})`);
 		selectedPresetId = '';
 	}
 
 	function handleBeautify() {
 		if (!value.trim()) return;
-		value = beautifyHtml(value);
+		const { formatted, note } = formatContentByKind(value, formatInfo.kind);
+		value = formatted;
 		if (mode === 'rich') {
 			syncRichDomFromValue();
 		}
-		emitLog('FORMAT', 'Beautified HTML markup indentation');
+		emitLog('FORMAT', note);
 	}
 
 	function handleEscapeToggle(escape: boolean) {
@@ -313,10 +320,9 @@
 	}
 
 	function handleDownload() {
-		const isHtml = formatInfo.kind === 'html-doc' || formatInfo.kind === 'html-frag';
-		const ext = isHtml ? 'html' : formatInfo.kind === 'json' ? 'json' : 'txt';
+		const ext = formatInfo.ext || 'txt';
 		const downloadName = activeFilename ? `edited-${activeFilename}` : `jutak-payload.${ext}`;
-		const blob = new Blob([value], { type: isHtml ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8' });
+		const blob = new Blob([value], { type: formatInfo.mime || 'text/plain;charset=utf-8' });
 		const url = URL.createObjectURL(blob);
 		const anchor = document.createElement('a');
 		anchor.href = url;
@@ -440,9 +446,9 @@
 				</button>
 			</div>
 		{:else}
-			<div class="toolbar-group" aria-label="Quick HTML tag insertion">
-				<span class="tool-caption mono">TAGS:</span>
-				{#each HTML_TAG_SNIPPETS as snip (snip.label)}
+			<div class="toolbar-group" aria-label="Quick format snippets">
+				<span class="tool-caption mono">SNIPPETS:</span>
+				{#each activeSnippets as snip (snip.label)}
 					<button
 						type="button"
 						class="tool-btn"
@@ -458,23 +464,34 @@
 		<div class="toolbar-actions">
 			<select
 				class="preset-select mono"
+				aria-label="Select editor format mode"
+				bind:value={formatSelector}
+				onchange={() => emitLog('FORMAT', `Format mode set to ${formatSelector.toUpperCase()}`)}
+			>
+				{#each FORMAT_OPTIONS as opt (opt.value)}
+					<option value={opt.value}>{opt.label}</option>
+				{/each}
+			</select>
+
+			<select
+				class="preset-select mono"
 				aria-label="Insert template preset"
 				bind:value={selectedPresetId}
 				onchange={handleApplyPreset}
 			>
-				<option value="">+ TEMPLATE PRESET...</option>
+				<option value="">+ FORMAT PRESET...</option>
 				{#each EDITOR_PRESETS as preset (preset.id)}
 					<option value={preset.id}>{preset.label}</option>
 				{/each}
 			</select>
 
-			{#if !htmlStats.isFullDoc}
+			{#if !htmlStats.isFullDoc && (formatInfo.kind === 'html-frag' || formatInfo.kind === 'text')}
 				<button type="button" class="cyber-btn btn-xs" onclick={wrapAsFullHtml5} title="Wrap current content in full HTML5 document">
 					WRAP HTML5
 				</button>
 			{/if}
 
-			<button type="button" class="cyber-btn btn-xs" onclick={handleBeautify} disabled={!value.trim()} title="Format / indent HTML">
+			<button type="button" class="cyber-btn btn-xs" onclick={handleBeautify} disabled={!value.trim()} title="Format / beautify active format">
 				FORMAT
 			</button>
 			<button type="button" class="cyber-btn cyber-btn-ghost btn-xs" onclick={() => handleEscapeToggle(true)} disabled={!value} title="Escape HTML entities">
