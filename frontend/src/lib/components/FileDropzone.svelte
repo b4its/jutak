@@ -13,6 +13,7 @@
 		loadingFileId?: string | null;
 		onAddFiles: (files: File[]) => void;
 		onRemoveFile: (id: string) => void;
+		onRemoveFiles?: (ids: string[]) => void;
 		onClearFiles: () => void;
 		onSelectFile?: (id: string | null) => void;
 		onLoadToEditor?: (item: AttachedFileItem, mode: 'replace' | 'append') => void;
@@ -24,6 +25,7 @@
 		loadingFileId = null,
 		onAddFiles,
 		onRemoveFile,
+		onRemoveFiles,
 		onClearFiles,
 		onSelectFile,
 		onLoadToEditor
@@ -33,6 +35,8 @@
 	let isDragging = $state(false);
 	let dragDepth = $state(0);
 	let searchQuery = $state('');
+	let checkedIds = $state<Record<string, boolean>>({});
+	let lastCheckedIndex = $state<number | null>(null);
 
 	let totalBytes = $derived(files.reduce((sum, item) => sum + item.size, 0));
 	let analyzingCount = $derived(files.filter((f) => f.status === 'analyzing').length);
@@ -46,6 +50,80 @@
 				item.analysis.formatLabel.toLowerCase().includes(q)
 		);
 	});
+	let checkedList = $derived(files.filter((f) => checkedIds[f.id]).map((f) => f.id));
+	let allFilteredChecked = $derived(
+		filteredFiles.length > 0 && filteredFiles.every((f) => Boolean(checkedIds[f.id]))
+	);
+
+	// Prune checked IDs that no longer exist in files
+	$effect(() => {
+		const validSet = new Set(files.map((f) => f.id));
+		let changed = false;
+		const next: Record<string, boolean> = {};
+		for (const [id, isChecked] of Object.entries(checkedIds)) {
+			if (isChecked && validSet.has(id)) {
+				next[id] = true;
+			} else if (isChecked) {
+				changed = true;
+			}
+		}
+		if (changed) {
+			checkedIds = next;
+		}
+	});
+
+	function handleToggleCheck(id: string, index: number, event: MouseEvent) {
+		const nextState = !checkedIds[id];
+		const updated = { ...checkedIds };
+
+		if (event.shiftKey && lastCheckedIndex !== null) {
+			const start = Math.min(lastCheckedIndex, index);
+			const end = Math.max(lastCheckedIndex, index);
+			for (let i = start; i <= end; i++) {
+				const target = filteredFiles[i];
+				if (target) {
+					if (nextState) updated[target.id] = true;
+					else delete updated[target.id];
+				}
+			}
+		} else if (nextState) {
+			updated[id] = true;
+		} else {
+			delete updated[id];
+		}
+
+		checkedIds = updated;
+		lastCheckedIndex = index;
+	}
+
+	function handleToggleSelectAll() {
+		const updated = { ...checkedIds };
+		if (allFilteredChecked) {
+			for (const item of filteredFiles) {
+				delete updated[item.id];
+			}
+		} else {
+			for (const item of filteredFiles) {
+				updated[item.id] = true;
+			}
+		}
+		checkedIds = updated;
+	}
+
+	function handleDeleteSelected() {
+		if (checkedList.length === 0) return;
+		const toDelete = [...checkedList];
+		checkedIds = {};
+		lastCheckedIndex = null;
+
+		if (onRemoveFiles) {
+			onRemoveFiles(toDelete);
+		} else {
+			for (const id of toDelete) {
+				onRemoveFile(id);
+			}
+		}
+	}
 
 	function triggerFilePicker() {
 		fileInputEl?.click();
@@ -204,12 +282,55 @@
 				</div>
 			{/if}
 
+			<div class="bulk-bar">
+				<label class="select-all-label mono">
+					<input
+						type="checkbox"
+						class="cyber-checkbox"
+						checked={allFilteredChecked}
+						onchange={handleToggleSelectAll}
+					/>
+					<span>{allFilteredChecked ? 'DESELECT ALL' : 'SELECT ALL'}</span>
+				</label>
+
+				<div class="bulk-actions">
+					{#if checkedList.length > 0}
+						<span class="cyber-badge cyber-badge-cyan">
+							{checkedList.length} SELECTED
+						</span>
+						<button
+							type="button"
+							id="delete-selected-files"
+							class="cyber-btn cyber-btn-danger btn-compact"
+							onclick={handleDeleteSelected}
+						>
+							<CyberIcon name="trash" size={13} />
+							<span>DELETE SELECTED ({checkedList.length})</span>
+						</button>
+					{:else}
+						<span class="bulk-hint mono">Check items (Shift+click range) to delete</span>
+					{/if}
+				</div>
+			</div>
+
 			<ul class="file-list" aria-label="Uploaded files">
 				{#each filteredFiles as item, idx (item.id)}
 					{@const textCapable = isLikelyTextExtension(item.name, item.type)}
 					{@const isSelected = selectedFileId === item.id}
-					<li class="file-row" class:file-row-selected={isSelected}>
+					{@const isChecked = Boolean(checkedIds[item.id])}
+					<li
+						class="file-row"
+						class:file-row-selected={isSelected}
+						class:file-row-checked={isChecked}
+					>
 						<div class="file-main">
+							<input
+								type="checkbox"
+								class="cyber-checkbox"
+								checked={isChecked}
+								aria-label={`Select ${item.name} for deletion`}
+								onclick={(e) => handleToggleCheck(item.id, idx, e)}
+							/>
 							<span class="row-num mono">#{String(idx + 1).padStart(2, '0')}</span>
 							<span class="ext-pill mono" class:ext-text={textCapable}>
 								{item.extension}
@@ -490,10 +611,58 @@
 		transition: border-color 140ms ease;
 	}
 
+	.bulk-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		padding: 0.45rem 0.65rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+	}
+
+	.select-all-label {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.7rem;
+		font-weight: 700;
+		color: var(--text-secondary);
+		cursor: pointer;
+		user-select: none;
+	}
+
+	.bulk-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.45rem;
+	}
+
+	.bulk-hint {
+		font-size: 0.66rem;
+		color: var(--text-muted);
+	}
+
+	.cyber-checkbox {
+		width: 15px;
+		height: 15px;
+		accent-color: var(--cyber-cyan);
+		cursor: pointer;
+		flex-shrink: 0;
+	}
+
 	.file-row:hover,
-	.file-row-selected {
+	.file-row-selected,
+	.file-row-checked {
 		border-color: var(--cyber-cyan);
 		box-shadow: var(--shadow-glow);
+	}
+
+	.file-row-checked {
+		background: var(--bg-hover);
 	}
 
 	.file-main {
