@@ -446,6 +446,12 @@ mod tests {
         assert_eq!(listed_json.len(), 50);
         assert!(has_more_json);
         assert!(listed_json.iter().all(|e| e.relative_path.starts_with("json/")));
+        assert!(
+            listed_json
+                .iter()
+                .all(|e| !e.relative_path.starts_with("json/item-")),
+            "Stored files should use timestamp+type SHA-256 filenames instead of original names"
+        );
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&temp_media).await;
@@ -528,8 +534,41 @@ mod tests {
         assert!(mixed_resp.contains("200 OK"), "Expected 200 partial response, got: {mixed_resp}");
         assert!(mixed_resp.contains("\"uploaded_count\":2"), "Expected 2 uploaded: {mixed_resp}");
         assert!(mixed_resp.contains("\"failed_count\":1"), "Expected 1 failed: {mixed_resp}");
-        assert!(temp_media.join("json/good.json").exists());
-        assert!(temp_media.join("csv/good.csv").exists());
+        assert!(mixed_resp.contains("\"original_name\":\"good.json\""));
+        assert!(mixed_resp.contains("\"original_name\":\"good.csv\""));
+        assert!(
+            !temp_media.join("json/good.json").exists(),
+            "Original filename should be replaced by hashed filename"
+        );
+        assert!(
+            !temp_media.join("csv/good.csv").exists(),
+            "Original filename should be replaced by hashed filename"
+        );
+
+        let json_entries: Vec<_> = std::fs::read_dir(temp_media.join("json"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        let csv_entries: Vec<_> = std::fs::read_dir(temp_media.join("csv"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(json_entries.len(), 1);
+        assert_eq!(csv_entries.len(), 1);
+        let json_name = json_entries[0].file_name().to_string_lossy().to_string();
+        let csv_name = csv_entries[0].file_name().to_string_lossy().to_string();
+        let json_stem = json_name.strip_suffix(".json").expect("json ext");
+        let csv_stem = csv_name.strip_suffix(".csv").expect("csv ext");
+        assert!(
+            json_stem.len() == 64
+                && json_stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "Unexpected json hashed name: {json_name}"
+        );
+        assert!(
+            csv_stem.len() == 64
+                && csv_stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "Unexpected csv hashed name: {csv_name}"
+        );
         assert!(!temp_media.join("pdf").exists());
 
         server.abort();

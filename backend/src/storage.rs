@@ -6,11 +6,38 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{RwLock, Semaphore};
 
 const STREAM_WRITE_BUF_BYTES: usize = 64 * 1024;
+static LAST_FILENAME_TS_NANOS: AtomicU64 = AtomicU64::new(0);
+
+fn next_monotonic_timestamp_nanos() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+
+    let mut current = LAST_FILENAME_TS_NANOS.load(Ordering::Relaxed);
+    loop {
+        let next = if now > current {
+            now
+        } else {
+            current.saturating_add(1)
+        };
+        match LAST_FILENAME_TS_NANOS.compare_exchange_weak(
+            current,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct MediaStorage {
@@ -55,6 +82,22 @@ impl MediaStorage {
             total_uploaded_bytes: Arc::new(AtomicU64::new(0)),
             active_uploads: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Generates a collision-resistant SHA-256 filename from a given UNIX nanosecond
+    /// timestamp and file type (`SHA256("{timestamp_nanos}:{ext}")`).
+    pub fn hash_filename_from_parts(timestamp_nanos: u64, ext: &str) -> String {
+        let normalized_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        let formula = format!("{timestamp_nanos}:{normalized_ext}");
+        let digest = hex::encode(Sha256::digest(formula.as_bytes()));
+        format!("{digest}.{normalized_ext}")
+    }
+
+    /// Generates a unique SHA-256 hashed filename derived from the monotonic UNIX
+    /// nanosecond timestamp and validated file type.
+    pub fn generate_hashed_filename(ext: &str) -> String {
+        let timestamp_nanos = next_monotonic_timestamp_nanos();
+        Self::hash_filename_from_parts(timestamp_nanos, ext)
     }
 
     pub fn sanitize_session(raw: &str) -> String {
@@ -240,13 +283,12 @@ impl MediaStorage {
         let safe_rel = Self::sanitize_relative_path(raw_filename);
         let file_type = Self::classify_type_dir(raw_filename, &safe_rel)?;
         let type_dir = self.root_dir.join(&file_type);
-        let candidate_path = type_dir.join(&safe_rel);
+        let hashed_filename = Self::generate_hashed_filename(&file_type);
+        let candidate_path = type_dir.join(&hashed_filename);
 
-        if let Some(parent) = candidate_path.parent() {
-            self.ensure_dir_cached(parent)
-                .await
-                .map_err(|e| format!("Failed creating directory: {e}"))?;
-        }
+        self.ensure_dir_cached(&type_dir)
+            .await
+            .map_err(|e| format!("Failed creating directory: {e}"))?;
 
         // Bound simultaneous open file descriptors to keep NVMe/ext4 throughput stable at massive scale
         let _permit = self
@@ -538,5 +580,37 @@ mod tests {
         assert!(p1.exists() && p2.exists());
 
         let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[test]
+    fn hashed_filenames_follow_timestamp_and_type_formula() {
+        use sha2::{Digest, Sha256};
+
+        let ts: u64 = 1_796_406_947_123_456_789;
+        let expected_json = format!(
+            "{}.json",
+            hex::encode(Sha256::digest(format!("{ts}:json").as_bytes()))
+        );
+        let expected_csv = format!(
+            "{}.csv",
+            hex::encode(Sha256::digest(format!("{ts}:csv").as_bytes()))
+        );
+
+        assert_eq!(MediaStorage::hash_filename_from_parts(ts, "JSON"), expected_json);
+        assert_eq!(MediaStorage::hash_filename_from_parts(ts, ".csv"), expected_csv);
+        assert_ne!(expected_json, expected_csv);
+
+        let mut seen = std::collections::HashSet::with_capacity(2000);
+        for i in 0..2000 {
+            let ext = if i % 2 == 0 { "json" } else { "csv" };
+            let name = MediaStorage::generate_hashed_filename(ext);
+            let stem = name.strip_suffix(&format!(".{ext}")).expect("extension present");
+            assert_eq!(stem.len(), 64, "SHA-256 hex digest must be 64 chars: {name}");
+            assert!(
+                stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "Filename stem must be lowercase hex: {name}"
+            );
+            assert!(seen.insert(name), "Collision detected in hashed filenames");
+        }
     }
 }
