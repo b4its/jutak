@@ -201,12 +201,12 @@
 <section class="cyber-panel file-bay" aria-labelledby="file-bay-heading">
 	<header class="cyber-panel-header">
 		<div class="terminal-label" id="file-bay-heading">
-			<CyberIcon name="upload" size={15} />
-			<span>01 // FILE_INPUT_BAY</span>
+			<CyberIcon name="upload" size={16} />
+			<span>CSV &amp; JSON File Uploader</span>
 		</div>
 		<div class="header-meta">
 			<span class="cyber-badge cyber-badge-cyan">
-				{files.length} {files.length === 1 ? 'FILE' : 'FILES'}
+				{files.length} {files.length === 1 ? 'File' : 'Files'}
 			</span>
 			{#if files.length > 0}
 				<button
@@ -216,7 +216,7 @@
 					title="Clear all attached files"
 				>
 					<CyberIcon name="trash" size={13} />
-					<span>CLEAR</span>
+					<span>Clear</span>
 				</button>
 			{/if}
 		</div>
@@ -246,32 +246,28 @@
 			ondragleave={handleDragLeave}
 			ondrop={handleDrop}
 		>
-			<span class="corner tl" aria-hidden="true"></span>
-			<span class="corner tr" aria-hidden="true"></span>
-			<span class="corner bl" aria-hidden="true"></span>
-			<span class="corner br" aria-hidden="true"></span>
-
 			<div class="drop-icon-wrap" aria-hidden="true">
-				<CyberIcon name="upload" size={24} />
+				<CyberIcon name="upload" size={22} />
 			</div>
 
 			<div class="drop-copy">
 				<p class="drop-title">
 					{#if isDragging}
-						RELEASE TO INGEST PAYLOAD FILES
+						Release to queue CSV &amp; JSON files
 					{:else}
-						DROP FILES HERE OR <span class="highlight">CLICK TO BROWSE</span>
+						Drop CSV or JSON datasets here, or <span class="highlight">browse files</span>
 					{/if}
 				</p>
-				<p class="drop-subtitle mono">
-					UNLIMITED MULTI-FILE &amp; FOLDER DROP · ONLY CSV (.csv) &amp; JSON (.json) ALLOWED
-				</p>
+				<div class="drop-pills">
+					<span class="cyber-badge cyber-badge-csv">.CSV -> media/csv/</span>
+					<span class="cyber-badge cyber-badge-json">.JSON -> media/json/</span>
+				</div>
 			</div>
 
 			<div class="drop-cta">
 				<span class="cyber-btn cyber-btn-primary">
 					<CyberIcon name="plus" size={14} />
-					<span>SELECT FILES</span>
+					<span>Select Files</span>
 				</span>
 			</div>
 		</div>
@@ -357,7 +353,11 @@
 								onclick={(e) => handleToggleCheck(item.id, idx, e)}
 							/>
 							<span class="row-num mono">#{String(idx + 1).padStart(2, '0')}</span>
-							<span class="ext-pill mono" class:ext-text={dataCapable}>
+							<span
+								class="ext-pill mono"
+								class:ext-csv={item.extension === 'CSV'}
+								class:ext-json={item.extension === 'JSON' || !dataCapable}
+							>
 								{item.extension}
 							</span>
 							<div class="file-info">
@@ -365,11 +365,11 @@
 								<div class="file-meta mono">
 									<span>{formatBytes(item.size)}</span>
 									<span>·</span>
-									<span>
+									<span class:meta-err={item.analysis.inspected && !item.analysis.valid}>
 										{item.status === 'analyzing'
-											? 'ANALYZING...'
+											? 'Analyzing...'
 											: item.status === 'queued'
-												? 'QUEUED (LAZY PREVIEW)'
+												? 'Queued'
 												: item.analysis.formatLabel}
 									</span>
 									{#if !item.analysis.isBinaryLikely && item.analysis.lineCount > 0}
@@ -400,7 +400,7 @@
 									title={isSelected ? 'Show all files preview & aggregate analysis' : 'Preview & inspect this file'}
 								>
 									<CyberIcon name="eye" size={13} />
-									<span>{isSelected ? 'PREVIEWING' : 'PREVIEW / INSPECT'}</span>
+									<span>{isSelected ? 'Focused' : 'Inspect'}</span>
 								</button>
 							{/if}
 							{#if onLoadToEditor}
@@ -453,9 +453,9 @@
 				</div>
 			{/if}
 		{:else}
-			<div class="empty-queue mono">
-				<span class="prompt">&gt;_</span>
-				<span>No files queued yet. Drop or select .csv or .json files to inspect &amp; upload to media/csv and media/json.</span>
+			<div class="empty-queue">
+				<CyberIcon name="folder" size={15} />
+				<span>Queue is empty. Drop or select <strong>.csv</strong> / <strong>.json</strong> datasets above to preview and upload into <code>media/</code>.</span>
 			</div>
 		{/if}
 	</div>
@@ -499,10 +499,10 @@
 		align-items: center;
 		justify-content: center;
 		text-align: center;
-		gap: 0.75rem;
-		padding: 1.45rem 1rem;
+		gap: 0.72rem;
+		padding: 1.35rem 1rem;
 		border-radius: var(--radius-md);
-		border: 1px dashed var(--border-mid);
+		border: 1.5px dashed var(--border-mid);
 		background: var(--bg-dropzone);
 		cursor: pointer;
 		transition:
@@ -514,85 +514,54 @@
 
 	.dropzone:hover,
 	.dropzone-active {
-		border-color: var(--cyber-cyan);
+		border-color: var(--cyber-sky);
 		border-style: solid;
 		background: var(--bg-dropzone-active);
 		box-shadow: var(--shadow-glow);
 	}
 
 	.dropzone-active {
-		transform: scale(0.995);
-	}
-
-	.corner {
-		position: absolute;
-		width: 11px;
-		height: 11px;
-		border-color: var(--cyber-cyan);
-		border-style: solid;
-		opacity: 0.75;
-		pointer-events: none;
-	}
-
-	.corner.tl {
-		top: 6px;
-		left: 6px;
-		border-width: 2px 0 0 2px;
-	}
-	.corner.tr {
-		top: 6px;
-		right: 6px;
-		border-width: 2px 2px 0 0;
-	}
-	.corner.bl {
-		bottom: 6px;
-		left: 6px;
-		border-width: 0 0 2px 2px;
-	}
-	.corner.br {
-		bottom: 6px;
-		right: 6px;
-		border-width: 0 2px 2px 0;
+		transform: scale(0.996);
 	}
 
 	.drop-icon-wrap {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 48px;
-		height: 48px;
+		width: 44px;
+		height: 44px;
 		border-radius: 12px;
-		color: var(--cyber-cyan);
-		background: var(--badge-cyan-bg);
-		border: 1px solid var(--badge-cyan-border);
-		box-shadow: var(--shadow-glow);
+		color: #ffffff;
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+		box-shadow: 0 4px 14px rgba(37, 99, 235, 0.25);
 	}
 
 	.drop-copy {
 		display: flex;
 		flex-direction: column;
-		gap: 0.25rem;
+		align-items: center;
+		gap: 0.45rem;
 	}
 
 	.drop-title {
 		margin: 0;
-		font-size: 0.88rem;
+		font-size: 0.92rem;
 		font-weight: 600;
-		letter-spacing: 0.04em;
-		color: var(--text-primary);
+		color: var(--text-heading);
 	}
 
 	.highlight {
-		color: var(--cyber-cyan);
+		color: var(--cyber-sky);
 		text-decoration: underline;
 		text-underline-offset: 3px;
 	}
 
-	.drop-subtitle {
-		margin: 0;
-		font-size: 0.69rem;
-		color: var(--text-muted);
-		letter-spacing: 0.04em;
+	.drop-pills {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		flex-wrap: wrap;
+		gap: 0.4rem;
 	}
 
 	.drop-cta {
@@ -649,13 +618,23 @@
 	.file-row {
 		position: relative;
 		display: flex;
-		flex-direction: column;
-		gap: 0.55rem;
-		padding: 0.65rem 0.75rem;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.55rem 0.75rem;
+		padding: 0.55rem 0.75rem;
 		border-radius: var(--radius-sm);
 		border: 1px solid var(--border-dim);
-		background: var(--bg-subpanel);
+		background: var(--bg-panel);
 		transition: border-color 140ms ease, background-color 140ms ease;
+	}
+
+	.file-main {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+		min-width: 0;
+		flex: 1 1 280px;
 	}
 
 	.file-record-hit {
@@ -744,29 +723,33 @@
 		background: var(--bg-hover);
 	}
 
-	.file-main {
-		display: flex;
-		align-items: center;
-		gap: 0.65rem;
-		min-width: 0;
-	}
-
 	.ext-pill {
 		flex-shrink: 0;
-		padding: 0.25rem 0.45rem;
-		border-radius: 5px;
+		padding: 0.22rem 0.48rem;
+		border-radius: 6px;
 		font-size: 0.67rem;
 		font-weight: 700;
-		letter-spacing: 0.05em;
+		letter-spacing: 0.04em;
 		background: var(--badge-bg);
 		border: 1px solid var(--badge-border);
 		color: var(--badge-text);
 	}
 
-	.ext-pill.ext-text {
-		background: var(--badge-cyan-bg);
-		border-color: var(--badge-cyan-border);
-		color: var(--badge-cyan-text);
+	.ext-pill.ext-csv {
+		background: var(--csv-bg);
+		border-color: var(--csv-border);
+		color: var(--csv-accent);
+	}
+
+	.ext-pill.ext-json {
+		background: var(--json-bg);
+		border-color: var(--json-border);
+		color: var(--json-accent);
+	}
+
+	.meta-err {
+		color: var(--status-danger);
+		font-weight: 600;
 	}
 
 	.file-info {
@@ -818,18 +801,19 @@
 	.empty-queue {
 		display: flex;
 		align-items: center;
-		gap: 0.5rem;
-		padding: 0.65rem 0.75rem;
+		gap: 0.55rem;
+		padding: 0.72rem 0.85rem;
 		border-radius: var(--radius-sm);
 		border: 1px solid var(--border-subtle);
 		background: var(--bg-subpanel);
-		font-size: 0.73rem;
-		color: var(--text-muted);
+		font-size: 0.8rem;
+		color: var(--text-secondary);
 	}
 
-	.prompt {
-		color: var(--cyber-cyan);
-		font-weight: 700;
+	.empty-queue code {
+		font-family: var(--font-mono);
+		font-size: 0.76rem;
+		color: var(--cyber-sky);
 	}
 
 	@media (max-width: 640px) {

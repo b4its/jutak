@@ -107,41 +107,53 @@
 		<header class="card-head">
 			<div class="card-identity">
 				<span class="index-badge mono">#{String(index + 1).padStart(2, '0')}</span>
-				<span class="ext-chip mono">{item.extension}</span>
+				<span
+					class="ext-chip mono"
+					class:ext-csv={item.extension === 'CSV'}
+					class:ext-json={item.extension !== 'CSV'}
+				>
+					{item.extension}
+				</span>
 				<span class="card-filename mono" title={item.name}>{item.name}</span>
 			</div>
 
 			<div class="card-meta-actions">
-				<span class="cyber-badge">{item.analysis.formatLabel}</span>
+				<span
+					class="cyber-badge"
+					class:cyber-badge-csv={item.analysis.formatKind === 'csv' && item.analysis.valid}
+					class:cyber-badge-json={item.analysis.formatKind === 'json' && item.analysis.valid}
+				>
+					{item.analysis.formatLabel}
+				</span>
 				<span class="meta-size mono">{formatBytes(item.size)}</span>
 
 				<div class="subtab-group" role="group" aria-label={`Preview format for ${item.name}`}>
 					{#if !item.analysis.isBinaryLikely}
 						<button
 							type="button"
-							class="subtab mono"
+							class="subtab"
 							class:active={activeTab === 'render'}
 							onclick={() => setCardTab(item.id, 'render')}
 						>
-							RENDER
+							{item.analysis.formatKind === 'csv' ? 'Table' : 'Structured'}
 						</button>
 						<button
 							type="button"
-							class="subtab mono"
+							class="subtab"
 							class:active={activeTab === 'raw'}
 							onclick={() => setCardTab(item.id, 'raw')}
 						>
-							RAW
+							Raw
 						</button>
 					{/if}
 					{#if item.hexPreview}
 						<button
 							type="button"
-							class="subtab mono"
+							class="subtab"
 							class:active={activeTab === 'hex'}
 							onclick={() => setCardTab(item.id, 'hex')}
 						>
-							HEX
+							Hex
 						</button>
 					{/if}
 				</div>
@@ -174,14 +186,14 @@
 	<header class="cyber-panel-header">
 		<div class="header-title-wrap">
 			<div class="terminal-label" id="file-preview-heading">
-				<CyberIcon name="eye" size={15} />
-				<span>02 // CSV_&_JSON_PREVIEW</span>
+				<CyberIcon name="eye" size={16} />
+				<span>CSV &amp; JSON Preview Feed</span>
 			</div>
 			<span class="cyber-badge cyber-badge-cyan">
 				{#if viewScope === 'all' && files.length > visibleLimit}
-					{visibleAllFiles.length} / {files.length} LOADED
+					{visibleAllFiles.length} / {files.length} Loaded
 				{:else}
-					{files.length} {files.length === 1 ? 'RESULT' : 'RESULTS'}
+					{files.length} {files.length === 1 ? 'Dataset' : 'Datasets'}
 				{/if}
 			</span>
 		</div>
@@ -192,7 +204,7 @@
 					type="button"
 					role="tab"
 					aria-selected={viewScope === 'all'}
-					class="scope-tab mono"
+					class="scope-tab"
 					class:active={viewScope === 'all'}
 					onclick={() => {
 						viewScope = 'all';
@@ -200,13 +212,13 @@
 					}}
 				>
 					<CyberIcon name="grid" size={13} />
-					<span>ALL FILES ({files.length})</span>
+					<span>All ({files.length})</span>
 				</button>
 				<button
 					type="button"
 					role="tab"
 					aria-selected={viewScope === 'single'}
-					class="scope-tab mono"
+					class="scope-tab"
 					class:active={viewScope === 'single'}
 					disabled={files.length === 0}
 					onclick={() => {
@@ -217,7 +229,7 @@
 					}}
 				>
 					<CyberIcon name="eye" size={13} />
-					<span>SINGLE FOCUS</span>
+					<span>Focus</span>
 				</button>
 			</div>
 
@@ -227,17 +239,17 @@
 				onclick={() => (previewDark = !previewDark)}
 				title="Toggle preview canvas background"
 			>
-				BG: {previewDark ? 'DARK' : 'LIGHT'}
+				{previewDark ? 'Dark Canvas' : 'Light Canvas'}
 			</button>
 		</div>
 	</header>
 
 	<div class="preview-body">
 		{#if files.length === 0}
-			<div class="empty-preview mono">
+			<div class="empty-preview">
 				<CyberIcon name="file-code" size={20} />
 				<p>
-					Drop or select .csv or .json files above to preview formatted JSON trees, live CSV tables, raw text, and hex dumps.
+					Queue any <strong>.csv</strong> or <strong>.json</strong> file above to preview structured JSON trees, interactive CSV tables, raw source, or hex dumps.
 				</p>
 			</div>
 		{:else if viewScope === 'single' && activeSingleFile}
@@ -445,14 +457,26 @@
 	}
 
 	.ext-chip {
-		padding: 0.14rem 0.4rem;
-		border-radius: 4px;
-		font-size: 0.64rem;
+		padding: 0.16rem 0.45rem;
+		border-radius: 5px;
+		font-size: 0.65rem;
 		font-weight: 700;
 		background: var(--badge-cyan-bg);
 		border: 1px solid var(--badge-cyan-border);
 		color: var(--badge-cyan-text);
 		flex-shrink: 0;
+	}
+
+	.ext-chip.ext-csv {
+		background: var(--csv-bg);
+		border-color: var(--csv-border);
+		color: var(--csv-accent);
+	}
+
+	.ext-chip.ext-json {
+		background: var(--json-bg);
+		border-color: var(--json-border);
+		color: var(--json-accent);
 	}
 
 	.card-filename {
@@ -487,12 +511,13 @@
 	}
 
 	.subtab {
-		padding: 0.16rem 0.42rem;
-		border-radius: 3px;
+		padding: 0.2rem 0.52rem;
+		border-radius: 4px;
 		border: none;
 		background: transparent;
 		color: var(--text-muted);
-		font-size: 0.63rem;
+		font-family: var(--font-sans);
+		font-size: 0.68rem;
 		font-weight: 600;
 		cursor: pointer;
 	}
@@ -515,13 +540,13 @@
 	.markup-frame {
 		display: block;
 		width: 100%;
-		height: 340px;
+		height: 300px;
 		border: none;
 		background: var(--bg-input);
 	}
 
 	.preview-card-single .markup-frame {
-		height: 480px;
+		height: 450px;
 	}
 
 	.code-dump {

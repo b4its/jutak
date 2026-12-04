@@ -40,7 +40,6 @@
 	let cursorCol = $state(1);
 	let copied = $state(false);
 	let previewDark = $state(true);
-	let selectedPresetId = $state('');
 	let lastSyncedTheme: 'dark' | 'light' | null = null;
 
 	$effect(() => {
@@ -154,15 +153,19 @@
 		updateCursorStats();
 	}
 
-	function handleApplyPreset() {
-		const preset = EDITOR_PRESETS.find((item) => item.id === selectedPresetId);
+	function applyPreset(presetId: string) {
+		const preset = EDITOR_PRESETS.find((item) => item.id === presetId);
 		if (!preset) return;
 		value = preset.content;
 		formatSelector = preset.format;
 		const msg = `Loaded "${preset.label}" (${formatBytes(preset.content.length)})`;
 		emitLog('TEMPLATE', msg);
 		notify('info', 'TEMPLATE LOADED', msg);
-		selectedPresetId = '';
+	}
+
+	function selectFormatMode(next: FormatSelector) {
+		formatSelector = next;
+		emitLog('FORMAT', `Format mode set to ${next.toUpperCase()}`);
 	}
 
 	function handleBeautify() {
@@ -219,49 +222,70 @@
 	<header class="cyber-panel-header editor-header">
 		<div class="header-left">
 			<div class="terminal-label" id="editor-heading">
-				<CyberIcon name="code" size={15} />
-				<span>02 // CSV_&_JSON_DATA_EDITOR</span>
+				<CyberIcon name="code" size={16} />
+				<span>CSV &amp; JSON Studio Editor</span>
 			</div>
 			{#if activeFilename}
 				<span class="cyber-badge" title={`Editing loaded file: ${activeFilename}`}>
-					SRC: {activeFilename}
+					{activeFilename}
 				</span>
 			{/if}
-			<span class="cyber-badge cyber-badge-cyan">
+			<span
+				class="cyber-badge"
+				class:cyber-badge-csv={formatInfo.kind === 'csv'}
+				class:cyber-badge-json={formatInfo.kind === 'json'}
+			>
 				{formatInfo.label}
 			</span>
 		</div>
 
-		<div class="mode-tabs" role="tablist" aria-label="Editor display mode">
-			<button
-				type="button"
-				role="tab"
-				aria-selected={mode === 'source'}
-				class="mode-tab"
-				class:active={mode === 'source'}
-				onclick={() => switchMode('source')}
-			>
-				<CyberIcon name="code" size={14} />
-				<span>SOURCE</span>
-			</button>
-			<button
-				type="button"
-				role="tab"
-				aria-selected={mode === 'split'}
-				class="mode-tab"
-				class:active={mode === 'split'}
-				onclick={() => switchMode('split')}
-			>
-				<CyberIcon name="split" size={14} />
-				<span>SPLIT PREVIEW</span>
-			</button>
+		<div class="header-right-controls">
+			<div class="seg-group" role="group" aria-label="Editor format mode">
+				{#each FORMAT_OPTIONS as opt (opt.value)}
+					<button
+						type="button"
+						class="seg-btn"
+						class:active={formatSelector === opt.value}
+						aria-pressed={formatSelector === opt.value}
+						onclick={() => selectFormatMode(opt.value)}
+						data-format-option={opt.value}
+					>
+						{opt.value === 'auto' ? 'Auto' : opt.value.toUpperCase()}
+					</button>
+				{/each}
+			</div>
+
+			<div class="mode-tabs" role="tablist" aria-label="Editor display mode">
+				<button
+					type="button"
+					role="tab"
+					aria-selected={mode === 'source'}
+					class="mode-tab"
+					class:active={mode === 'source'}
+					onclick={() => switchMode('source')}
+				>
+					<CyberIcon name="code" size={14} />
+					<span>Code</span>
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={mode === 'split'}
+					class="mode-tab"
+					class:active={mode === 'split'}
+					onclick={() => switchMode('split')}
+				>
+					<CyberIcon name="split" size={14} />
+					<span>Split</span>
+				</button>
+			</div>
 		</div>
 	</header>
 
-	<!-- CSV & JSON Toolbar -->
+	<!-- Streamlined Toolbar: Snippets + Quick Templates + Format -->
 	<div class="toolbar">
 		<div class="toolbar-group" aria-label="Quick format snippets">
-			<span class="tool-caption mono">SNIPPETS:</span>
+			<span class="tool-caption">Insert</span>
 			{#each activeSnippets as snip (snip.label)}
 				<button
 					type="button"
@@ -275,31 +299,27 @@
 		</div>
 
 		<div class="toolbar-actions">
-			<select
-				class="preset-select mono"
-				aria-label="Select editor format mode"
-				bind:value={formatSelector}
-				onchange={() => emitLog('FORMAT', `Format mode set to ${formatSelector.toUpperCase()}`)}
-			>
-				{#each FORMAT_OPTIONS as opt (opt.value)}
-					<option value={opt.value}>{opt.label}</option>
-				{/each}
-			</select>
-
-			<select
-				class="preset-select mono"
-				aria-label="Insert template preset"
-				bind:value={selectedPresetId}
-				onchange={handleApplyPreset}
-			>
-				<option value="">+ FORMAT PRESET...</option>
+			<div class="preset-pills" role="group" aria-label="Quick templates">
+				<span class="tool-caption">Templates</span>
 				{#each EDITOR_PRESETS as preset (preset.id)}
-					<option value={preset.id}>{preset.label}</option>
+					<button
+						type="button"
+						class="tool-btn preset-pill-btn"
+						onclick={() => applyPreset(preset.id)}
+						title={preset.description}
+						data-preset-id={preset.id}
+					>
+						{preset.id === 'json-payload'
+							? 'JSON Object'
+							: preset.id === 'json-records'
+								? 'JSON Array'
+								: 'CSV Table'}
+					</button>
 				{/each}
-			</select>
+			</div>
 
 			<button type="button" class="cyber-btn btn-xs" onclick={handleBeautify} disabled={!value.trim()} title="Format / normalize active CSV or JSON buffer">
-				FORMAT
+				Format
 			</button>
 		</div>
 	</div>
@@ -307,9 +327,9 @@
 	<!-- Main Editor Surface -->
 	<div class="editor-stage" class:split-layout={mode === 'split'}>
 		<div class="source-pane">
-			<div class="pane-subheader mono">
-				<span class="pane-title-truncate">RAW DATA BUFFER · ONLY CSV &amp; JSON ALLOWED</span>
-				<span class="cursor-pos">LN {cursorLine}, COL {cursorCol}</span>
+			<div class="pane-subheader">
+				<span class="pane-title-truncate">Source Buffer ({formatInfo.ext.toUpperCase()})</span>
+				<span class="cursor-pos mono">Ln {cursorLine}, Col {cursorCol}</span>
 			</div>
 			<div class="code-frame">
 				<div bind:this={gutterEl} class="line-gutter mono" aria-hidden="true">
@@ -337,20 +357,20 @@
 
 		{#if mode === 'split'}
 			<div class="preview-pane">
-				<div class="pane-subheader mono">
+				<div class="pane-subheader">
 					<span class="preview-title">
 						<CyberIcon name="eye" size={13} />
-						<span>LIVE {formatInfo.kind.toUpperCase()} RENDER</span>
+						<span>{formatInfo.kind === 'csv' ? 'Table Preview' : 'Structured Preview'}</span>
 					</span>
 					<div class="preview-controls">
 						<button
 							type="button"
-							class="mini-toggle mono"
+							class="mini-toggle"
 							class:toggle-on={previewDark}
 							onclick={() => (previewDark = !previewDark)}
 							title="Toggle preview canvas background"
 						>
-							BG: {previewDark ? 'DARK' : 'LIGHT'}
+							{previewDark ? 'Dark Canvas' : 'Light Canvas'}
 						</button>
 					</div>
 				</div>
@@ -364,30 +384,34 @@
 		{/if}
 	</div>
 
+	{#if !dataStats.valid && Boolean(value.trim()) && dataStats.error}
+		<div class="inline-validation" role="alert">
+			<CyberIcon name="alert" size={14} />
+			<span>{dataStats.error}</span>
+		</div>
+	{/if}
+
 	<!-- Bottom Metrics & Utility Footer -->
 	<footer class="editor-footer">
 		<div class="metrics mono">
-			<span>LINES: <strong>{lineCount}</strong></span>
-			<span>WORDS: <strong>{wordCount}</strong></span>
-			<span>CHARS: <strong>{charCount}</strong></span>
-			<span>BYTES: <strong>{formatBytes(byteCount)}</strong></span>
+			<span>{lineCount}L · {wordCount}W · {formatBytes(byteCount)}</span>
 			<span class="tag-summary" class:tag-error={!dataStats.valid && Boolean(value.trim())}>
-				{dataStats.formatLabel}: <strong>{dataStats.recordCount} REC · {dataStats.fieldCount} FIELDS</strong>
+				{dataStats.formatLabel} · {dataStats.recordCount} rec · {dataStats.fieldCount} fields
 			</span>
 		</div>
 
 		<div class="footer-actions">
 			<button type="button" class="cyber-btn btn-xs" onclick={handleCopy} disabled={!value}>
 				<CyberIcon name={copied ? 'check' : 'copy'} size={13} />
-				<span>{copied ? 'COPIED!' : 'COPY RAW'}</span>
+				<span>{copied ? 'Copied' : 'Copy'}</span>
 			</button>
 			<button type="button" class="cyber-btn btn-xs" onclick={handleDownload} disabled={!value}>
 				<CyberIcon name="download" size={13} />
-				<span>EXPORT</span>
+				<span>Export .{formatInfo.ext}</span>
 			</button>
 			<button type="button" class="cyber-btn cyber-btn-danger btn-xs" onclick={handleClear} disabled={!value}>
 				<CyberIcon name="trash" size={13} />
-				<span>CLEAR</span>
+				<span>Clear</span>
 			</button>
 		</div>
 	</footer>
@@ -397,56 +421,58 @@
 	.editor-shell {
 		display: flex;
 		flex-direction: column;
-		min-height: 580px;
 	}
 
 	.editor-header {
 		flex-wrap: wrap;
 	}
 
-	.header-left {
+	.header-left,
+	.header-right-controls {
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
-		gap: 0.55rem;
+		gap: 0.5rem;
 	}
 
+	.seg-group,
 	.mode-tabs {
 		display: inline-flex;
 		padding: 3px;
 		border-radius: var(--radius-sm);
-		background: var(--bg-input);
+		background: var(--bg-subpanel);
 		border: 1px solid var(--border-dim);
-		gap: 3px;
+		gap: 2px;
 	}
 
+	.seg-btn,
 	.mode-tab {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.38rem;
-		padding: 0.34rem 0.68rem;
-		font-family: var(--font-mono);
-		font-size: 0.72rem;
+		gap: 0.35rem;
+		padding: 0.28rem 0.65rem;
+		font-family: var(--font-sans);
+		font-size: 0.74rem;
 		font-weight: 600;
-		letter-spacing: 0.04em;
-		color: var(--text-muted);
+		color: var(--text-secondary);
 		background: transparent;
 		border: 1px solid transparent;
-		border-radius: 4px;
+		border-radius: 6px;
 		cursor: pointer;
 		transition: all 140ms ease;
 	}
 
+	.seg-btn:hover,
 	.mode-tab:hover {
-		color: var(--text-primary);
+		color: var(--text-heading);
 		background: var(--bg-hover);
 	}
 
+	.seg-btn.active,
 	.mode-tab.active {
 		color: #ffffff;
 		background: linear-gradient(135deg, #0284c7, #2563eb);
-		border-color: rgba(56, 189, 248, 0.75);
-		box-shadow: 0 2px 12px rgba(37, 99, 235, 0.28);
+		box-shadow: 0 2px 8px rgba(37, 99, 235, 0.24);
 	}
 
 	.toolbar {
@@ -454,14 +480,15 @@
 		align-items: center;
 		justify-content: space-between;
 		flex-wrap: wrap;
-		gap: 0.55rem;
-		padding: 0.55rem 0.9rem;
+		gap: 0.5rem 0.8rem;
+		padding: 0.5rem 0.95rem;
 		background: var(--bg-toolbar);
 		border-bottom: 1px solid var(--border-dim);
 	}
 
 	.toolbar-group,
-	.toolbar-actions {
+	.toolbar-actions,
+	.preset-pills {
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
@@ -469,55 +496,54 @@
 	}
 
 	.tool-caption {
-		font-size: 0.68rem;
+		font-size: 0.7rem;
+		font-weight: 600;
 		color: var(--text-muted);
-		margin-right: 0.2rem;
+		margin-right: 0.15rem;
 	}
 
 	.tool-btn {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 28px;
+		height: 27px;
 		min-width: 28px;
-		padding: 0 0.48rem;
-		border-radius: 5px;
+		padding: 0 0.52rem;
+		border-radius: 6px;
 		border: 1px solid var(--border-dim);
 		background: var(--btn-bg);
 		color: var(--text-secondary);
 		font-family: var(--font-mono);
-		font-size: 0.71rem;
+		font-size: 0.7rem;
 		font-weight: 600;
 		cursor: pointer;
 		transition: all 120ms ease;
 	}
 
-	.tool-btn:hover {
-		border-color: var(--cyber-cyan);
-		color: var(--text-heading);
-		background: var(--btn-hover-bg);
-		box-shadow: var(--shadow-glow);
+	.preset-pill-btn {
+		font-family: var(--font-sans);
+		font-size: 0.73rem;
 	}
 
-	.preset-select:focus {
-		border-color: var(--cyber-cyan);
-		outline: none;
+	.tool-btn:hover {
+		border-color: var(--cyber-sky);
+		color: var(--text-heading);
+		background: var(--btn-hover-bg);
 	}
 
 	.btn-xs {
-		padding: 0.28rem 0.56rem;
-		font-size: 0.69rem;
+		padding: 0.3rem 0.65rem;
+		font-size: 0.74rem;
 	}
 
 	.editor-stage {
 		flex: 1;
 		display: grid;
 		grid-template-columns: 1fr;
-		min-height: 410px;
 	}
 
 	.editor-stage.split-layout {
-		grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 	}
 
 	.source-pane,
@@ -525,7 +551,6 @@
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
-		min-height: 410px;
 	}
 
 	.split-layout .source-pane {
@@ -538,10 +563,10 @@
 		justify-content: space-between;
 		gap: 0.5rem;
 		min-height: 34px;
-		padding: 0.38rem 0.85rem;
-		font-size: 0.67rem;
-		letter-spacing: 0.05em;
-		color: var(--text-muted);
+		padding: 0.35rem 0.85rem;
+		font-size: 0.72rem;
+		font-weight: 600;
+		color: var(--text-secondary);
 		background: var(--bg-subheader);
 		border-bottom: 1px solid var(--border-subtle);
 	}
@@ -556,37 +581,38 @@
 	.cursor-pos {
 		white-space: nowrap;
 		flex-shrink: 0;
-		color: var(--cyber-sky);
+		font-size: 0.68rem;
+		color: var(--text-muted);
 	}
 
 	.preview-title {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.4rem;
-		color: var(--cyber-sky);
+		gap: 0.38rem;
+		color: var(--text-primary);
 		white-space: nowrap;
 	}
 
 	.preview-controls {
 		display: flex;
 		align-items: center;
-		flex-wrap: wrap;
-		gap: 0.4rem;
+		gap: 0.35rem;
 	}
 
 	.mini-toggle {
-		padding: 0.16rem 0.46rem;
-		border-radius: 4px;
+		padding: 0.16rem 0.5rem;
+		border-radius: 6px;
 		border: 1px solid var(--border-dim);
 		background: var(--btn-bg);
 		color: var(--text-secondary);
-		font-size: 0.64rem;
+		font-size: 0.68rem;
+		font-weight: 600;
 		cursor: pointer;
 		white-space: nowrap;
 	}
 
 	.mini-toggle.toggle-on {
-		border-color: var(--cyber-cyan);
+		border-color: var(--cyber-sky);
 		color: var(--cyber-cyan);
 	}
 
@@ -594,19 +620,18 @@
 		position: relative;
 		flex: 1;
 		display: flex;
-		min-height: 440px;
-		max-height: 560px;
+		height: clamp(340px, 50vh, 500px);
 		background: var(--bg-input);
 	}
 
 	.line-gutter {
-		width: 48px;
+		width: 44px;
 		flex-shrink: 0;
-		padding: 0.85rem 0.45rem;
+		padding: 0.8rem 0.45rem;
 		overflow: hidden;
 		user-select: none;
 		text-align: right;
-		font-size: 0.8rem;
+		font-size: 0.78rem;
 		line-height: 1.6;
 		color: var(--text-muted);
 		background: var(--bg-gutter);
@@ -620,14 +645,14 @@
 	.code-textarea {
 		flex: 1;
 		width: 100%;
-		min-height: 440px;
+		height: 100%;
 		resize: none;
 		border: none;
 		outline: none;
-		padding: 0.85rem 0.95rem;
+		padding: 0.8rem 0.9rem;
 		background: transparent;
 		color: var(--text-primary);
-		font-size: 0.82rem;
+		font-size: 0.81rem;
 		line-height: 1.6;
 		tab-size: 2;
 		white-space: pre;
@@ -642,9 +667,21 @@
 	.preview-frame {
 		flex: 1;
 		width: 100%;
-		min-height: 440px;
+		height: clamp(340px, 50vh, 500px);
 		border: none;
 		background: var(--bg-input);
+	}
+
+	.inline-validation {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		padding: 0.48rem 0.95rem;
+		background: var(--btn-danger-bg);
+		border-top: 1px solid var(--btn-danger-border);
+		color: var(--status-danger);
+		font-size: 0.76rem;
+		font-weight: 600;
 	}
 
 	.editor-footer {
@@ -652,8 +689,8 @@
 		align-items: center;
 		justify-content: space-between;
 		flex-wrap: wrap;
-		gap: 0.65rem;
-		padding: 0.62rem 1rem;
+		gap: 0.55rem;
+		padding: 0.55rem 0.95rem;
 		background: var(--bg-subheader);
 		border-top: 1px solid var(--border-dim);
 		border-bottom-left-radius: var(--radius-lg);
@@ -664,34 +701,28 @@
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
-		gap: 0.55rem 0.85rem;
-		font-size: 0.7rem;
+		gap: 0.45rem 0.9rem;
+		font-size: 0.71rem;
 		color: var(--text-muted);
 	}
 
-	.metrics strong {
-		color: var(--cyber-sky);
-	}
-
 	.tag-summary {
-		color: var(--cyber-cyan);
+		color: var(--status-ok);
+		font-weight: 600;
 	}
 
 	.tag-summary.tag-error {
-		color: #f43f5e;
+		color: var(--status-danger);
 	}
 
 	.footer-actions {
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
-		gap: 0.45rem;
+		gap: 0.4rem;
 	}
 
 	@media (max-width: 960px) {
-		.editor-shell {
-			min-height: 0;
-		}
 		.editor-stage.split-layout {
 			grid-template-columns: 1fr;
 		}
@@ -699,50 +730,30 @@
 			border-right: none;
 			border-bottom: 1px solid var(--border-dim);
 		}
-		.source-pane,
-		.preview-pane,
-		.editor-stage {
-			min-height: 320px;
-		}
 		.code-frame,
-		.code-textarea,
 		.preview-frame {
-			min-height: 320px;
+			height: 320px;
 		}
 	}
 
 	@media (max-width: 640px) {
-		.mode-tabs {
+		.header-right-controls {
 			width: 100%;
-			display: grid;
-			grid-template-columns: repeat(2, minmax(0, 1fr));
-		}
-		.mode-tab {
-			justify-content: center;
-			padding: 0.36rem 0.3rem;
-			font-size: 0.65rem;
+			justify-content: space-between;
 		}
 		.toolbar {
-			padding: 0.55rem 0.75rem;
-		}
-		.toolbar-actions {
-			width: 100%;
-		}
-		.preset-select {
-			flex: 1 1 150px;
-			min-width: 0;
+			padding: 0.5rem 0.75rem;
 		}
 		.pane-subheader {
-			padding: 0.38rem 0.65rem;
-			flex-wrap: wrap;
+			padding: 0.35rem 0.65rem;
 		}
 		.line-gutter {
-			width: 38px;
-			padding: 0.75rem 0.35rem;
+			width: 36px;
+			padding: 0.7rem 0.3rem;
 		}
 		.code-textarea {
-			padding: 0.75rem;
-			font-size: 0.78rem;
+			padding: 0.7rem;
+			font-size: 0.77rem;
 		}
 		.footer-actions {
 			width: 100%;
