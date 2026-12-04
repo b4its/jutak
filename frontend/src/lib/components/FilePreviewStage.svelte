@@ -22,11 +22,15 @@
 		onSelectFile
 	}: Props = $props();
 
+	const PAGE_SIZE = 5;
+
 	let viewScope: 'all' | 'single' = $state('all');
 	let previewDark = $state(true);
-	let visibleLimit = $state(20);
+	let allowScripts = $state(false);
+	let visibleLimit = $state(PAGE_SIZE);
 	let cardTabs = $state<Record<string, CardTab>>({});
 	let imageDims = $state<Record<string, string>>({});
+	let loadedFonts = $state<Record<string, string>>({});
 	let lastSyncedTheme: 'dark' | 'light' | null = null;
 	let prevSelectedId: string | null = null;
 
@@ -34,6 +38,37 @@
 		if (theme !== lastSyncedTheme) {
 			lastSyncedTheme = theme;
 			previewDark = theme === 'dark';
+		}
+	});
+
+	$effect(() => {
+		if (files.length <= PAGE_SIZE) {
+			visibleLimit = PAGE_SIZE;
+		}
+	});
+
+	// Load uploaded web fonts safely via FontFace API
+	$effect(() => {
+		if (typeof FontFace === 'undefined' || typeof document === 'undefined') return;
+		for (const item of files) {
+			if (
+				item.previewKind === 'font' &&
+				item.objectUrl &&
+				item.objectUrl.startsWith('blob:') &&
+				!loadedFonts[item.id]
+			) {
+				const safeFamily = `JutakFont_${item.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+				const face = new FontFace(safeFamily, `url(${item.objectUrl})`);
+				face
+					.load()
+					.then((loaded) => {
+						document.fonts.add(loaded);
+						loadedFonts = { ...loadedFonts, [item.id]: safeFamily };
+					})
+					.catch(() => {
+						// Fallback handled gracefully by hex dump / default font
+					});
+			}
 		}
 	});
 
@@ -157,14 +192,30 @@
 					<img
 						src={item.objectUrl}
 						alt={item.name}
+						loading="lazy"
 						class="image-preview"
 						onload={(e) => handleImageLoad(item.id, e)}
 					/>
+				</div>
+			{:else if item.previewKind === 'font' && item.objectUrl}
+				<div
+					class="font-specimen"
+					class:media-light={!previewDark}
+					style={loadedFonts[item.id] ? `font-family: '${loadedFonts[item.id]}', sans-serif;` : ''}
+				>
+					<div class="font-badge mono">
+						WEB FONT SPECIMEN · {loadedFonts[item.id] ? 'LOADED' : 'LOADING...'}
+					</div>
+					<p class="font-display">Aa Bb Cc Dd Ee Ff Gg 0123456789</p>
+					<p class="font-sample">
+						The quick brown fox jumps over the lazy dog. Modern Cyberpunk Blue Terminal.
+					</p>
 				</div>
 			{:else if item.previewKind === 'pdf' && item.objectUrl}
 				<iframe
 					title={`PDF preview for ${item.name}`}
 					src={item.objectUrl}
+					loading="lazy"
 					class="pdf-frame"
 				></iframe>
 			{:else if item.previewKind === 'audio' && item.objectUrl}
@@ -180,7 +231,8 @@
 				<iframe
 					title={`Sandboxed preview for ${item.name}`}
 					class="markup-frame"
-					sandbox=""
+					loading="lazy"
+					sandbox={allowScripts ? 'allow-scripts allow-forms' : ''}
 					srcdoc={buildPreviewSrcDoc(item.previewText, previewDark, item.analysis.formatKind)}
 				></iframe>
 			{:else}
@@ -198,7 +250,11 @@
 				<span>02 // UNIVERSAL_FILE_PREVIEW</span>
 			</div>
 			<span class="cyber-badge cyber-badge-cyan">
-				{files.length} {files.length === 1 ? 'RESULT' : 'RESULTS'}
+				{#if viewScope === 'all' && files.length > visibleLimit}
+					{visibleAllFiles.length} / {files.length} LOADED
+				{:else}
+					{files.length} {files.length === 1 ? 'RESULT' : 'RESULTS'}
+				{/if}
 			</span>
 		</div>
 
@@ -244,6 +300,15 @@
 				title="Toggle preview canvas background"
 			>
 				BG: {previewDark ? 'DARK' : 'LIGHT'}
+			</button>
+			<button
+				type="button"
+				class="cyber-btn btn-compact"
+				class:btn-warn={allowScripts}
+				onclick={() => (allowScripts = !allowScripts)}
+				title="Enable or isolate interactive website scripts inside sandbox"
+			>
+				JS: {allowScripts ? 'SANDBOX ON' : 'OFF'}
 			</button>
 		</div>
 	</header>
@@ -292,15 +357,15 @@
 			{#if files.length > visibleLimit}
 				<div class="pagination-bar">
 					<span class="mono pag-note">
-						Showing {visibleAllFiles.length} of {files.length} uploaded file previews
+						Showing {visibleAllFiles.length} of {files.length} previews (5 per batch for fast rendering)
 					</span>
 					<div class="pag-buttons">
 						<button
 							type="button"
-							class="cyber-btn btn-compact"
-							onclick={() => (visibleLimit += 20)}
+							class="cyber-btn btn-compact load-more-btn"
+							onclick={() => (visibleLimit += PAGE_SIZE)}
 						>
-							LOAD +20 MORE
+							LOAD +{Math.min(PAGE_SIZE, files.length - visibleLimit)} MORE
 						</button>
 						<button
 							type="button"
@@ -528,24 +593,29 @@
 		color: var(--text-muted);
 	}
 
+	.btn-warn {
+		border-color: var(--status-warn);
+		color: var(--status-warn);
+	}
+
 	.markup-frame,
 	.pdf-frame {
 		display: block;
 		width: 100%;
-		height: 260px;
+		height: 340px;
 		border: none;
 		background: var(--bg-input);
 	}
 
 	.preview-card-single .markup-frame,
 	.preview-card-single .pdf-frame {
-		height: 400px;
+		height: 480px;
 	}
 
 	.code-dump {
 		margin: 0;
 		padding: 0.85rem 1rem;
-		max-height: 260px;
+		max-height: 320px;
 		overflow: auto;
 		font-size: 0.74rem;
 		line-height: 1.55;
@@ -555,7 +625,7 @@
 	}
 
 	.preview-card-single .code-dump {
-		max-height: 420px;
+		max-height: 480px;
 	}
 
 	.media-stage {
@@ -564,11 +634,39 @@
 		justify-content: center;
 		padding: 1rem;
 		background: #061128;
-		min-height: 150px;
+		min-height: 160px;
 	}
 
-	.media-stage.media-light {
+	.media-stage.media-light,
+	.font-specimen.media-light {
 		background: #f8fafc;
+		color: #0f172a;
+	}
+
+	.font-specimen {
+		padding: 1.25rem;
+		background: #061128;
+		color: #e6f4ff;
+		display: flex;
+		flex-direction: column;
+		gap: 0.6rem;
+	}
+
+	.font-badge {
+		font-size: 0.68rem;
+		color: var(--cyber-cyan);
+	}
+
+	.font-display {
+		margin: 0;
+		font-size: 1.7rem;
+		line-height: 1.25;
+	}
+
+	.font-sample {
+		margin: 0;
+		font-size: 1.05rem;
+		opacity: 0.9;
 	}
 
 	.image-preview {
