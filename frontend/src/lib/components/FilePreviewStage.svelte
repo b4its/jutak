@@ -13,13 +13,15 @@
 		selectedFileId: string | null;
 		theme?: 'dark' | 'light';
 		onSelectFile: (id: string | null) => void;
+		onEnsurePrepared?: (ids: string[]) => void;
 	}
 
 	let {
 		files,
 		selectedFileId = null,
 		theme = 'dark',
-		onSelectFile
+		onSelectFile,
+		onEnsurePrepared
 	}: Props = $props();
 
 	const PAGE_SIZE = 5;
@@ -94,6 +96,19 @@
 	);
 
 	let visibleAllFiles = $derived(files.slice(0, visibleLimit));
+
+	// Lazily trigger file reading & preview preparation ONLY for items currently visible in preview DOM
+	$effect(() => {
+		const targetItems =
+			viewScope === 'single' && activeSingleFile ? [activeSingleFile] : visibleAllFiles;
+		const unreadyIds = targetItems
+			.filter((item) => item.status === 'queued')
+			.map((item) => item.id);
+
+		if (unreadyIds.length > 0) {
+			onEnsurePrepared?.(unreadyIds);
+		}
+	});
 
 	function getCardTab(item: AttachedFileItem): CardTab {
 		return cardTabs[item.id] ?? (item.previewKind === 'binary' ? 'hex' : 'render');
@@ -179,9 +194,9 @@
 		</header>
 
 		<div class="card-stage">
-			{#if item.status === 'analyzing'}
+			{#if item.status === 'queued' || item.status === 'analyzing'}
 				<div class="stage-placeholder mono">
-					&gt;_ Reading &amp; building preview for {item.name}...
+					&gt;_ Reading &amp; building preview on demand for {item.name}...
 				</div>
 			{:else if activeTab === 'hex'}
 				<pre class="code-dump mono">{item.hexPreview || '// Empty binary buffer (0 bytes)'}</pre>

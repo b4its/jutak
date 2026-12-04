@@ -4,14 +4,17 @@
 		extractDroppedFiles,
 		formatBytes,
 		isLikelyTextExtension,
-		type AttachedFileItem
+		type AttachedFileItem,
+		type DroppedFileEntry
 	} from '#lib/utils/attackHelpers.ts';
+
+	const LIST_PAGE_SIZE = 100;
 
 	interface Props {
 		files: AttachedFileItem[];
 		selectedFileId?: string | null;
 		loadingFileId?: string | null;
-		onAddFiles: (files: File[]) => void;
+		onAddFiles: (entries: DroppedFileEntry[]) => void;
 		onRemoveFile: (id: string) => void;
 		onRemoveFiles?: (ids: string[]) => void;
 		onClearFiles: () => void;
@@ -35,6 +38,7 @@
 	let isDragging = $state(false);
 	let dragDepth = $state(0);
 	let searchQuery = $state('');
+	let listLimit = $state(LIST_PAGE_SIZE);
 	let checkedIds = $state<Record<string, boolean>>({});
 	let lastCheckedIndex = $state<number | null>(null);
 	let pendingShiftKey = false;
@@ -51,10 +55,17 @@
 				item.analysis.formatLabel.toLowerCase().includes(q)
 		);
 	});
+	let visibleFilteredFiles = $derived(filteredFiles.slice(0, listLimit));
 	let checkedList = $derived(files.filter((f) => checkedIds[f.id]).map((f) => f.id));
 	let allFilteredChecked = $derived(
 		filteredFiles.length > 0 && filteredFiles.every((f) => Boolean(checkedIds[f.id]))
 	);
+
+	$effect(() => {
+		if (files.length <= LIST_PAGE_SIZE) {
+			listLimit = LIST_PAGE_SIZE;
+		}
+	});
 
 	// Prune checked IDs that no longer exist in files
 	$effect(() => {
@@ -135,7 +146,12 @@
 	function handleFileChange(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
 		if (input.files && input.files.length > 0) {
-			onAddFiles(Array.from(input.files));
+			onAddFiles(
+				Array.from(input.files).map((file) => ({
+					file,
+					relativePath: file.webkitRelativePath || file.name
+				}))
+			);
 			input.value = '';
 		}
 	}
@@ -317,7 +333,7 @@
 			</div>
 
 			<ul class="file-list" aria-label="Uploaded files">
-				{#each filteredFiles as item, idx (item.id)}
+				{#each visibleFilteredFiles as item, idx (item.id)}
 					{@const textCapable = isLikelyTextExtension(item.name, item.type)}
 					{@const isSelected = selectedFileId === item.id}
 					{@const isChecked = Boolean(checkedIds[item.id])}
@@ -344,11 +360,17 @@
 								{item.extension}
 							</span>
 							<div class="file-info">
-								<div class="file-name mono" title={item.name}>{item.name}</div>
+								<div class="file-name mono" title={item.relativePath || item.name}>{item.name}</div>
 								<div class="file-meta mono">
 									<span>{formatBytes(item.size)}</span>
 									<span>·</span>
-									<span>{item.status === 'analyzing' ? 'ANALYZING...' : item.analysis.formatLabel}</span>
+									<span>
+										{item.status === 'analyzing'
+											? 'ANALYZING...'
+											: item.status === 'queued'
+												? 'QUEUED (LAZY PREVIEW)'
+												: item.analysis.formatLabel}
+									</span>
 									{#if !item.analysis.isBinaryLikely && item.analysis.lineCount > 0}
 										<span>·</span>
 										<span>{item.analysis.lineCount}L</span>
@@ -414,6 +436,21 @@
 					</li>
 				{/each}
 			</ul>
+
+			{#if filteredFiles.length > listLimit}
+				<div class="list-pag-bar mono">
+					<span>Showing {visibleFilteredFiles.length} of {filteredFiles.length} rows</span>
+					<div class="list-pag-btns">
+						<button
+							type="button"
+							class="cyber-btn btn-compact"
+							onclick={() => (listLimit += LIST_PAGE_SIZE)}
+						>
+							LOAD +{Math.min(LIST_PAGE_SIZE, filteredFiles.length - listLimit)} ROWS
+						</button>
+					</div>
+				</div>
+			{/if}
 		{:else}
 			<div class="empty-queue mono">
 				<span class="prompt">&gt;_</span>
@@ -679,6 +716,20 @@
 		accent-color: var(--cyber-cyan);
 		cursor: pointer;
 		flex-shrink: 0;
+	}
+
+	.list-pag-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		padding: 0.48rem 0.65rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+		font-size: 0.7rem;
+		color: var(--text-secondary);
 	}
 
 	.file-row:hover,
