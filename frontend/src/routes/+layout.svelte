@@ -1,17 +1,74 @@
 <script lang="ts">
-	import { onMount, setContext } from 'svelte';
+	import { onDestroy, onMount, setContext } from 'svelte';
 	import { page } from '$app/state';
 	import favicon from '#lib/assets/favicon.svg';
 	import '#lib/styles/cyberpunk.css';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import CyberToastStack, {
+		type ToastItem,
+		type ToastLevel
+	} from '#lib/components/CyberToastStack.svelte';
+	import { formatTimestamp } from '#lib/utils/attackHelpers.ts';
 	import type { LayoutProps } from './$types';
 
 	type ThemeMode = 'dark' | 'light';
+
+	interface PushToastInput {
+		level?: ToastLevel;
+		title: string;
+		message: string;
+		durationMs?: number;
+	}
 
 	let { children }: LayoutProps = $props();
 
 	let currentPath = $derived(page.url.pathname);
 	let theme: ThemeMode = $state('dark');
+	let toasts: ToastItem[] = $state([]);
+	const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+	function dismissToast(id: string) {
+		const timer = toastTimers.get(id);
+		if (timer) {
+			clearTimeout(timer);
+			toastTimers.delete(id);
+		}
+		toasts = toasts.filter((t) => t.id !== id);
+	}
+
+	function pushToast(input: PushToastInput) {
+		const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+		const durationMs = input.durationMs ?? 4200;
+		const item: ToastItem = {
+			id,
+			level: input.level ?? 'info',
+			title: input.title,
+			message: input.message,
+			time: formatTimestamp(),
+			durationMs
+		};
+
+		// Keep at most 5 visible alerts cleanly stacked
+		const next = [...toasts, item];
+		if (next.length > 5) {
+			const dropped = next.shift();
+			if (dropped) {
+				const oldTimer = toastTimers.get(dropped.id);
+				if (oldTimer) {
+					clearTimeout(oldTimer);
+					toastTimers.delete(dropped.id);
+				}
+			}
+		}
+		toasts = next;
+
+		if (durationMs > 0 && typeof setTimeout !== 'undefined') {
+			const timer = setTimeout(() => {
+				dismissToast(id);
+			}, durationMs);
+			toastTimers.set(id, timer);
+		}
+	}
 
 	function applyTheme(next: ThemeMode) {
 		theme = next;
@@ -26,7 +83,14 @@
 	}
 
 	function toggleTheme() {
-		applyTheme(theme === 'dark' ? 'light' : 'dark');
+		const next = theme === 'dark' ? 'light' : 'dark';
+		applyTheme(next);
+		pushToast({
+			level: 'info',
+			title: 'THEME UPDATED',
+			message: `Switched to ${next === 'dark' ? 'Cyber Dark' : 'Arctic Light'} mode.`,
+			durationMs: 2600
+		});
 	}
 
 	setContext('jutak-theme', {
@@ -36,11 +100,23 @@
 		toggle: toggleTheme
 	});
 
+	setContext('jutak-toast', {
+		push: pushToast,
+		dismiss: dismissToast
+	});
+
 	onMount(() => {
 		const attr = document.documentElement.getAttribute('data-theme');
 		if (attr === 'light' || attr === 'dark') {
 			theme = attr;
 		}
+	});
+
+	onDestroy(() => {
+		for (const timer of toastTimers.values()) {
+			clearTimeout(timer);
+		}
+		toastTimers.clear();
 	});
 </script>
 
@@ -107,6 +183,8 @@
 		</main>
 	</div>
 </div>
+
+<CyberToastStack {toasts} onDismiss={dismissToast} />
 
 <style>
 	.top-nav {
