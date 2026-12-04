@@ -31,7 +31,10 @@
 		| 'plus'
 		| 'sun'
 		| 'moon'
-		| 'send';
+		| 'send'
+		| 'x'
+		| 'info'
+		| 'alert';
 
 	interface Props {
 		name: IconName;
@@ -169,5 +172,16 @@
 	{:else if name === 'send'}
 		<path d="m22 2-7 20-4-9-9-4Z" />
 		<path d="M22 2 11 13" />
+	{:else if name === 'x'}
+		<line x1="18" y1="6" x2="6" y2="18" />
+		<line x1="6" y1="6" x2="18" y2="18" />
+	{:else if name === 'info'}
+		<circle cx="12" cy="12" r="10" />
+		<line x1="12" y1="16" x2="12" y2="12" />
+		<line x1="12" y1="8" x2="12.01" y2="8" />
+	{:else if name === 'alert'}
+		<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+		<line x1="12" y1="9" x2="12" y2="13" />
+		<line x1="12" y1="17" x2="12.01" y2="17" />
 	{/if}
 </svg>
