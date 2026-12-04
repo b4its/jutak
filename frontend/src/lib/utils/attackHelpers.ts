@@ -7,13 +7,21 @@ export type FormatKind =
 	| 'html-frag'
 	| 'svg-xml'
 	| 'json'
+	| 'csv'
 	| 'markdown'
+	| 'yaml'
+	| 'css'
 	| 'code'
+	| 'sql'
 	| 'text';
+
+export type FormatSelector = 'auto' | FormatKind;
 
 export interface FormatInfo {
 	kind: FormatKind;
 	label: string;
+	ext: string;
+	mime: string;
 }
 
 export interface AttachedFileAnalysis extends HtmlAnalysis {
@@ -72,11 +80,12 @@ export interface HtmlAnalysis {
 export interface EditorPreset {
 	id: string;
 	label: string;
+	format: FormatKind;
 	description: string;
 	content: string;
 }
 
-export interface HtmlSnippetButton {
+export interface SnippetButton {
 	label: string;
 	title: string;
 	openTag: string;
@@ -84,57 +93,95 @@ export interface HtmlSnippetButton {
 	placeholder: string;
 }
 
-export const HTML_TAG_SNIPPETS: HtmlSnippetButton[] = [
-	{
-		label: '<div>',
-		title: 'Wrap or insert <div>',
-		openTag: '<div>',
-		closeTag: '</div>',
-		placeholder: 'content'
-	},
-	{
-		label: '<section>',
-		title: 'Insert <section>',
-		openTag: '<section>\n  ',
-		closeTag: '\n</section>',
-		placeholder: '<h2>Title</h2>'
-	},
-	{
-		label: '<a>',
-		title: 'Insert <a> hyperlink',
-		openTag: '<a href="https://">',
-		closeTag: '</a>',
-		placeholder: 'link'
-	},
-	{
-		label: '<style>',
-		title: 'Insert <style> CSS block',
-		openTag: '<style>\n  ',
-		closeTag: '\n</style>',
-		placeholder: 'body { color: #e0f2fe; }'
-	},
-	{
-		label: '<script>',
-		title: 'Insert <script> JS block',
-		openTag: '<script>\n  ',
-		closeTag: '\n</script>',
-		placeholder: "console.log('ready');"
-	},
-	{
-		label: '<form>',
-		title: 'Insert <form> block',
-		openTag: '<form action="" method="POST">\n  ',
-		closeTag: '\n</form>',
-		placeholder: '<input type="text" name="payload" />'
-	},
-	{
-		label: '<!-- -->',
-		title: 'Insert HTML comment',
-		openTag: '<!-- ',
-		closeTag: ' -->',
-		placeholder: 'comment'
-	}
+export const FORMAT_META: Record<FormatKind, { label: string; ext: string; mime: string }> = {
+	'html-doc': { label: 'HTML5 DOC', ext: 'html', mime: 'text/html;charset=utf-8' },
+	'html-frag': { label: 'HTML FRAGMENT', ext: 'html', mime: 'text/html;charset=utf-8' },
+	'svg-xml': { label: 'XML / SVG', ext: 'xml', mime: 'application/xml;charset=utf-8' },
+	json: { label: 'JSON', ext: 'json', mime: 'application/json;charset=utf-8' },
+	csv: { label: 'CSV TABLE', ext: 'csv', mime: 'text/csv;charset=utf-8' },
+	markdown: { label: 'MARKDOWN', ext: 'md', mime: 'text/markdown;charset=utf-8' },
+	yaml: { label: 'YAML', ext: 'yml', mime: 'text/yaml;charset=utf-8' },
+	css: { label: 'CSS', ext: 'css', mime: 'text/css;charset=utf-8' },
+	code: { label: 'JS / CODE', ext: 'js', mime: 'text/javascript;charset=utf-8' },
+	sql: { label: 'SQL', ext: 'sql', mime: 'application/sql;charset=utf-8' },
+	text: { label: 'PLAIN TEXT', ext: 'txt', mime: 'text/plain;charset=utf-8' }
+};
+
+export const FORMAT_OPTIONS: { value: FormatSelector; label: string }[] = [
+	{ value: 'auto', label: 'AUTO DETECT' },
+	{ value: 'html-doc', label: 'HTML5 DOC' },
+	{ value: 'html-frag', label: 'HTML FRAGMENT' },
+	{ value: 'json', label: 'JSON' },
+	{ value: 'csv', label: 'CSV' },
+	{ value: 'markdown', label: 'MARKDOWN (.md)' },
+	{ value: 'svg-xml', label: 'XML / SVG' },
+	{ value: 'yaml', label: 'YAML' },
+	{ value: 'css', label: 'CSS' },
+	{ value: 'code', label: 'JS / CODE' },
+	{ value: 'sql', label: 'SQL' },
+	{ value: 'text', label: 'PLAIN TEXT' }
 ];
+
+const HTML_SNIPPETS: SnippetButton[] = [
+	{ label: '<div>', title: 'Wrap or insert <div>', openTag: '<div>', closeTag: '</div>', placeholder: 'content' },
+	{ label: '<section>', title: 'Insert <section>', openTag: '<section>\n  ', closeTag: '\n</section>', placeholder: '<h2>Title</h2>' },
+	{ label: '<a>', title: 'Insert <a> hyperlink', openTag: '<a href="https://">', closeTag: '</a>', placeholder: 'link' },
+	{ label: '<style>', title: 'Insert <style> CSS block', openTag: '<style>\n  ', closeTag: '\n</style>', placeholder: 'body { color: #e0f2fe; }' },
+	{ label: '<script>', title: 'Insert <script> JS block', openTag: '<script>\n  ', closeTag: '\n</script>', placeholder: "console.log('ready');" },
+	{ label: '<form>', title: 'Insert <form> block', openTag: '<form action="" method="POST">\n  ', closeTag: '\n</form>', placeholder: '<input type="text" name="payload" />' },
+	{ label: '<!-- -->', title: 'Insert HTML comment', openTag: '<!-- ', closeTag: ' -->', placeholder: 'comment' }
+];
+
+const JSON_SNIPPETS: SnippetButton[] = [
+	{ label: '{}', title: 'Wrap or insert JSON object', openTag: '{\n  ', closeTag: '\n}', placeholder: '"key": "value"' },
+	{ label: '[]', title: 'Wrap or insert JSON array', openTag: '[\n  ', closeTag: '\n]', placeholder: '"item"' },
+	{ label: '"k":"v"', title: 'Insert key-value property', openTag: '"', closeTag: '": ""', placeholder: 'property' },
+	{ label: 'true', title: 'Insert boolean true', openTag: 'true', closeTag: '', placeholder: '' },
+	{ label: 'null', title: 'Insert null value', openTag: 'null', closeTag: '', placeholder: '' }
+];
+
+const CSV_SNIPPETS: SnippetButton[] = [
+	{ label: 'Header Row', title: 'Insert CSV header row', openTag: 'id,name,format,status\n', closeTag: '', placeholder: '' },
+	{ label: '"Quoted"', title: 'Wrap cell in CSV quotes', openTag: '"', closeTag: '"', placeholder: 'cell, value' },
+	{ label: ',col', title: 'Insert comma column separator', openTag: ',', closeTag: '', placeholder: 'value' },
+	{ label: '+ Row', title: 'Insert sample CSV data row', openTag: '\n1,sample,csv,active', closeTag: '', placeholder: '' }
+];
+
+const MARKDOWN_SNIPPETS: SnippetButton[] = [
+	{ label: '# H1', title: 'Insert Markdown H1 heading', openTag: '# ', closeTag: '', placeholder: 'Heading' },
+	{ label: '## H2', title: 'Insert Markdown H2 heading', openTag: '## ', closeTag: '', placeholder: 'Subheading' },
+	{ label: '**B**', title: 'Bold text', openTag: '**', closeTag: '**', placeholder: 'bold' },
+	{ label: '*I*', title: 'Italic text', openTag: '*', closeTag: '*', placeholder: 'italic' },
+	{ label: '`code`', title: 'Inline code', openTag: '`', closeTag: '`', placeholder: 'code' },
+	{ label: '```', title: 'Code block fence', openTag: '```\n', closeTag: '\n```', placeholder: '// code' },
+	{ label: '[]()', title: 'Markdown link', openTag: '[', closeTag: '](https://example.com)', placeholder: 'link text' },
+	{ label: '| Table |', title: 'Markdown table', openTag: '| Column A | Column B |\n| --- | --- |\n| ', closeTag: ' | Value |', placeholder: 'Item' }
+];
+
+const GENERAL_SNIPPETS: SnippetButton[] = [
+	{ label: '# Comment', title: 'Insert # comment line', openTag: '# ', closeTag: '', placeholder: 'comment' },
+	{ label: '/* */', title: 'Insert block comment', openTag: '/* ', closeTag: ' */', placeholder: 'note' },
+	{ label: 'key: val', title: 'Insert key-value line', openTag: '', closeTag: ': value', placeholder: 'key' },
+	{ label: 'SELECT', title: 'Insert SQL SELECT clause', openTag: 'SELECT * FROM ', closeTag: ' WHERE 1 = 1;', placeholder: 'targets' }
+];
+
+export function getSnippetsForFormat(kind: FormatKind): SnippetButton[] {
+	switch (kind) {
+		case 'json':
+			return JSON_SNIPPETS;
+		case 'csv':
+			return CSV_SNIPPETS;
+		case 'markdown':
+			return MARKDOWN_SNIPPETS;
+		case 'yaml':
+		case 'css':
+		case 'code':
+		case 'sql':
+			return GENERAL_SNIPPETS;
+		default:
+			return HTML_SNIPPETS;
+	}
+}
 
 const TEXT_EXTENSIONS = new Set([
 	'html',
@@ -202,6 +249,20 @@ const VOID_HTML_TAGS = new Set([
 
 const RAW_BLOCK_TAGS = new Set(['script', 'style', 'pre', 'textarea']);
 
+const COMMON_HTML_TAG_NAMES = new Set([
+	'a', 'abbr', 'address', 'article', 'aside', 'audio', 'b', 'base', 'blockquote',
+	'body', 'br', 'button', 'canvas', 'caption', 'code', 'col', 'colgroup', 'data',
+	'dd', 'del', 'details', 'dfn', 'dialog', 'div', 'dl', 'dt', 'em', 'embed',
+	'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4',
+	'h5', 'h6', 'head', 'header', 'hr', 'html', 'i', 'iframe', 'img', 'input',
+	'ins', 'kbd', 'label', 'legend', 'li', 'link', 'main', 'map', 'mark', 'menu',
+	'meta', 'meter', 'nav', 'noscript', 'object', 'ol', 'optgroup', 'option',
+	'output', 'p', 'picture', 'pre', 'progress', 'q', 's', 'samp', 'script',
+	'section', 'select', 'small', 'source', 'span', 'strong', 'style', 'sub',
+	'summary', 'sup', 'table', 'tbody', 'td', 'template', 'textarea', 'tfoot',
+	'th', 'thead', 'time', 'title', 'tr', 'track', 'u', 'ul', 'var', 'video', 'wbr'
+]);
+
 export function formatBytes(bytes: number): string {
 	if (bytes <= 0) return '0 B';
 	if (bytes < 1024) return `${bytes} B`;
@@ -226,7 +287,8 @@ export function isLikelyTextExtension(filename: string, mimeType = ''): boolean 
 		mimeType.includes('ecmascript') ||
 		mimeType.includes('html') ||
 		mimeType.includes('svg') ||
-		mimeType.includes('yaml')
+		mimeType.includes('yaml') ||
+		mimeType.includes('csv')
 	) {
 		return true;
 	}
@@ -394,45 +456,224 @@ export async function computeSha256(data: string | ArrayBuffer): Promise<string>
 		.join('');
 }
 
+export function parseCsvRows(csvText: string): string[][] {
+	const normalized = csvText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+	if (!normalized) return [];
+
+	const firstLine = normalized.split('\n')[0] ?? '';
+	const commaCount = (firstLine.match(/,/g) ?? []).length;
+	const semiCount = (firstLine.match(/;/g) ?? []).length;
+	const delimiter = semiCount > commaCount && commaCount === 0 ? ';' : ',';
+
+	const rows: string[][] = [];
+	let currentRow: string[] = [];
+	let currentCell = '';
+	let inQuotes = false;
+
+	for (let i = 0; i < normalized.length; i++) {
+		const ch = normalized[i];
+		const next = normalized[i + 1];
+
+		if (inQuotes) {
+			if (ch === '"' && next === '"') {
+				currentCell += '"';
+				i++;
+			} else if (ch === '"') {
+				inQuotes = false;
+			} else {
+				currentCell += ch;
+			}
+			continue;
+		}
+
+		if (ch === '"') {
+			inQuotes = true;
+		} else if (ch === delimiter) {
+			currentRow.push(currentCell.trim());
+			currentCell = '';
+		} else if (ch === '\n') {
+			currentRow.push(currentCell.trim());
+			rows.push(currentRow);
+			currentRow = [];
+			currentCell = '';
+		} else {
+			currentCell += ch;
+		}
+	}
+
+	if (currentCell.length > 0 || currentRow.length > 0) {
+		currentRow.push(currentCell.trim());
+		rows.push(currentRow);
+	}
+
+	return rows.filter((row) => row.some((cell) => cell.length > 0));
+}
+
+function isLikelyCsv(content: string): boolean {
+	const lines = content
+		.trim()
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	if (lines.length < 2) return false;
+	if (/[<{};]/.test(lines[0]) && !lines[0].includes(',')) return false;
+
+	const rows = parseCsvRows(lines.slice(0, 6).join('\n'));
+	if (rows.length < 2) return false;
+	const colCount = rows[0].length;
+	if (colCount < 2) return false;
+
+	return rows.slice(1).every((r) => r.length === colCount);
+}
+
+function resolveFormatInfo(kind: FormatKind, content = ''): FormatInfo {
+	const meta = FORMAT_META[kind];
+	if (kind === 'svg-xml' && /^\s*<svg[\s>]/i.test(content)) {
+		return { kind, label: 'SVG VECTOR', ext: 'svg', mime: 'image/svg+xml;charset=utf-8' };
+	}
+	return { kind, ...meta };
+}
+
 export function detectContentFormat(content: string, preferredHint?: string): FormatInfo {
 	const trimmed = content.trim();
+
+	if (preferredHint && preferredHint !== 'auto' && preferredHint in FORMAT_META) {
+		return resolveFormatInfo(preferredHint as FormatKind, trimmed);
+	}
+
 	if (!trimmed) {
-		return { kind: 'text', label: 'EMPTY BUFFER' };
+		return { kind: 'text', label: 'EMPTY BUFFER', ext: 'txt', mime: 'text/plain;charset=utf-8' };
 	}
 
 	if (/^<!doctype\s+html/i.test(trimmed) || /<html[\s>]/i.test(trimmed)) {
-		return { kind: 'html-doc', label: 'HTML5 DOC' };
+		return resolveFormatInfo('html-doc', trimmed);
 	}
 
 	if (/^<\?xml/i.test(trimmed) || /^<svg[\s>]/i.test(trimmed)) {
-		return { kind: 'svg-xml', label: 'XML / SVG' };
+		return resolveFormatInfo('svg-xml', trimmed);
 	}
 
 	if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
 		try {
 			JSON.parse(trimmed);
-			return { kind: 'json', label: 'JSON' };
+			return resolveFormatInfo('json', trimmed);
 		} catch {
-			// Fall through to HTML/text detection
+			// Fall through
 		}
 	}
 
-	if (/<[a-zA-Z!/?][^>]*>/.test(trimmed)) {
-		return { kind: 'html-frag', label: 'HTML FRAGMENT' };
+	const tagMatch = /<([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>])[^>]*>/.exec(trimmed);
+	if (tagMatch) {
+		const firstTag = tagMatch[1].toLowerCase();
+		if (!COMMON_HTML_TAG_NAMES.has(firstTag) && new RegExp(`</${firstTag}>`, 'i').test(trimmed)) {
+			return resolveFormatInfo('svg-xml', trimmed);
+		}
+		return resolveFormatInfo('html-frag', trimmed);
 	}
 
 	if (
-		/^(#{1,6}\s|```|\-\s|\*\s|\d+\.\s|>\s)/m.test(trimmed) &&
-		preferredHint !== 'text'
+		preferredHint === 'md' ||
+		preferredHint === 'markdown' ||
+		/^(#{1,6}\s+\S|```|\*\s+\S|-\s+\S|\d+\.\s+\S|>\s+\S)/m.test(trimmed) ||
+		/(\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/m.test(trimmed)
 	) {
-		return { kind: 'markdown', label: 'MARKDOWN / TEXT' };
+		return resolveFormatInfo('markdown', trimmed);
 	}
 
-	if (/\b(const|let|function|import|export|SELECT|FROM|WHERE)\b/.test(trimmed)) {
-		return { kind: 'code', label: 'CODE / SCRIPT' };
+	if (preferredHint === 'csv' || isLikelyCsv(trimmed)) {
+		return resolveFormatInfo('csv', trimmed);
 	}
 
-	return { kind: 'text', label: 'PLAIN TEXT' };
+	if (
+		preferredHint === 'sql' ||
+		(/^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b/i.test(trimmed) &&
+			/\b(FROM|INTO|TABLE|SET|WHERE|VALUES)\b/i.test(trimmed))
+	) {
+		return resolveFormatInfo('sql', trimmed);
+	}
+
+	if (
+		preferredHint === 'css' ||
+		(/^[.#a-zA-Z*:[\]][^{]+\{[^}]*:[^}]*\}/m.test(trimmed) && !trimmed.startsWith('{'))
+	) {
+		return resolveFormatInfo('css', trimmed);
+	}
+
+	if (
+		preferredHint === 'yml' ||
+		preferredHint === 'yaml' ||
+		(/^(---\s*\n)?[a-zA-Z0-9_.-]+:\s*(\S.*)?$/m.test(trimmed) &&
+			trimmed.split('\n').filter((l) => /^[a-zA-Z0-9_.-]+:\s*/.test(l.trim())).length >= 2 &&
+			!/[{};]/.test(trimmed))
+	) {
+		return resolveFormatInfo('yaml', trimmed);
+	}
+
+	if (
+		preferredHint === 'js' ||
+		preferredHint === 'ts' ||
+		/\b(const|let|var|function|import|export|async|return)\b/.test(trimmed)
+	) {
+		return resolveFormatInfo('code', trimmed);
+	}
+
+	return resolveFormatInfo('text', trimmed);
+}
+
+export function formatContentByKind(
+	content: string,
+	kind: FormatKind
+): { formatted: string; note: string } {
+	if (!content.trim()) {
+		return { formatted: content, note: 'Buffer empty' };
+	}
+
+	if (kind === 'json') {
+		try {
+			const parsed = JSON.parse(content);
+			return {
+				formatted: JSON.stringify(parsed, null, 2),
+				note: 'Formatted valid JSON (2-space indent)'
+			};
+		} catch (err) {
+			const reason = err instanceof Error ? err.message : 'Invalid JSON';
+			return { formatted: content, note: `JSON syntax error: ${reason}` };
+		}
+	}
+
+	if (kind === 'html-doc' || kind === 'html-frag' || kind === 'svg-xml') {
+		return {
+			formatted: beautifyHtml(content),
+			note: `Beautified ${FORMAT_META[kind].label} indentation`
+		};
+	}
+
+	if (kind === 'csv') {
+		const rows = parseCsvRows(content);
+		const normalized = rows
+			.map((row) =>
+				row
+					.map((cell) => (/[",\n;]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell))
+					.join(',')
+			)
+			.join('\n');
+		return {
+			formatted: normalized,
+			note: `Normalized ${rows.length} CSV row(s)`
+		};
+	}
+
+	const cleaned = content
+		.replace(/\r\n/g, '\n')
+		.split('\n')
+		.map((line) => line.replace(/[ \t]+$/g, ''))
+		.join('\n')
+		.trimEnd();
+
+	return {
+		formatted: cleaned,
+		note: `Cleaned whitespace (${FORMAT_META[kind].label})`
+	};
 }
 
 export function analyzeHtmlDocument(content: string): HtmlAnalysis {
@@ -504,7 +745,6 @@ export function beautifyHtml(source: string): string {
 	const trimmed = source.trim();
 	if (!trimmed) return '';
 
-	// Preserve raw blocks such as script, style, pre, textarea
 	const placeholders: string[] = [];
 	const protectedSource = trimmed.replace(
 		/<(script|style|pre|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi,
@@ -531,7 +771,7 @@ export function beautifyHtml(source: string): string {
 			const pad = '  '.repeat(indent);
 			const indentedBlock = block
 				.split('\n')
-				.map((bLine, i) => (i === 0 ? `${pad}${bLine}` : `${pad}${bLine}`))
+				.map((bLine) => `${pad}${bLine}`)
 				.join('\n');
 			output.push(indentedBlock);
 			continue;
@@ -552,6 +792,7 @@ export function beautifyHtml(source: string): string {
 			const selfClosing =
 				line.endsWith('/>') ||
 				line.startsWith('<!--') ||
+				line.startsWith('<?') ||
 				VOID_HTML_TAGS.has(tagName) ||
 				RAW_BLOCK_TAGS.has(tagName);
 			const closesOnSameLine = new RegExp(`</${tagName}>\\s*$`, 'i').test(line);
@@ -583,10 +824,172 @@ export function unescapeHtml(escaped: string): string {
 		.replaceAll('&amp;', '&');
 }
 
-export function buildPreviewSrcDoc(content: string, darkCanvas: boolean): string {
-	const format = detectContentFormat(content);
+function renderInlineMarkdown(escapedLine: string): string {
+	return escapedLine
+		.replace(/`([^`]+)`/g, '<code>$1</code>')
+		.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+		.replace(/\*([^*]+)\*/g, '<em>$1</em>')
+		.replace(/~~([^~]+)~~/g, '<del>$1</del>')
+		.replace(/\[([^\]]+)\]\(((?:https?:\/\/|\/|#)[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+}
+
+function renderMarkdownPreviewHtml(md: string): string {
+	const lines = md.replace(/\r\n/g, '\n').split('\n');
+	const html: string[] = [];
+	let i = 0;
+
+	while (i < lines.length) {
+		const line = lines[i];
+		const trimmed = line.trim();
+
+		if (trimmed.startsWith('```')) {
+			const lang = escapeHtml(trimmed.slice(3).trim());
+			const codeLines: string[] = [];
+			i++;
+			while (i < lines.length && !lines[i].trim().startsWith('```')) {
+				codeLines.push(escapeHtml(lines[i]));
+				i++;
+			}
+			html.push(`<pre data-lang="${lang}"><code>${codeLines.join('\n')}</code></pre>`);
+			i++;
+			continue;
+		}
+
+		const heading = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+		if (heading) {
+			const level = heading[1].length;
+			html.push(`<h${level}>${renderInlineMarkdown(escapeHtml(heading[2]))}</h${level}>`);
+			i++;
+			continue;
+		}
+
+		if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+			html.push('<hr />');
+			i++;
+			continue;
+		}
+
+		// Pipe table
+		if (
+			trimmed.startsWith('|') &&
+			i + 1 < lines.length &&
+			/^\|[\s:|-]+\|?$/.test(lines[i + 1].trim())
+		) {
+			const parseRow = (row: string) =>
+				row
+					.trim()
+					.replace(/^\|/, '')
+					.replace(/\|$/, '')
+					.split('|')
+					.map((c) => c.trim());
+
+			const headers = parseRow(trimmed);
+			i += 2;
+			const bodyRows: string[][] = [];
+			while (i < lines.length && lines[i].trim().startsWith('|')) {
+				bodyRows.push(parseRow(lines[i]));
+				i++;
+			}
+			const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(escapeHtml(h))}</th>`).join('')}</tr></thead>`;
+			const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(escapeHtml(c))}</td>`).join('')}</tr>`).join('')}</tbody>`;
+			html.push(`<table>${thead}${tbody}</table>`);
+			continue;
+		}
+
+		if (trimmed.startsWith('>')) {
+			const quoteLines: string[] = [];
+			while (i < lines.length && lines[i].trim().startsWith('>')) {
+				quoteLines.push(renderInlineMarkdown(escapeHtml(lines[i].trim().replace(/^>\s?/, ''))));
+				i++;
+			}
+			html.push(`<blockquote>${quoteLines.join('<br />')}</blockquote>`);
+			continue;
+		}
+
+		if (/^[-*]\s+/.test(trimmed)) {
+			const items: string[] = [];
+			while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+				items.push(`<li>${renderInlineMarkdown(escapeHtml(lines[i].trim().replace(/^[-*]\s+/, '')))}</li>`);
+				i++;
+			}
+			html.push(`<ul>${items.join('')}</ul>`);
+			continue;
+		}
+
+		if (/^\d+\.\s+/.test(trimmed)) {
+			const items: string[] = [];
+			while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+				items.push(`<li>${renderInlineMarkdown(escapeHtml(lines[i].trim().replace(/^\d+\.\s+/, '')))}</li>`);
+				i++;
+			}
+			html.push(`<ol>${items.join('')}</ol>`);
+			continue;
+		}
+
+		if (trimmed.length === 0) {
+			i++;
+			continue;
+		}
+
+		html.push(`<p>${renderInlineMarkdown(escapeHtml(trimmed))}</p>`);
+		i++;
+	}
+
+	return html.join('\n');
+}
+
+function renderCsvPreviewHtml(csv: string): string {
+	const rows = parseCsvRows(csv);
+	if (rows.length === 0) {
+		return '<p style="opacity:0.65;font-family:monospace;">// Empty CSV table</p>';
+	}
+	const headers = rows[0];
+	const body = rows.slice(1);
+	const summary = `<div class="preview-pill">CSV TABLE · ${rows.length} ROWS · ${headers.length} COLS</div>`;
+	const thead = `<thead><tr><th>#</th>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>`;
+	const tbody = `<tbody>${body
+		.map(
+			(r, idx) =>
+				`<tr><td class="row-idx">${idx + 1}</td>${headers.map((_, colIdx) => `<td>${escapeHtml(r[colIdx] ?? '')}</td>`).join('')}</tr>`
+		)
+		.join('')}</tbody>`;
+	return `${summary}<table>${thead}${tbody}</table>`;
+}
+
+function renderJsonPreviewHtml(raw: string): string {
+	try {
+		const parsed = JSON.parse(raw);
+		const pretty = escapeHtml(JSON.stringify(parsed, null, 2));
+		const rootSummary = Array.isArray(parsed)
+			? `ARRAY (${parsed.length} items)`
+			: typeof parsed === 'object' && parsed !== null
+				? `OBJECT (${Object.keys(parsed).length} keys)`
+				: typeof parsed;
+		const highlighted = pretty
+			.replace(/(&quot;[^&]*?&quot;)(\s*:)/g, '<span class="j-key">$1</span>$2')
+			.replace(/:\s*(&quot;[^&]*?&quot;)/g, ': <span class="j-str">$1</span>')
+			.replace(/:\s*(\b\d+(?:\.\d+)?\b)/g, ': <span class="j-num">$1</span>')
+			.replace(/:\s*(\b(?:true|false|null)\b)/g, ': <span class="j-bool">$1</span>');
+		return `<div class="preview-pill preview-ok">VALID JSON · ${rootSummary}</div><pre class="json-pre">${highlighted}</pre>`;
+	} catch (err) {
+		const reason = err instanceof Error ? err.message : 'Syntax error';
+		return `<div class="preview-pill preview-err">INVALID JSON · ${escapeHtml(reason)}</div><pre style="white-space:pre-wrap;">${escapeHtml(raw)}</pre>`;
+	}
+}
+
+export function buildPreviewSrcDoc(
+	content: string,
+	darkCanvas: boolean,
+	forcedFormat: FormatSelector = 'auto'
+): string {
+	const format = detectContentFormat(content, forcedFormat);
 	const themeBg = darkCanvas ? '#061128' : '#ffffff';
 	const themeFg = darkCanvas ? '#e6f4ff' : '#0f172a';
+	const accent = darkCanvas ? '#38bdf8' : '#2563eb';
+	const cyan = darkCanvas ? '#00e5ff' : '#0284c7';
+	const surface = darkCanvas ? 'rgba(15, 32, 72, 0.85)' : '#f1f5f9';
+	const border = darkCanvas ? 'rgba(56, 189, 248, 0.35)' : '#cbd5e1';
+
 	const baseCss = `<style>
 		html, body {
 			margin: 0;
@@ -597,20 +1000,46 @@ export function buildPreviewSrcDoc(content: string, darkCanvas: boolean): string
 			line-height: 1.55;
 			word-break: break-word;
 		}
-		a { color: ${darkCanvas ? '#38bdf8' : '#2563eb'}; }
+		h1, h2, h3, h4 { color: ${cyan}; margin: 0.6em 0 0.35em; }
+		a { color: ${accent}; }
+		blockquote {
+			margin: 0.75rem 0;
+			padding: 0.45rem 0.9rem;
+			border-left: 3px solid ${cyan};
+			background: ${surface};
+		}
 		pre, code {
 			font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-			background: ${darkCanvas ? 'rgba(15, 23, 42, 0.85)' : '#f1f5f9'};
-			padding: 0.15em 0.35em;
+			background: ${surface};
+			padding: 0.15em 0.38em;
 			border-radius: 4px;
 		}
-		pre { padding: 12px; overflow-x: auto; }
-		table { border-collapse: collapse; width: 100%; }
-		th, td { border: 1px solid ${darkCanvas ? 'rgba(56, 189, 248, 0.35)' : '#cbd5e1'}; padding: 8px; text-align: left; }
+		pre { padding: 12px; overflow-x: auto; border: 1px solid ${border}; }
+		table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+		th, td { border: 1px solid ${border}; padding: 7px 10px; text-align: left; }
+		th { background: ${surface}; color: ${cyan}; font-family: ui-monospace, monospace; font-size: 0.8rem; }
+		.row-idx { opacity: 0.6; font-family: ui-monospace, monospace; width: 42px; }
+		.preview-pill {
+			display: inline-block;
+			margin-bottom: 10px;
+			padding: 4px 10px;
+			border-radius: 999px;
+			border: 1px solid ${border};
+			background: ${surface};
+			color: ${cyan};
+			font-family: ui-monospace, monospace;
+			font-size: 11px;
+			font-weight: 700;
+		}
+		.preview-err { color: #fb7185; border-color: rgba(251, 113, 133, 0.55); }
+		.j-key { color: ${cyan}; font-weight: 600; }
+		.j-str { color: ${darkCanvas ? '#7dd3fc' : '#0369a1'}; }
+		.j-num { color: ${darkCanvas ? '#34d399' : '#047857'}; }
+		.j-bool { color: ${darkCanvas ? '#fbbf24' : '#b45309'}; font-weight: 600; }
 	</style>`;
 
 	if (!content.trim()) {
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><p style="opacity:0.55;font-family:monospace;">// Preview buffer empty — start typing HTML, code, or text.</p></body></html>`;
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><p style="opacity:0.55;font-family:monospace;">// Preview buffer empty — choose a preset or type HTML, JSON, CSV, Markdown, YAML, XML, or plain text.</p></body></html>`;
 	}
 
 	if (format.kind === 'html-doc') {
@@ -628,7 +1057,19 @@ export function buildPreviewSrcDoc(content: string, darkCanvas: boolean): string
 		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${content}</body></html>`;
 	}
 
-	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><pre style="white-space:pre-wrap;">${escapeHtml(content)}</pre></body></html>`;
+	if (format.kind === 'csv') {
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderCsvPreviewHtml(content)}</body></html>`;
+	}
+
+	if (format.kind === 'markdown') {
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderMarkdownPreviewHtml(content)}</body></html>`;
+	}
+
+	if (format.kind === 'json') {
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderJsonPreviewHtml(content)}</body></html>`;
+	}
+
+	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-pill">${escapeHtml(format.label)}</div><pre style="white-space:pre-wrap;">${escapeHtml(content)}</pre></body></html>`;
 }
 
 export function formatTimestamp(date = new Date()): string {
@@ -641,7 +1082,7 @@ export function formatTimestamp(date = new Date()): string {
 }
 
 export const SOURCE_PLACEHOLDER =
-	'Paste or type ANY HTML (<!DOCTYPE html>, <div>, <style>, <script>, <svg>, <form>), Markdown, JSON, or plain text here...';
+	'Paste or type ANY format: HTML5, Rich HTML, JSON, CSV, Markdown (.md), XML/SVG, YAML, CSS, JS, SQL, or Plain Text...';
 
 export function wrapHtml5Document(content: string): string {
 	const body = content.trim() || '<p>Payload content</p>';
@@ -667,7 +1108,8 @@ export function wrapHtml5Document(content: string): string {
 export const EDITOR_PRESETS: EditorPreset[] = [
 	{
 		id: 'html5-full',
-		label: 'HTML5 Doc',
+		label: 'HTML5 Doc (.html)',
+		format: 'html-doc',
 		description: 'Full HTML5 document with head, style, body & script',
 		content: `<!DOCTYPE html>
 <html lang="en">
@@ -700,7 +1142,7 @@ export const EDITOR_PRESETS: EditorPreset[] = [
     <section class="card">
       <p class="tag">[JUTAK_PAYLOAD // READY]</p>
       <h1>Universal HTML5 Template</h1>
-      <p>Supports <strong>all HTML tags</strong>, styles, forms, scripts, SVG, and plain text.</p>
+      <p>Supports <strong>all HTML tags</strong>, JSON, CSV, Markdown, XML, YAML, CSS, SQL, and plain text.</p>
     </section>
     <script>
       console.log('JUTAK sandboxed template loaded');
@@ -710,7 +1152,8 @@ export const EDITOR_PRESETS: EditorPreset[] = [
 	},
 	{
 		id: 'html-fragment',
-		label: 'HTML Fragment',
+		label: 'HTML Fragment (.html)',
+		format: 'html-frag',
 		description: 'Clean HTML snippet with semantic tags & table',
 		content: `<article>
   <h2>Cyberpunk Payload Summary</h2>
@@ -724,28 +1167,81 @@ export const EDITOR_PRESETS: EditorPreset[] = [
       <tr><th>Vector</th><th>Format</th><th>Status</th></tr>
     </thead>
     <tbody>
-      <tr><td>File Bay</td><td>Any MIME / Binary / Text</td><td>Ready</td></tr>
-      <tr><td>Text Editor</td><td>All HTML &amp; Universal Text</td><td>Active</td></tr>
+      <tr><td>Text Editor</td><td>HTML, JSON, CSV, MD, XML, YAML</td><td>Active</td></tr>
+      <tr><td>File Uploader</td><td>Any MIME / Binary / Text</td><td>Independent</td></tr>
     </tbody>
   </table>
 </article>`
 	},
 	{
-		id: 'form-snippet',
-		label: 'HTML Form',
-		description: 'Form & input controls snippet',
-		content: `<form action="/submit" method="POST">
-  <fieldset>
-    <legend>Target Parameters</legend>
-    <label for="endpoint">Target URL</label>
-    <input id="endpoint" name="endpoint" type="url" placeholder="https://example.target/path" required />
-    <button type="submit">Send Payload</button>
-  </fieldset>
-</form>`
+		id: 'json-payload',
+		label: 'JSON Data (.json)',
+		format: 'json',
+		description: 'Structured JSON data payload',
+		content: `{
+  "route": "/attack",
+  "session": "text-editor",
+  "accepts": ["html", "json", "csv", "markdown", "xml", "yaml", "css", "js", "sql", "text"],
+  "config": {
+    "theme": "cyberpunk-blue",
+    "modes": ["dark", "light"],
+    "verified": true,
+    "maxRetries": 3
+  }
+}`
+	},
+	{
+		id: 'csv-table',
+		label: 'CSV Table (.csv)',
+		format: 'csv',
+		description: 'Comma-separated tabular dataset rendered as live table',
+		content: `id,endpoint,method,format,status
+1,/attack/html,POST,text/html,ready
+2,/attack/json,POST,application/json,ready
+3,/attack/csv,POST,text/csv,active
+4,/attack/md,POST,text/markdown,ready`
+	},
+	{
+		id: 'markdown-doc',
+		label: 'Markdown (.md)',
+		format: 'markdown',
+		description: 'Markdown document with headings, table & code fence',
+		content: `# JUTAK // Attack Spec
+
+Markdown notes rendered live inside the **Cyberpunk Split Preview**.
+
+## Supported Formats
+- **HTML5 & Rich WYSIWYG**
+- \`JSON\`, \`CSV\`, \`XML / SVG\`, \`YAML\`
+- \`CSS\`, \`JavaScript\`, \`SQL\`, and Plain Text
+
+| Module | Route | Mode |
+| --- | --- | --- |
+| Text Editor | /attack | Universal |
+| File Uploader | /attack | Multi-MIME |
+
+\`\`\`json
+{ "status": "verified", "route": "/attack" }
+\`\`\``
+	},
+	{
+		id: 'xml-feed',
+		label: 'XML Document (.xml)',
+		format: 'svg-xml',
+		description: 'Structured XML payload',
+		content: `<?xml version="1.0" encoding="UTF-8"?>
+<attackPayload route="/attack" version="1.0">
+  <session mode="text-editor" />
+  <targets>
+    <target id="node-01" protocol="https">target.local</target>
+    <target id="node-02" protocol="https">api.target.local</target>
+  </targets>
+</attackPayload>`
 	},
 	{
 		id: 'svg-inline',
-		label: 'SVG Vector',
+		label: 'SVG Vector (.svg)',
+		format: 'svg-xml',
 		description: 'Inline SVG graphic markup',
 		content: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 90" width="280" height="90">
   <rect x="2" y="2" width="276" height="86" rx="10" fill="#061433" stroke="#00e5ff" stroke-width="2" />
@@ -754,17 +1250,62 @@ export const EDITOR_PRESETS: EditorPreset[] = [
 </svg>`
 	},
 	{
-		id: 'json-payload',
-		label: 'JSON Payload',
-		description: 'Structured JSON data payload',
-		content: `{
-  "route": "/attack",
-  "mode": "universal",
-  "accepts": ["html", "rich-text", "plain-text", "json", "xml", "files"],
-  "metadata": {
-    "theme": "cyberpunk-blue-terminal",
-    "ready": true
-  }
+		id: 'yaml-config',
+		label: 'YAML Config (.yml)',
+		format: 'yaml',
+		description: 'YAML configuration manifest',
+		content: `service: jutak-attack-console
+route: /attack
+theme:
+  palette: cyber-blue
+  modes:
+    - dark
+    - light
+editor:
+  universal: true
+  formats:
+    - html
+    - json
+    - csv
+    - markdown`
+	},
+	{
+		id: 'css-sheet',
+		label: 'CSS Stylesheet (.css)',
+		format: 'css',
+		description: 'CSS theme variables & card styles',
+		content: `:root {
+  --cyber-cyan: #00e5ff;
+  --cyber-blue: #2563eb;
+}
+
+.cyber-card {
+  border: 1px solid var(--cyber-cyan);
+  background: rgba(8, 19, 44, 0.9);
+  color: #e6f4ff;
+  padding: 1rem 1.25rem;
 }`
+	},
+	{
+		id: 'sql-query',
+		label: 'SQL Script (.sql)',
+		format: 'sql',
+		description: 'Structured SQL query snippet',
+		content: `SELECT id, target_url, payload_format, created_at
+FROM attack_sessions
+WHERE payload_format IN ('html', 'json', 'csv', 'md')
+ORDER BY created_at DESC
+LIMIT 25;`
+	},
+	{
+		id: 'plain-text',
+		label: 'Plain Text (.txt)',
+		format: 'text',
+		description: 'Plain text notes or raw log',
+		content: `JUTAK // UNIVERSAL TEXT BUFFER
+Target: /attack
+Notes:
+- Accepts plain text, URLs, logs, configs, and raw payloads.
+- Switch to SPLIT PREVIEW or RICH WYSIWYG anytime.`
 	}
 ];
