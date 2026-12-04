@@ -31,6 +31,7 @@ export type FilePreviewKind =
 	| 'pdf'
 	| 'audio'
 	| 'video'
+	| 'font'
 	| 'binary';
 
 export interface AttachedFileAnalysis extends HtmlAnalysis {
@@ -204,12 +205,27 @@ const TEXT_EXTENSIONS = new Set([
 	'htm',
 	'xhtml',
 	'shtml',
+	'mhtml',
+	'mht',
+	'vue',
+	'svelte',
+	'astro',
+	'ejs',
+	'hbs',
+	'jsp',
+	'asp',
+	'aspx',
 	'txt',
 	'md',
 	'markdown',
 	'json',
 	'jsonl',
+	'ndjson',
 	'xml',
+	'rss',
+	'atom',
+	'xsl',
+	'xsd',
 	'svg',
 	'csv',
 	'tsv',
@@ -349,6 +365,7 @@ const IMAGE_EXTENSIONS = new Set([
 
 const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'opus']);
 const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'mkv', 'ogv', 'm4v']);
+const FONT_EXTENSIONS = new Set(['woff', 'woff2', 'ttf', 'otf']);
 
 export function formatHexDump(bytes: Uint8Array, maxBytes = 512): string {
 	const limit = Math.min(bytes.length, maxBytes);
@@ -405,6 +422,9 @@ export function classifyFilePreviewKind(
 	if (mime.startsWith('video/') || VIDEO_EXTENSIONS.has(ext)) {
 		return 'video';
 	}
+	if (mime.startsWith('font/') || FONT_EXTENSIONS.has(ext)) {
+		return 'font';
+	}
 	if (!isBinaryLikely) {
 		if (formatKind === 'html-doc' || formatKind === 'html-frag' || formatKind === 'svg-xml') {
 			return 'markup';
@@ -433,10 +453,12 @@ export async function inspectAndPrepareFile(file: File): Promise<{
 		(mime.startsWith('image/') ||
 			mime.startsWith('audio/') ||
 			mime.startsWith('video/') ||
+			mime.startsWith('font/') ||
 			mime === 'application/pdf' ||
 			IMAGE_EXTENSIONS.has(ext) ||
 			AUDIO_EXTENSIONS.has(ext) ||
 			VIDEO_EXTENSIONS.has(ext) ||
+			FONT_EXTENSIONS.has(ext) ||
 			ext === 'pdf');
 
 	const objectUrl =
@@ -703,9 +725,15 @@ export function parseCsvRows(csvText: string): string[][] {
 	if (!normalized) return [];
 
 	const firstLine = normalized.split('\n')[0] ?? '';
+	const tabCount = (firstLine.match(/\t/g) ?? []).length;
 	const commaCount = (firstLine.match(/,/g) ?? []).length;
 	const semiCount = (firstLine.match(/;/g) ?? []).length;
-	const delimiter = semiCount > commaCount && commaCount === 0 ? ';' : ',';
+	const delimiter =
+		tabCount > commaCount && tabCount >= 1
+			? '\t'
+			: semiCount > commaCount && commaCount === 0
+				? ';'
+				: ',';
 
 	const rows: string[][] = [];
 	let currentRow: string[] = [];
@@ -791,8 +819,28 @@ export function detectContentFormat(content: string, preferredHint?: string): Fo
 		return resolveFormatInfo('html-doc', trimmed);
 	}
 
+	// MHTML saved web archive
+	if (/^MIME-Version:/im.test(trimmed) && /Content-Type:\s*text\/html/i.test(trimmed)) {
+		return resolveFormatInfo('html-doc', trimmed);
+	}
+
 	if (/^<\?xml/i.test(trimmed) || /^<svg[\s>]/i.test(trimmed)) {
 		return resolveFormatInfo('svg-xml', trimmed);
+	}
+
+	// PHP / ASP / JSP containing HTML website markup
+	if (/^<\?(?:php|=)/i.test(trimmed) && /<[a-zA-Z][a-zA-Z0-9-]*[\s>]/.test(trimmed)) {
+		return resolveFormatInfo('html-frag', trimmed);
+	}
+
+	// Vue / Svelte / Astro component templates
+	if (
+		preferredHint === 'vue' ||
+		preferredHint === 'svelte' ||
+		preferredHint === 'astro' ||
+		/<template\b[^>]*>[\s\S]*<\/template>/i.test(trimmed)
+	) {
+		return resolveFormatInfo('html-frag', trimmed);
 	}
 
 	if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -804,10 +852,19 @@ export function detectContentFormat(content: string, preferredHint?: string): Fo
 		}
 	}
 
+	if (preferredHint === 'jsonl' || preferredHint === 'ndjson') {
+		return resolveFormatInfo('json', trimmed);
+	}
+
 	const tagMatch = /<([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>])[^>]*>/.exec(trimmed);
 	if (tagMatch) {
 		const firstTag = tagMatch[1].toLowerCase();
-		if (!COMMON_HTML_TAG_NAMES.has(firstTag) && new RegExp(`</${firstTag}>`, 'i').test(trimmed)) {
+		if (
+			preferredHint === 'xml' ||
+			preferredHint === 'rss' ||
+			preferredHint === 'atom' ||
+			(!COMMON_HTML_TAG_NAMES.has(firstTag) && new RegExp(`</${firstTag}>`, 'i').test(trimmed))
+		) {
 			return resolveFormatInfo('svg-xml', trimmed);
 		}
 		return resolveFormatInfo('html-frag', trimmed);
@@ -822,7 +879,7 @@ export function detectContentFormat(content: string, preferredHint?: string): Fo
 		return resolveFormatInfo('markdown', trimmed);
 	}
 
-	if (preferredHint === 'csv' || isLikelyCsv(trimmed)) {
+	if (preferredHint === 'csv' || preferredHint === 'tsv' || isLikelyCsv(trimmed)) {
 		return resolveFormatInfo('csv', trimmed);
 	}
 
@@ -1198,6 +1255,101 @@ function renderCsvPreviewHtml(csv: string): string {
 	return `${summary}<table>${thead}${tbody}</table>`;
 }
 
+function renderXmlPreviewHtml(raw: string): string {
+	const escaped = escapeHtml(raw);
+	const highlighted = escaped
+		.replace(/(&lt;!--[\s\S]*?--&gt;)/g, '<span class="c-comm">$1</span>')
+		.replace(/(&lt;\?[\s\S]*?\?&gt;)/g, '<span class="c-kw">$1</span>')
+		.replace(
+			/(&lt;\/?)([a-zA-Z0-9:_-]+)([\s\S]*?)(\/?&gt;)/g,
+			(_, open, tag, attrs, close) => {
+				const coloredAttrs = attrs.replace(
+					/([a-zA-Z0-9:_-]+)=(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;)/g,
+					'<span class="j-num">$1</span>=<span class="j-str">$2</span>'
+				);
+				return `<span class="c-punct">${open}</span><span class="j-key">${tag}</span>${coloredAttrs}<span class="c-punct">${close}</span>`;
+			}
+		);
+	return `<div class="preview-pill">XML DOCUMENT TREE</div><pre class="code-pre">${highlighted}</pre>`;
+}
+
+function renderCssPreviewHtml(raw: string): string {
+	const colorMatches = Array.from(
+		new Set(
+			raw.match(/#[0-9a-fA-F]{3,8}\b|rgba?\([^)]+\)|hsla?\([^)]+\)/g) ?? []
+		)
+	).slice(0, 14);
+
+	const swatches =
+		colorMatches.length > 0
+			? `<div class="swatch-row">${colorMatches
+					.map(
+						(c) =>
+							`<span class="swatch-chip"><span class="swatch-dot" style="background:${escapeHtml(c)}"></span><code>${escapeHtml(c)}</code></span>`
+					)
+					.join('')}</div>`
+			: '';
+
+	const highlighted = escapeHtml(raw)
+		.replace(/(\/\*[\s\S]*?\*\/)/g, '<span class="c-comm">$1</span>')
+		.replace(/([a-zA-Z-]+)(\s*:)/g, '<span class="j-key">$1</span>$2')
+		.replace(/(#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms)?\b)/g, '<span class="j-num">$1</span>');
+
+	return `<div class="preview-pill">CSS STYLESHEET · ${colorMatches.length} COLORS</div>${swatches}<pre class="code-pre">${highlighted}</pre>`;
+}
+
+function renderCodeHighlightedHtml(raw: string, label: string): string {
+	const highlighted = escapeHtml(raw)
+		.replace(/(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*|--[^\n]*)/g, '<span class="c-comm">$1</span>')
+		.replace(/(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;|`[^`]*?`)/g, '<span class="j-str">$1</span>')
+		.replace(
+			/\b(const|let|var|function|async|await|return|import|export|from|if|else|for|while|class|interface|type|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ORDER|BY|LIMIT|true|false|null|undefined)\b/g,
+			'<span class="c-kw">$1</span>'
+		)
+		.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="j-num">$1</span>');
+
+	return `<div class="preview-pill">${escapeHtml(label)}</div><pre class="code-pre">${highlighted}</pre>`;
+}
+
+function extractMhtmlBody(raw: string): string | null {
+	const htmlPart = /Content-Type:\s*text\/html[\s\S]*?\r?\n\r?\n([\s\S]*?)(?:\r?\n--[A-Za-z0-9_=-]+|$)/i.exec(
+		raw
+	);
+	if (!htmlPart) return null;
+	// Decode quoted-printable line wraps & =3D signs cleanly
+	return htmlPart[1]
+		.replace(/=\r?\n/g, '')
+		.replace(/=([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+function extractTemplateMarkup(content: string): { isComponent: boolean; html: string } {
+	// Vue SFC <template>...</template>
+	const vueTpl = /<template\b[^>]*>([\s\S]*?)<\/template>/i.exec(content);
+	if (vueTpl) {
+		const styles = Array.from(content.matchAll(/<style\b[^>]*>[\s\S]*?<\/style>/gi))
+			.map((m) => m[0])
+			.join('\n');
+		return { isComponent: true, html: `${styles}\n${vueTpl[1]}` };
+	}
+
+	// Astro frontmatter --- ... ---
+	if (/^\s*---\s*\n[\s\S]*?\n---\s*\n/.test(content)) {
+		const stripped = content.replace(/^\s*---\s*\n[\s\S]*?\n---\s*\n/, '');
+		return { isComponent: true, html: stripped };
+	}
+
+	// PHP tags mixed with HTML
+	if (/<\?(?:php|=)/i.test(content)) {
+		const visualHtml = content.replace(
+			/<\?(?:php|=)[\s\S]*?\?>/gi,
+			'<span class="preview-pill">[PHP BLOCK]</span>'
+		);
+		return { isComponent: true, html: visualHtml };
+	}
+
+	return { isComponent: false, html: content };
+}
+
 function renderJsonPreviewHtml(raw: string): string {
 	try {
 		const parsed = JSON.parse(raw);
@@ -1214,6 +1366,20 @@ function renderJsonPreviewHtml(raw: string): string {
 			.replace(/:\s*(\b(?:true|false|null)\b)/g, ': <span class="j-bool">$1</span>');
 		return `<div class="preview-pill preview-ok">VALID JSON · ${rootSummary}</div><pre class="json-pre">${highlighted}</pre>`;
 	} catch (err) {
+		// Check NDJSON / JSONL (one JSON object per line)
+		const lines = raw
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.filter(Boolean);
+		if (lines.length >= 2) {
+			try {
+				const items = lines.map((line) => JSON.parse(line));
+				const pretty = escapeHtml(JSON.stringify(items, null, 2));
+				return `<div class="preview-pill preview-ok">VALID JSONL / NDJSON · ${items.length} RECORDS</div><pre class="json-pre">${pretty}</pre>`;
+			} catch {
+				// Fall through to invalid JSON
+			}
+		}
 		const reason = err instanceof Error ? err.message : 'Syntax error';
 		return `<div class="preview-pill preview-err">INVALID JSON · ${escapeHtml(reason)}</div><pre style="white-space:pre-wrap;">${escapeHtml(raw)}</pre>`;
 	}
@@ -1244,6 +1410,8 @@ export function buildPreviewSrcDoc(
 		}
 		h1, h2, h3, h4 { color: ${cyan}; margin: 0.6em 0 0.35em; }
 		a { color: ${accent}; }
+		svg { max-width: 100%; height: auto; display: block; }
+		img { max-width: 100%; height: auto; }
 		blockquote {
 			margin: 0.75rem 0;
 			padding: 0.45rem 0.9rem;
@@ -1257,6 +1425,7 @@ export function buildPreviewSrcDoc(
 			border-radius: 4px;
 		}
 		pre { padding: 12px; overflow-x: auto; border: 1px solid ${border}; }
+		.code-pre { white-space: pre-wrap; line-height: 1.55; font-size: 12.5px; }
 		table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
 		th, td { border: 1px solid ${border}; padding: 7px 10px; text-align: left; }
 		th { background: ${surface}; color: ${cyan}; font-family: ui-monospace, monospace; font-size: 0.8rem; }
@@ -1274,10 +1443,20 @@ export function buildPreviewSrcDoc(
 			font-weight: 700;
 		}
 		.preview-err { color: #fb7185; border-color: rgba(251, 113, 133, 0.55); }
+		.swatch-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+		.swatch-chip {
+			display: inline-flex; align-items: center; gap: 6px;
+			padding: 3px 8px; border-radius: 999px;
+			border: 1px solid ${border}; background: ${surface}; font-size: 11px;
+		}
+		.swatch-dot { width: 12px; height: 12px; border-radius: 999px; border: 1px solid ${border}; }
 		.j-key { color: ${cyan}; font-weight: 600; }
 		.j-str { color: ${darkCanvas ? '#7dd3fc' : '#0369a1'}; }
 		.j-num { color: ${darkCanvas ? '#34d399' : '#047857'}; }
 		.j-bool { color: ${darkCanvas ? '#fbbf24' : '#b45309'}; font-weight: 600; }
+		.c-kw { color: ${darkCanvas ? '#60a5fa' : '#1d4ed8'}; font-weight: 600; }
+		.c-comm { color: ${darkCanvas ? '#64748b' : '#64748b'}; font-style: italic; }
+		.c-punct { opacity: 0.7; }
 	</style>`;
 
 	if (!content.trim()) {
@@ -1285,18 +1464,29 @@ export function buildPreviewSrcDoc(
 	}
 
 	if (format.kind === 'html-doc') {
+		const mhtmlHtml = extractMhtmlBody(content);
+		const docHtml = mhtmlHtml ?? content;
 		const fallbackStyle = `<style>:where(html,body){background:${themeBg};color:${themeFg};font-family:system-ui,-apple-system,'Segoe UI',sans-serif;}</style>`;
-		if (/<head\b[^>]*>/i.test(content)) {
-			return content.replace(/<head\b[^>]*>/i, (tag) => `${tag}${fallbackStyle}`);
+		if (/<head\b[^>]*>/i.test(docHtml)) {
+			return docHtml.replace(/<head\b[^>]*>/i, (tag) => `${tag}${fallbackStyle}`);
 		}
-		if (/<html\b[^>]*>/i.test(content)) {
-			return content.replace(/<html\b[^>]*>/i, (tag) => `${tag}<head>${fallbackStyle}</head>`);
+		if (/<html\b[^>]*>/i.test(docHtml)) {
+			return docHtml.replace(/<html\b[^>]*>/i, (tag) => `${tag}<head>${fallbackStyle}</head>`);
 		}
-		return `${fallbackStyle}${content}`;
+		return `${fallbackStyle}${docHtml}`;
 	}
 
-	if (format.kind === 'html-frag' || format.kind === 'svg-xml') {
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${content}</body></html>`;
+	if (format.kind === 'svg-xml') {
+		const isSvg = /^\s*(?:<\?xml[\s\S]*?\?>\s*)?<svg[\s>]/i.test(content);
+		if (isSvg) {
+			return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-pill">SVG VECTOR RENDER</div>${content}</body></html>`;
+		}
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderXmlPreviewHtml(content)}</body></html>`;
+	}
+
+	if (format.kind === 'html-frag') {
+		const extracted = extractTemplateMarkup(content);
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${extracted.html}</body></html>`;
 	}
 
 	if (format.kind === 'csv') {
@@ -1311,7 +1501,15 @@ export function buildPreviewSrcDoc(
 		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderJsonPreviewHtml(content)}</body></html>`;
 	}
 
-	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-pill">${escapeHtml(format.label)}</div><pre style="white-space:pre-wrap;">${escapeHtml(content)}</pre></body></html>`;
+	if (format.kind === 'css') {
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderCssPreviewHtml(content)}</body></html>`;
+	}
+
+	if (format.kind === 'yaml' || format.kind === 'code' || format.kind === 'sql') {
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderCodeHighlightedHtml(content, format.label)}</body></html>`;
+	}
+
+	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-pill">${escapeHtml(format.label)}</div><pre class="code-pre">${escapeHtml(content)}</pre></body></html>`;
 }
 
 export function formatTimestamp(date = new Date()): string {
