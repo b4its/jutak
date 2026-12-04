@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { getContext, tick } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import {
 		EDITOR_PRESETS,
 		FORMAT_OPTIONS,
@@ -78,8 +79,16 @@
 
 	let lineNumbers = $derived(Array.from({ length: lineCount }, (_, idx) => idx + 1));
 
+	const toastCtx = getContext<{
+		push: (input: { level?: ToastLevel; title: string; message: string; durationMs?: number }) => void;
+	} | undefined>('jutak-toast');
+
 	function emitLog(category: string, msg: string) {
 		onLog?.(category, msg);
+	}
+
+	function notify(level: ToastLevel, title: string, message: string) {
+		toastCtx?.push({ level, title, message });
 	}
 
 	function syncRichDomFromValue() {
@@ -196,7 +205,9 @@
 		if (mode === 'rich') {
 			syncRichDomFromValue();
 		}
-		emitLog('TEMPLATE', `Loaded "${preset.label}" (${formatBytes(preset.content.length)})`);
+		const msg = `Loaded "${preset.label}" (${formatBytes(preset.content.length)})`;
+		emitLog('TEMPLATE', msg);
+		notify('info', 'TEMPLATE LOADED', msg);
 		selectedPresetId = '';
 	}
 
@@ -208,12 +219,15 @@
 			syncRichDomFromValue();
 		}
 		emitLog('FORMAT', note);
+		notify(note.toLowerCase().includes('error') ? 'warning' : 'info', 'FORMAT BUFFER', note);
 	}
 
 	function handleEscapeToggle(escape: boolean) {
 		if (!value) return;
 		value = escape ? escapeHtml(value) : unescapeHtml(value);
-		emitLog('TRANSFORM', escape ? 'Escaped HTML entities' : 'Unescaped HTML entities');
+		const msg = escape ? 'Escaped HTML entities' : 'Unescaped HTML entities';
+		emitLog('TRANSFORM', msg);
+		notify('info', 'HTML TRANSFORM', msg);
 	}
 
 	function wrapAsFullHtml5() {
@@ -222,7 +236,9 @@
 		if (mode === 'rich') {
 			syncRichDomFromValue();
 		}
-		emitLog('HTML5', 'Wrapped buffer in full HTML5 document structure');
+		const msg = 'Wrapped buffer in full HTML5 document structure';
+		emitLog('HTML5', msg);
+		notify('info', 'HTML5 WRAPPED', msg);
 	}
 
 	function handleRichInput() {
@@ -310,12 +326,16 @@
 		try {
 			await navigator.clipboard.writeText(value);
 			copied = true;
-			emitLog('CLIPBOARD', `Copied ${formatBytes(byteCount)} to clipboard`);
+			const msg = `Copied ${formatBytes(byteCount)} to clipboard`;
+			emitLog('CLIPBOARD', msg);
+			notify('success', 'COPIED TO CLIPBOARD', msg);
 			setTimeout(() => {
 				copied = false;
 			}, 1800);
 		} catch {
-			emitLog('ERROR', 'Clipboard access blocked by browser permissions');
+			const msg = 'Clipboard access blocked by browser permissions';
+			emitLog('ERROR', msg);
+			notify('error', 'CLIPBOARD BLOCKED', msg);
 		}
 	}
 
@@ -329,7 +349,9 @@
 		anchor.download = downloadName;
 		anchor.click();
 		URL.revokeObjectURL(url);
-		emitLog('EXPORT', `Downloaded "${downloadName}" (${formatBytes(byteCount)})`);
+		const msg = `Downloaded "${downloadName}" (${formatBytes(byteCount)})`;
+		emitLog('EXPORT', msg);
+		notify('success', 'FILE EXPORTED', msg);
 	}
 
 	function handleClear() {
@@ -341,6 +363,7 @@
 		cursorLine = 1;
 		cursorCol = 1;
 		emitLog('EDITOR', 'Cleared editor buffer');
+		notify('warning', 'BUFFER CLEARED', 'Cleared all content from Text Editor.');
 	}
 </script>
 

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { getContext, onDestroy, onMount } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import FileDropzone from '#lib/components/FileDropzone.svelte';
 	import FilePreviewStage from '#lib/components/FilePreviewStage.svelte';
 	import UniversalHtmlEditor from '#lib/components/UniversalHtmlEditor.svelte';
@@ -36,6 +37,13 @@
 	const themeCtx = getContext<{ readonly current: 'dark' | 'light'; toggle: () => void } | undefined>(
 		'jutak-theme'
 	);
+	const toastCtx = getContext<{
+		push: (input: { level?: ToastLevel; title: string; message: string; durationMs?: number }) => void;
+	} | undefined>('jutak-toast');
+
+	function notify(level: ToastLevel, title: string, message: string, durationMs = 4200) {
+		toastCtx?.push({ level, title, message, durationMs });
+	}
 
 	// Dual-session state: 'editor' (Text Editor ON, File Uploader OFF) | 'uploader' (File Uploader ON, Text Editor OFF)
 	let activeSession: AttackSessionMode = $state('editor');
@@ -124,12 +132,27 @@
 		};
 	});
 
-	async function refreshRustHealth() {
+	async function refreshRustHealth(announce = false) {
 		rustHealth = await fetchRustHealth();
+		if (announce) {
+			if (rustHealth?.ok) {
+				notify(
+					'success',
+					'RUST ENGINE ONLINE',
+					`Connected to ${rustHealth.engine} (${rustHealth.max_concurrent_io} IO workers).`
+				);
+			} else {
+				notify(
+					'error',
+					'RUST ENGINE OFFLINE',
+					'Backend server is unreachable on /api/health (port 8080).'
+				);
+			}
+		}
 	}
 
 	onMount(() => {
-		refreshRustHealth();
+		refreshRustHealth(false);
 	});
 
 	function appendLog(level: string, message: string) {
@@ -147,8 +170,10 @@
 		activeSession = next;
 		if (next === 'editor') {
 			appendLog('SESSION', 'Switched to TEXT EDITOR session (File Uploader turned OFF)');
+			notify('info', 'SESSION: TEXT EDITOR', 'Text Editor active. File Uploader turned OFF.', 2800);
 		} else {
 			appendLog('SESSION', 'Switched to FILE UPLOADER session (Text Editor turned OFF)');
+			notify('info', 'SESSION: FILE UPLOADER', 'File Uploader active. Text Editor turned OFF.', 2800);
 		}
 	}
 
@@ -269,7 +294,13 @@
 
 		attachedFiles = [...attachedFiles, ...queuedItems];
 		uploadErrorMsg = null;
+		const addedBytes = queuedItems.reduce((sum, item) => sum + item.size, 0);
 		appendLog('FILE', `Queued ${queuedItems.length} file(s) instantaneously (lazy preview ready)`);
+		notify(
+			'info',
+			'FILES ADDED TO LIST',
+			`Queued ${queuedItems.length} file(s) (${formatBytes(addedBytes)}) · Total: ${attachedFiles.length} file(s).`
+		);
 	}
 
 	function handleRemoveFile(id: string) {
@@ -281,8 +312,12 @@
 		if (selectedFileId === id) {
 			selectedFileId = null;
 		}
+		if (attachedFiles.length === 0) {
+			uploaderReceipt = null;
+		}
 		if (target) {
 			appendLog('FILE', `Removed "${target.name}" from File Uploader list`);
+			notify('warning', 'FILE DELETED', `Removed "${target.name}" from upload list.`);
 		}
 	}
 
@@ -306,6 +341,11 @@
 			uploaderReceipt = null;
 		}
 		appendLog('FILE', `Deleted ${removedCount} selected file(s) from File Uploader list`);
+		notify(
+			'warning',
+			'SELECTED FILES DELETED',
+			`Deleted ${removedCount} selected file(s). Remaining: ${attachedFiles.length} file(s).`
+		);
 	}
 
 	function handleClearFiles() {
@@ -316,13 +356,17 @@
 		attachedFiles = [];
 		selectedFileId = null;
 		uploaderReceipt = null;
+		uploadProgress = null;
+		uploadErrorMsg = null;
 		appendLog('FILE', `Cleared ${count} file(s) from File Uploader session`);
+		notify('warning', 'UPLOAD LIST CLEARED', `Cleared ${count} file(s) from File Uploader.`);
 	}
 
 	function handleResetEditorSession() {
 		editorContent = '';
 		editorReceipt = null;
 		appendLog('EDITOR', 'Reset Text Editor session buffer');
+		notify('warning', 'TEXT EDITOR RESET', 'Cleared Text Editor buffer and receipt.');
 	}
 
 	async function handleSubmitTextEditor() {
@@ -344,6 +388,7 @@
 			'SUBMIT',
 			`[TEXT EDITOR SUBMIT] Target="${target}" · ${summary} · SHA256:${digest.slice(0, 12)}`
 		);
+		notify('success', 'TEXT EDITOR SUBMITTED', `Target "${target}" · ${summary}.`);
 	}
 
 	async function handleSubmitFileUploader() {
@@ -398,19 +443,33 @@
 			if (result.failedFiles > 0) {
 				uploadErrorMsg = `${result.failedFiles} file(s) failed: ${result.errors[0] ?? 'check server log'}`;
 				appendLog('WARN', `Rust upload completed with errors: ${result.failedFiles} failed`);
+				notify(
+					'warning',
+					'UPLOAD PARTIAL',
+					`Saved ${result.uploadedFiles}/${result.totalFiles} file(s), ${result.failedFiles} failed.`,
+					5500
+				);
 			} else {
 				appendLog('SUBMIT', `[RUST MEDIA UPLOADED] ${summary}`);
+				notify(
+					'success',
+					'UPLOAD TO MEDIA COMPLETE',
+					`Saved ${result.uploadedFiles} file(s) (${formatBytes(result.uploadedBytes)}) to media/${target} at ${result.throughputMbS} MB/s.`,
+					5200
+				);
 			}
 
-			await refreshRustHealth();
+			await refreshRustHealth(false);
 		} catch (err) {
 			if (err instanceof DOMException && err.name === 'AbortError') {
 				uploadErrorMsg = 'Upload cancelled by user.';
 				appendLog('WARN', 'Rust multipart upload cancelled by user');
+				notify('warning', 'UPLOAD CANCELLED', 'Multipart upload stopped by user.');
 			} else {
 				const msg = err instanceof Error ? err.message : 'Unable to reach Rust /api/upload';
 				uploadErrorMsg = `Rust upload error: ${msg}. Ensure backend server is running on port 8080.`;
 				appendLog('WARN', `Rust upload error: ${msg}`);
+				notify('error', 'UPLOAD FAILED', uploadErrorMsg, 6000);
 			}
 		} finally {
 			isUploadingToRust = false;
@@ -431,6 +490,7 @@
 				message: 'Terminal event stream cleared'
 			}
 		];
+		notify('info', 'LOG CLEARED', 'Terminal event stream cleared.', 2400);
 	}
 </script>
 
@@ -683,7 +743,7 @@
 							<button
 								type="button"
 								class="link-reset mono"
-								onclick={refreshRustHealth}
+								onclick={() => refreshRustHealth(true)}
 								title={rustHealth?.media_dir || 'Check Rust backend /api/health'}
 							>
 								PING
