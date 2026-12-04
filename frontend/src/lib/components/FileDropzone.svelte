@@ -1,0 +1,501 @@
+<script lang="ts">
+	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import {
+		formatBytes,
+		isLikelyTextExtension,
+		type AttachedFileItem
+	} from '#lib/utils/attackHelpers.ts';
+
+	interface Props {
+		files: AttachedFileItem[];
+		loadingFileId?: string | null;
+		onAddFiles: (files: File[]) => void;
+		onRemoveFile: (id: string) => void;
+		onClearFiles: () => void;
+		onLoadToEditor: (item: AttachedFileItem, mode: 'replace' | 'append') => void;
+	}
+
+	let {
+		files,
+		loadingFileId = null,
+		onAddFiles,
+		onRemoveFile,
+		onClearFiles,
+		onLoadToEditor
+	}: Props = $props();
+
+	let fileInputEl: HTMLInputElement | null = $state(null);
+	let isDragging = $state(false);
+	let dragDepth = $state(0);
+
+	let totalBytes = $derived(files.reduce((sum, item) => sum + item.size, 0));
+
+	function triggerFilePicker() {
+		fileInputEl?.click();
+	}
+
+	function handleFileChange(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		if (input.files && input.files.length > 0) {
+			onAddFiles(Array.from(input.files));
+			input.value = '';
+		}
+	}
+
+	function handleDragEnter(event: DragEvent) {
+		event.preventDefault();
+		dragDepth += 1;
+		isDragging = true;
+	}
+
+	function handleDragOver(event: DragEvent) {
+		event.preventDefault();
+		if (event.dataTransfer) {
+			event.dataTransfer.dropEffect = 'copy';
+		}
+		isDragging = true;
+	}
+
+	function handleDragLeave(event: DragEvent) {
+		event.preventDefault();
+		dragDepth = Math.max(0, dragDepth - 1);
+		if (dragDepth === 0) {
+			isDragging = false;
+		}
+	}
+
+	function handleDrop(event: DragEvent) {
+		event.preventDefault();
+		dragDepth = 0;
+		isDragging = false;
+
+		const dropped = event.dataTransfer?.files;
+		if (dropped && dropped.length > 0) {
+			onAddFiles(Array.from(dropped));
+		}
+	}
+
+	function handleKeyDown(event: KeyboardEvent) {
+		if (event.key === 'Enter' || event.key === ' ') {
+			event.preventDefault();
+			triggerFilePicker();
+		}
+	}
+</script>
+
+<section class="cyber-panel file-bay" aria-labelledby="file-bay-heading">
+	<header class="cyber-panel-header">
+		<div class="terminal-label" id="file-bay-heading">
+			<CyberIcon name="upload" size={15} />
+			<span>01 // FILE_INPUT_BAY</span>
+		</div>
+		<div class="header-meta">
+			<span class="cyber-badge cyber-badge-cyan">
+				{files.length} {files.length === 1 ? 'FILE' : 'FILES'}
+			</span>
+			{#if files.length > 0}
+				<button
+					type="button"
+					class="cyber-btn cyber-btn-danger btn-compact"
+					onclick={onClearFiles}
+					title="Clear all attached files"
+				>
+					<CyberIcon name="trash" size={13} />
+					<span>CLEAR</span>
+				</button>
+			{/if}
+		</div>
+	</header>
+
+	<div class="file-bay-body">
+		<input
+			bind:this={fileInputEl}
+			type="file"
+			multiple
+			class="sr-only"
+			aria-label="Upload payload or HTML files"
+			onchange={handleFileChange}
+		/>
+
+		<div
+			role="button"
+			tabindex="0"
+			class="dropzone"
+			class:dropzone-active={isDragging}
+			aria-label="Drop files here or press Enter to select files"
+			onclick={triggerFilePicker}
+			onkeydown={handleKeyDown}
+			ondragenter={handleDragEnter}
+			ondragover={handleDragOver}
+			ondragleave={handleDragLeave}
+			ondrop={handleDrop}
+		>
+			<span class="corner tl" aria-hidden="true"></span>
+			<span class="corner tr" aria-hidden="true"></span>
+			<span class="corner bl" aria-hidden="true"></span>
+			<span class="corner br" aria-hidden="true"></span>
+
+			<div class="drop-icon-wrap" aria-hidden="true">
+				<CyberIcon name="upload" size={24} />
+			</div>
+
+			<div class="drop-copy">
+				<p class="drop-title">
+					{#if isDragging}
+						RELEASE TO INGEST PAYLOAD FILES
+					{:else}
+						DROP FILES HERE OR <span class="highlight">CLICK TO BROWSE</span>
+					{/if}
+				</p>
+				<p class="drop-subtitle mono">
+					ALL FORMATS ACCEPTED · HTML / TXT / JSON / XML / SVG / SCRIPTS / BINARY
+				</p>
+			</div>
+
+			<div class="drop-cta">
+				<span class="cyber-btn cyber-btn-primary">
+					<CyberIcon name="plus" size={14} />
+					<span>SELECT FILES</span>
+				</span>
+			</div>
+		</div>
+
+		{#if files.length > 0}
+			<div class="queue-header mono">
+				<span>STAGED QUEUE ({files.length})</span>
+				<span>TOTAL: {formatBytes(totalBytes)}</span>
+			</div>
+
+			<ul class="file-list" aria-label="Uploaded files">
+				{#each files as item (item.id)}
+					{@const textCapable = isLikelyTextExtension(item.name, item.type)}
+					<li class="file-row">
+						<div class="file-main">
+							<span class="ext-pill mono" class:ext-text={textCapable}>
+								{item.extension}
+							</span>
+							<div class="file-info">
+								<div class="file-name mono" title={item.name}>{item.name}</div>
+								<div class="file-meta mono">
+									<span>{formatBytes(item.size)}</span>
+									<span>·</span>
+									<span>{item.type || 'application/octet-stream'}</span>
+									{#if item.sha256}
+										<span>·</span>
+										<span title={`SHA-256: ${item.sha256}`}>
+											#{item.sha256.slice(0, 8)}
+										</span>
+									{/if}
+								</div>
+							</div>
+						</div>
+
+						<div class="file-actions">
+							<button
+								type="button"
+								class="cyber-btn btn-compact"
+								disabled={loadingFileId === item.id}
+								onclick={() => onLoadToEditor(item, 'replace')}
+								title="Load file contents into the editor (replaces current editor content)"
+							>
+								<CyberIcon name="file-code" size={13} />
+								<span>{loadingFileId === item.id ? 'READING...' : 'LOAD -> EDITOR'}</span>
+							</button>
+							<button
+								type="button"
+								class="cyber-btn cyber-btn-ghost btn-compact"
+								disabled={loadingFileId === item.id}
+								onclick={() => onLoadToEditor(item, 'append')}
+								title="Append file contents to the end of the editor"
+							>
+								<span>+ APPEND</span>
+							</button>
+							<button
+								type="button"
+								class="cyber-btn cyber-btn-danger btn-icon"
+								onclick={() => onRemoveFile(item.id)}
+								aria-label={`Remove ${item.name}`}
+								title={`Remove ${item.name}`}
+							>
+								<CyberIcon name="trash" size={13} />
+							</button>
+						</div>
+					</li>
+				{/each}
+			</ul>
+		{:else}
+			<div class="empty-queue mono">
+				<span class="prompt">&gt;_</span>
+				<span>No files queued yet. Attach any file or edit directly in the HTML editor.</span>
+			</div>
+		{/if}
+	</div>
+</section>
+
+<style>
+	.file-bay {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.header-meta {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+	}
+
+	.file-bay-body {
+		padding: 1rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.85rem;
+	}
+
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
+	}
+
+	.dropzone {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		text-align: center;
+		gap: 0.75rem;
+		padding: 1.45rem 1rem;
+		border-radius: var(--radius-md);
+		border: 1px dashed var(--border-mid);
+		background: var(--bg-dropzone);
+		cursor: pointer;
+		transition:
+			border-color 160ms ease,
+			background-color 160ms ease,
+			box-shadow 160ms ease,
+			transform 140ms ease;
+	}
+
+	.dropzone:hover,
+	.dropzone-active {
+		border-color: var(--cyber-cyan);
+		border-style: solid;
+		background: var(--bg-dropzone-active);
+		box-shadow: var(--shadow-glow);
+	}
+
+	.dropzone-active {
+		transform: scale(0.995);
+	}
+
+	.corner {
+		position: absolute;
+		width: 11px;
+		height: 11px;
+		border-color: var(--cyber-cyan);
+		border-style: solid;
+		opacity: 0.75;
+		pointer-events: none;
+	}
+
+	.corner.tl {
+		top: 6px;
+		left: 6px;
+		border-width: 2px 0 0 2px;
+	}
+	.corner.tr {
+		top: 6px;
+		right: 6px;
+		border-width: 2px 2px 0 0;
+	}
+	.corner.bl {
+		bottom: 6px;
+		left: 6px;
+		border-width: 0 0 2px 2px;
+	}
+	.corner.br {
+		bottom: 6px;
+		right: 6px;
+		border-width: 0 2px 2px 0;
+	}
+
+	.drop-icon-wrap {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 48px;
+		height: 48px;
+		border-radius: 12px;
+		color: var(--cyber-cyan);
+		background: var(--badge-cyan-bg);
+		border: 1px solid var(--badge-cyan-border);
+		box-shadow: var(--shadow-glow);
+	}
+
+	.drop-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+	}
+
+	.drop-title {
+		margin: 0;
+		font-size: 0.88rem;
+		font-weight: 600;
+		letter-spacing: 0.04em;
+		color: var(--text-primary);
+	}
+
+	.highlight {
+		color: var(--cyber-cyan);
+		text-decoration: underline;
+		text-underline-offset: 3px;
+	}
+
+	.drop-subtitle {
+		margin: 0;
+		font-size: 0.69rem;
+		color: var(--text-muted);
+		letter-spacing: 0.04em;
+	}
+
+	.drop-cta {
+		pointer-events: none;
+	}
+
+	.queue-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		font-size: 0.7rem;
+		letter-spacing: 0.06em;
+		color: var(--text-secondary);
+		padding: 0 0.15rem;
+	}
+
+	.file-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 0.55rem;
+		max-height: 290px;
+		overflow-y: auto;
+	}
+
+	.file-row {
+		display: flex;
+		flex-direction: column;
+		gap: 0.55rem;
+		padding: 0.65rem 0.75rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+		transition: border-color 140ms ease;
+	}
+
+	.file-row:hover {
+		border-color: var(--cyber-cyan);
+	}
+
+	.file-main {
+		display: flex;
+		align-items: center;
+		gap: 0.65rem;
+		min-width: 0;
+	}
+
+	.ext-pill {
+		flex-shrink: 0;
+		padding: 0.25rem 0.45rem;
+		border-radius: 5px;
+		font-size: 0.67rem;
+		font-weight: 700;
+		letter-spacing: 0.05em;
+		background: var(--badge-bg);
+		border: 1px solid var(--badge-border);
+		color: var(--badge-text);
+	}
+
+	.ext-pill.ext-text {
+		background: var(--badge-cyan-bg);
+		border-color: var(--badge-cyan-border);
+		color: var(--badge-cyan-text);
+	}
+
+	.file-info {
+		min-width: 0;
+		flex: 1;
+	}
+
+	.file-name {
+		font-size: 0.79rem;
+		font-weight: 600;
+		color: var(--text-primary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.file-meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+		font-size: 0.67rem;
+		color: var(--text-muted);
+	}
+
+	.file-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+	}
+
+	.btn-compact {
+		padding: 0.3rem 0.58rem;
+		font-size: 0.69rem;
+	}
+
+	.btn-icon {
+		margin-left: auto;
+		padding: 0.3rem 0.45rem;
+	}
+
+	.empty-queue {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.65rem 0.75rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-subpanel);
+		font-size: 0.73rem;
+		color: var(--text-muted);
+	}
+
+	.prompt {
+		color: var(--cyber-cyan);
+		font-weight: 700;
+	}
+
+	@media (max-width: 640px) {
+		.file-bay-body {
+			padding: 0.85rem;
+		}
+		.dropzone {
+			padding: 1.1rem 0.75rem;
+		}
+		.file-actions .btn-compact {
+			flex: 1 1 auto;
+		}
+	}
+</style>
