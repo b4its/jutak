@@ -75,16 +75,27 @@ export interface RustHealthStatus {
 	active_uploads: number;
 }
 
+export interface RustStoredFileMeta {
+	original_name: string;
+	stored_path: string;
+	relative_path: string;
+	file_type: string;
+	bytes: number;
+	sha256: string;
+}
+
 export interface RustUploadBatchResponse {
 	ok: boolean;
 	session: string;
 	target_dir: string;
+	type_dirs?: string[];
 	uploaded_count: number;
 	failed_count: number;
 	total_bytes: number;
 	duration_ms: number;
 	throughput_mb_s: number;
 	files_truncated: boolean;
+	files?: RustStoredFileMeta[];
 	errors: string[];
 }
 
@@ -98,6 +109,7 @@ export interface ParallelUploadProgress {
 	totalBatches: number;
 	throughputMbS: number;
 	targetDir: string;
+	typeDirs: string[];
 	errors: string[];
 }
 
@@ -739,6 +751,37 @@ export async function fetchRustHealth(signal?: AbortSignal): Promise<RustHealthS
 	}
 }
 
+function formatBatchHttpError(
+	batchIndex: number,
+	status: number,
+	statusText: string,
+	rawBody: string
+): string {
+	let detail = rawBody.trim();
+	if (detail.startsWith('{')) {
+		try {
+			const parsed = JSON.parse(detail) as { error?: unknown; message?: unknown };
+			if (typeof parsed.error === 'string' && parsed.error.trim()) {
+				detail = parsed.error.trim();
+			} else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+				detail = parsed.message.trim();
+			}
+		} catch {
+			// Keep raw body when JSON parse fails
+		}
+	}
+
+	if (!detail) {
+		if (status === 502 || status === 503 || status === 504) {
+			detail = 'Rust backend server is offline or unreachable on port 8080';
+		} else {
+			detail = statusText.trim() || 'Request failed';
+		}
+	}
+
+	return `Batch #${batchIndex + 1} (HTTP ${status}): ${detail.slice(0, 140)}`;
+}
+
 export async function uploadFilesInParallel(
 	items: AttachedFileItem[],
 	session: string,
@@ -760,6 +803,8 @@ export async function uploadFilesInParallel(
 	let uploadedBytes = 0;
 	let completedBatches = 0;
 	let targetDir = '';
+	let stoppedUnreachable = false;
+	const typeSet = new Set<string>();
 	const errors: string[] = [];
 
 	function emitProgress() {
@@ -775,6 +820,7 @@ export async function uploadFilesInParallel(
 			totalBatches: batches.length,
 			throughputMbS,
 			targetDir,
+			typeDirs: Array.from(typeSet).sort(),
 			errors: [...errors]
 		});
 	}
@@ -795,20 +841,42 @@ export async function uploadFilesInParallel(
 			}
 
 			const query = new URLSearchParams({ session });
-			const res = await fetch(`/api/upload?${query.toString()}`, {
-				method: 'POST',
-				body: formData,
-				signal: options?.signal
-			});
-
-			if (!res.ok) {
-				const text = await res.text().catch(() => res.statusText);
+			let res: Response;
+			try {
+				res = await fetch(`/api/upload?${query.toString()}`, {
+					method: 'POST',
+					body: formData,
+					signal: options?.signal
+				});
+			} catch (err) {
+				if (err instanceof DOMException && err.name === 'AbortError') {
+					throw err;
+				}
+				const msg = err instanceof Error ? err.message : 'Network error reaching Rust backend';
 				failedFiles += batch.length;
 				completedBatches++;
+				stoppedUnreachable = true;
+				cursor = batches.length;
 				if (errors.length < 30) {
-					errors.push(`Batch #${batchIndex + 1} HTTP ${res.status}: ${text.slice(0, 120)}`);
+					errors.push(`Batch #${batchIndex + 1}: ${msg.slice(0, 140)}`);
 				}
 				emitProgress();
+				break;
+			}
+
+			if (!res.ok) {
+				const text = await res.text().catch(() => '');
+				failedFiles += batch.length;
+				completedBatches++;
+				if (res.status === 502 || res.status === 503 || res.status === 504) {
+					stoppedUnreachable = true;
+					cursor = batches.length;
+				}
+				if (errors.length < 30) {
+					errors.push(formatBatchHttpError(batchIndex, res.status, res.statusText, text));
+				}
+				emitProgress();
+				if (stoppedUnreachable) break;
 				continue;
 			}
 
@@ -816,6 +884,12 @@ export async function uploadFilesInParallel(
 			uploadedFiles += payload.uploaded_count;
 			failedFiles += payload.failed_count;
 			uploadedBytes += payload.total_bytes;
+			for (const td of payload.type_dirs ?? []) {
+				if (td) typeSet.add(td);
+			}
+			for (const fmeta of payload.files ?? []) {
+				if (fmeta.file_type) typeSet.add(fmeta.file_type);
+			}
 			if (payload.target_dir) {
 				targetDir = payload.target_dir;
 			}
@@ -829,6 +903,10 @@ export async function uploadFilesInParallel(
 
 	await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
 
+	if (stoppedUnreachable) {
+		failedFiles = Math.max(failedFiles, totalFiles - uploadedFiles);
+	}
+
 	const elapsedSecs = Math.max((performance.now() - startedAt) / 1000, 0.001);
 	return {
 		uploadedFiles,
@@ -840,8 +918,63 @@ export async function uploadFilesInParallel(
 		totalBatches: batches.length,
 		throughputMbS: Math.round(((uploadedBytes / (1024 * 1024)) / elapsedSecs) * 100) / 100,
 		targetDir,
+		typeDirs: Array.from(typeSet).sort(),
 		errors
 	};
+}
+
+export function resolveEditorUploadFilename(
+	targetLabel: string,
+	content: string,
+	selector: FormatSelector
+): { filename: string; format: FormatInfo } {
+	const format = detectContentFormat(content, selector);
+	const isSvg = format.kind === 'svg-xml' && /^\s*(?:<\?xml[\s\S]*?\?>\s*)?<svg[\s>]/i.test(content);
+	const ext = isSvg ? 'svg' : format.ext;
+	const rawBase = targetLabel.trim().replace(/[^a-zA-Z0-9._-]+/g, '_') || 'editor-payload';
+	const suffix = `.${ext}`;
+	const filename = rawBase.toLowerCase().endsWith(suffix)
+		? rawBase
+		: `${rawBase.replace(/\.+$/, '')}${suffix}`;
+	return { filename, format };
+}
+
+export async function uploadTextEditorPayload(
+	content: string,
+	targetLabel: string,
+	selector: FormatSelector,
+	signal?: AbortSignal
+): Promise<{
+	filename: string;
+	format: FormatInfo;
+	response: RustUploadBatchResponse;
+}> {
+	const { filename, format } = resolveEditorUploadFilename(targetLabel, content, selector);
+	const session = targetLabel.trim() || 'session-alpha-01';
+	const file = new File([content], filename, { type: format.mime });
+	const formData = new FormData();
+	formData.append('session', session);
+	formData.append('files', file, filename);
+
+	const query = new URLSearchParams({ session });
+	const res = await fetch(`/api/upload?${query.toString()}`, {
+		method: 'POST',
+		body: formData,
+		signal
+	});
+
+	if (!res.ok) {
+		const text = await res.text().catch(() => '');
+		throw new Error(formatBatchHttpError(0, res.status, res.statusText, text));
+	}
+
+	const response = (await res.json()) as RustUploadBatchResponse;
+	if (response.uploaded_count === 0) {
+		const errReason = response.errors?.[0] ?? 'Rust engine did not save editor buffer';
+		throw new Error(errReason);
+	}
+
+	return { filename, format, response };
 }
 
 export async function inspectUploadedFile(file: File): Promise<AttachedFileAnalysis> {
@@ -1068,6 +1201,19 @@ export function detectContentFormat(content: string, preferredHint?: string): Fo
 		return resolveFormatInfo('html-frag', trimmed);
 	}
 
+	if (preferredHint === 'yml' || preferredHint === 'yaml') {
+		return resolveFormatInfo('yaml', trimmed);
+	}
+	if (preferredHint === 'css' || preferredHint === 'scss' || preferredHint === 'less') {
+		return resolveFormatInfo('css', trimmed);
+	}
+	if (preferredHint === 'sql') {
+		return resolveFormatInfo('sql', trimmed);
+	}
+	if (preferredHint === 'csv' || preferredHint === 'tsv') {
+		return resolveFormatInfo('csv', trimmed);
+	}
+
 	if (
 		preferredHint === 'md' ||
 		preferredHint === 'markdown' ||
@@ -1077,31 +1223,25 @@ export function detectContentFormat(content: string, preferredHint?: string): Fo
 		return resolveFormatInfo('markdown', trimmed);
 	}
 
-	if (preferredHint === 'csv' || preferredHint === 'tsv' || isLikelyCsv(trimmed)) {
+	if (isLikelyCsv(trimmed)) {
 		return resolveFormatInfo('csv', trimmed);
 	}
 
 	if (
-		preferredHint === 'sql' ||
-		(/^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b/i.test(trimmed) &&
-			/\b(FROM|INTO|TABLE|SET|WHERE|VALUES)\b/i.test(trimmed))
+		/^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b/i.test(trimmed) &&
+		/\b(FROM|INTO|TABLE|SET|WHERE|VALUES)\b/i.test(trimmed)
 	) {
 		return resolveFormatInfo('sql', trimmed);
 	}
 
-	if (
-		preferredHint === 'css' ||
-		(/^[.#a-zA-Z*:[\]][^{]+\{[^}]*:[^}]*\}/m.test(trimmed) && !trimmed.startsWith('{'))
-	) {
+	if (/^[.#a-zA-Z*:[\]][^{]+\{[^}]*:[^}]*\}/m.test(trimmed) && !trimmed.startsWith('{')) {
 		return resolveFormatInfo('css', trimmed);
 	}
 
 	if (
-		preferredHint === 'yml' ||
-		preferredHint === 'yaml' ||
-		(/^(---\s*\n)?[a-zA-Z0-9_.-]+:\s*(\S.*)?$/m.test(trimmed) &&
-			trimmed.split('\n').filter((l) => /^[a-zA-Z0-9_.-]+:\s*/.test(l.trim())).length >= 2 &&
-			!/[{};]/.test(trimmed))
+		/^(---\s*\n)?[a-zA-Z0-9_.-]+:\s*(\S.*)?$/m.test(trimmed) &&
+		trimmed.split('\n').filter((l) => /^[a-zA-Z0-9_.-]+:\s*/.test(l.trim())).length >= 2 &&
+		!/[{};]/.test(trimmed)
 	) {
 		return resolveFormatInfo('yaml', trimmed);
 	}
