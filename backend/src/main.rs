@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -39,6 +40,7 @@ struct UploadBatchResponse {
     ok: bool,
     session: String,
     target_dir: String,
+    type_dirs: Vec<String>,
     uploaded_count: usize,
     failed_count: usize,
     total_bytes: u64,
@@ -56,6 +58,8 @@ struct UploadQuery {
 
 #[derive(Deserialize)]
 struct MediaListQuery {
+    #[serde(rename = "type")]
+    file_type: Option<String>,
     session: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -182,6 +186,7 @@ async fn upload_handler(
     let mut failed_count: usize = 0;
     let mut total_bytes: u64 = 0;
     let mut files: Vec<StoredFileMeta> = Vec::new();
+    let mut type_set: BTreeSet<String> = BTreeSet::new();
     let mut files_truncated = false;
     let mut errors: Vec<String> = Vec::new();
 
@@ -219,6 +224,7 @@ async fn upload_handler(
             Ok(meta) => {
                 uploaded_count += 1;
                 total_bytes += meta.bytes;
+                type_set.insert(meta.file_type.clone());
                 if files.len() < MAX_RETURNED_META_PER_BATCH {
                     files.push(meta);
                 } else {
@@ -238,17 +244,23 @@ async fn upload_handler(
     let elapsed_ms = started.elapsed().as_millis();
     let elapsed_secs = started.elapsed().as_secs_f64().max(0.0001);
     let throughput_mb_s = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs;
-    let target_dir = state
-        .storage
-        .root_dir
-        .join(&session)
-        .to_string_lossy()
-        .to_string();
+    let type_dirs: Vec<String> = type_set.into_iter().collect();
+    let target_dir = if type_dirs.len() == 1 {
+        state
+            .storage
+            .root_dir
+            .join(&type_dirs[0])
+            .to_string_lossy()
+            .to_string()
+    } else {
+        state.storage.root_dir.to_string_lossy().to_string()
+    };
 
     Ok(Json(UploadBatchResponse {
         ok: failed_count == 0,
         session,
         target_dir,
+        type_dirs,
         uploaded_count,
         failed_count,
         total_bytes,
@@ -266,10 +278,11 @@ async fn media_list_handler(
 ) -> Result<Json<MediaListResponse>, (StatusCode, Json<ApiError>)> {
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let dir_filter = query.file_type.as_deref().or(query.session.as_deref());
 
     let (entries, has_more) = state
         .storage
-        .list_media_paginated(query.session.as_deref(), offset, limit)
+        .list_media_paginated(dir_filter, offset, limit)
         .await
         .map_err(|e| {
             (
@@ -330,11 +343,23 @@ mod tests {
                     .as_bytes(),
                 );
                 for file_idx in 0..50 {
-                    let fname = format!("item-{batch_id}-{file_idx}.txt");
-                    let content = format!("payload batch {batch_id} file {file_idx}");
+                    let (fname, content) = match file_idx % 3 {
+                        0 => (
+                            format!("item-{batch_id}-{file_idx}.json"),
+                            format!("{{\"batch\":{batch_id},\"idx\":{file_idx}}}"),
+                        ),
+                        1 => (
+                            format!("item-{batch_id}-{file_idx}.csv"),
+                            format!("batch,idx\n{batch_id},{file_idx}\n"),
+                        ),
+                        _ => (
+                            format!("item-{batch_id}-{file_idx}.txt"),
+                            format!("payload batch {batch_id} file {file_idx}"),
+                        ),
+                    };
                     body.extend_from_slice(
                         format!(
-                            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{fname}\"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n"
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n"
                         )
                         .as_bytes(),
                     );
@@ -362,12 +387,17 @@ mod tests {
         }
 
         assert_eq!(storage.total_uploaded_files.load(Ordering::Relaxed), 400);
-        let (listed, has_more) = storage
-            .list_media_paginated(Some("batch-stress"), 0, 50)
+        assert!(temp_media.join("json").is_dir());
+        assert!(temp_media.join("csv").is_dir());
+        assert!(temp_media.join("txt").is_dir());
+
+        let (listed_json, has_more_json) = storage
+            .list_media_paginated(Some("json"), 0, 50)
             .await
             .unwrap();
-        assert_eq!(listed.len(), 50);
-        assert!(has_more);
+        assert_eq!(listed_json.len(), 50);
+        assert!(has_more_json);
+        assert!(listed_json.iter().all(|e| e.relative_path.starts_with("json/")));
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&temp_media).await;

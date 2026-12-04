@@ -28,6 +28,7 @@ pub struct StoredFileMeta {
     pub original_name: String,
     pub stored_path: String,
     pub relative_path: String,
+    pub file_type: String,
     pub bytes: u64,
     pub sha256: String,
 }
@@ -74,6 +75,34 @@ impl MediaStorage {
             "default-session".to_string()
         } else {
             trimmed.chars().take(64).collect()
+        }
+    }
+
+    /// Classifies each uploaded file into a sanitized lowercase folder under `media/<type>/`
+    /// such as `media/json/`, `media/csv/`, `media/html/`, `media/pdf/`, etc.
+    pub fn classify_type_dir(raw_filename: &str, safe_rel: &Path) -> String {
+        let ext_opt = safe_rel
+            .extension()
+            .or_else(|| Path::new(raw_filename).extension())
+            .and_then(|e| e.to_str());
+
+        let cleaned: String = ext_opt
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(16)
+            .collect();
+
+        match cleaned.as_str() {
+            "" => "other".to_string(),
+            "htm" | "xhtml" | "shtml" | "mht" | "mhtml" => "html".to_string(),
+            "markdown" => "md".to_string(),
+            "yaml" => "yml".to_string(),
+            "jsonl" | "ndjson" => "json".to_string(),
+            "jpeg" => "jpg".to_string(),
+            _ => cleaned,
         }
     }
 
@@ -209,14 +238,14 @@ impl MediaStorage {
 
     pub async fn stream_field_to_disk(
         &self,
-        session: &str,
+        _session: &str,
         raw_filename: &str,
         field: &mut Field<'_>,
     ) -> Result<StoredFileMeta, String> {
-        let safe_session = Self::sanitize_session(session);
         let safe_rel = Self::sanitize_relative_path(raw_filename);
-        let session_dir = self.root_dir.join(&safe_session);
-        let candidate_path = session_dir.join(&safe_rel);
+        let file_type = Self::classify_type_dir(raw_filename, &safe_rel);
+        let type_dir = self.root_dir.join(&file_type);
+        let candidate_path = type_dir.join(&safe_rel);
 
         if let Some(parent) = candidate_path.parent() {
             self.ensure_dir_cached(parent)
@@ -232,7 +261,9 @@ impl MediaStorage {
             .map_err(|_| "Storage semaphore closed".to_string())?;
 
         self.active_uploads.fetch_add(1, Ordering::Relaxed);
-        let write_result = self.write_streaming(&candidate_path, raw_filename, field).await;
+        let write_result = self
+            .write_streaming(&candidate_path, raw_filename, &file_type, field)
+            .await;
         self.active_uploads.fetch_sub(1, Ordering::Relaxed);
 
         if let Ok(ref meta) = write_result {
@@ -248,6 +279,7 @@ impl MediaStorage {
         &self,
         candidate_path: &Path,
         raw_filename: &str,
+        file_type: &str,
         field: &mut Field<'_>,
     ) -> Result<StoredFileMeta, String> {
         let first_chunk = field
@@ -270,12 +302,12 @@ impl MediaStorage {
         match second_chunk {
             None => {
                 return self
-                    .write_single_buffer_blocking(candidate_path, raw_filename, Vec::new())
+                    .write_single_buffer_blocking(candidate_path, raw_filename, file_type, Vec::new())
                     .await;
             }
             Some((first, None)) => {
                 return self
-                    .write_single_buffer_blocking(candidate_path, raw_filename, first)
+                    .write_single_buffer_blocking(candidate_path, raw_filename, file_type, first)
                     .await;
             }
             Some((first, Some(second))) => {
@@ -330,6 +362,7 @@ impl MediaStorage {
                     original_name: raw_filename.to_string(),
                     stored_path: final_path.to_string_lossy().to_string(),
                     relative_path: relative,
+                    file_type: file_type.to_string(),
                     bytes: total_bytes,
                     sha256: hex::encode(hasher.finalize()),
                 })
@@ -341,12 +374,14 @@ impl MediaStorage {
         &self,
         candidate_path: &Path,
         raw_filename: &str,
+        file_type: &str,
         bytes: B,
     ) -> Result<StoredFileMeta, String> {
         let candidate = candidate_path.to_path_buf();
         let root_dir = self.root_dir.clone();
         let collision_seq = Arc::clone(&self.collision_seq);
         let original_name = raw_filename.to_string();
+        let owned_type = file_type.to_string();
 
         tokio::task::spawn_blocking(move || {
             let slice = bytes.as_ref();
@@ -370,6 +405,7 @@ impl MediaStorage {
                 original_name,
                 stored_path: final_path.to_string_lossy().to_string(),
                 relative_path: relative,
+                file_type: owned_type,
                 bytes: slice.len() as u64,
                 sha256: hex::encode(hasher.finalize()),
             })
@@ -445,13 +481,45 @@ impl MediaStorage {
 #[cfg(test)]
 mod tests {
     use super::MediaStorage;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn sanitize_session_blocks_traversal() {
         assert_eq!(MediaStorage::sanitize_session("../etc/passwd"), "etc_passwd");
         assert_eq!(MediaStorage::sanitize_session("  session-01 "), "session-01");
         assert_eq!(MediaStorage::sanitize_session("..."), "default-session");
+    }
+
+    #[test]
+    fn classify_type_dir_groups_by_extension_cleanly() {
+        assert_eq!(
+            MediaStorage::classify_type_dir("payload.json", Path::new("payload.json")),
+            "json"
+        );
+        assert_eq!(
+            MediaStorage::classify_type_dir("events.jsonl", Path::new("events.jsonl")),
+            "json"
+        );
+        assert_eq!(
+            MediaStorage::classify_type_dir("users.csv", Path::new("nested/users.csv")),
+            "csv"
+        );
+        assert_eq!(
+            MediaStorage::classify_type_dir("index.htm", Path::new("index.htm")),
+            "html"
+        );
+        assert_eq!(
+            MediaStorage::classify_type_dir("README.markdown", Path::new("README.markdown")),
+            "md"
+        );
+        assert_eq!(
+            MediaStorage::classify_type_dir("docker-compose.yaml", Path::new("docker-compose.yaml")),
+            "yml"
+        );
+        assert_eq!(
+            MediaStorage::classify_type_dir("Makefile", Path::new("Makefile")),
+            "other"
+        );
     }
 
     #[test]
