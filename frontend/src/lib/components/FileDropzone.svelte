@@ -37,6 +37,7 @@
 	let searchQuery = $state('');
 	let checkedIds = $state<Record<string, boolean>>({});
 	let lastCheckedIndex = $state<number | null>(null);
+	let pendingShiftKey = false;
 
 	let totalBytes = $derived(files.reduce((sum, item) => sum + item.size, 0));
 	let analyzingCount = $derived(files.filter((f) => f.status === 'analyzing').length);
@@ -75,8 +76,10 @@
 	function handleToggleCheck(id: string, index: number, event: MouseEvent) {
 		const nextState = !checkedIds[id];
 		const updated = { ...checkedIds };
+		const useShift = event.shiftKey || pendingShiftKey;
+		pendingShiftKey = false;
 
-		if (event.shiftKey && lastCheckedIndex !== null) {
+		if (useShift && lastCheckedIndex !== null) {
 			const start = Math.min(lastCheckedIndex, index);
 			const end = Math.max(lastCheckedIndex, index);
 			for (let i = start; i <= end; i++) {
@@ -308,7 +311,7 @@
 							<span>DELETE SELECTED ({checkedList.length})</span>
 						</button>
 					{:else}
-						<span class="bulk-hint mono">Check items (Shift+click range) to delete</span>
+						<span class="bulk-hint mono">Click any record or checkbox (Shift+click range)</span>
 					{/if}
 				</div>
 			</div>
@@ -323,7 +326,12 @@
 						class:file-row-selected={isSelected}
 						class:file-row-checked={isChecked}
 					>
-						<div class="file-main">
+						<label
+							class="file-main file-record-hit"
+							onpointerdown={(e) => {
+								pendingShiftKey = e.shiftKey;
+							}}
+						>
 							<input
 								type="checkbox"
 								class="cyber-checkbox"
@@ -357,7 +365,7 @@
 									{/if}
 								</div>
 							</div>
-						</div>
+						</label>
 
 						<div class="file-actions">
 							{#if onSelectFile}
@@ -601,6 +609,7 @@
 	}
 
 	.file-row {
+		position: relative;
 		display: flex;
 		flex-direction: column;
 		gap: 0.55rem;
@@ -608,7 +617,25 @@
 		border-radius: var(--radius-sm);
 		border: 1px solid var(--border-dim);
 		background: var(--bg-subpanel);
-		transition: border-color 140ms ease;
+		transition: border-color 140ms ease, background-color 140ms ease;
+	}
+
+	.file-record-hit {
+		cursor: pointer;
+		user-select: none;
+	}
+
+	.file-record-hit::before {
+		content: '';
+		position: absolute;
+		inset: 0;
+		z-index: 0;
+		border-radius: inherit;
+	}
+
+	.file-record-hit > * {
+		position: relative;
+		z-index: 1;
 	}
 
 	.bulk-bar {
@@ -713,10 +740,17 @@
 	}
 
 	.file-actions {
+		position: relative;
+		z-index: 2;
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
 		gap: 0.4rem;
+		pointer-events: none;
+	}
+
+	.file-actions :global(button) {
+		pointer-events: auto;
 	}
 
 	.btn-compact {
