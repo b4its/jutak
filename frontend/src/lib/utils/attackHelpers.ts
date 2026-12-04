@@ -1053,39 +1053,130 @@ export function escapeHtml(raw: string): string {
 function renderCsvPreviewHtml(csv: string): string {
 	const rows = parseCsvRows(csv);
 	if (rows.length === 0) {
-		return '<p style="opacity:0.65;font-family:monospace;">// Empty CSV table</p>';
+		return '<p class="empty-msg">Empty CSV dataset</p>';
 	}
 	const headers = rows[0];
-	const body = rows.slice(1);
-	const summary = `<div class="preview-pill">CSV TABLE · ${rows.length} ROWS · ${headers.length} COLS</div>`;
-	const thead = `<thead><tr><th>#</th>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>`;
+	const bodyAll = rows.slice(1);
+	const body = bodyAll.slice(0, 150);
+	const truncatedNote =
+		bodyAll.length > body.length
+			? `<div class="truncate-note">Showing first ${body.length} of ${bodyAll.length} data rows</div>`
+			: '';
+
+	const summary = `<div class="preview-header"><span class="preview-pill csv-pill">CSV TABLE</span><span class="meta-text">${bodyAll.length} data row(s) · ${headers.length} column(s)</span></div>`;
+	const thead = `<thead><tr><th class="row-idx">#</th>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>`;
 	const tbody = `<tbody>${body
 		.map(
 			(r, idx) =>
 				`<tr><td class="row-idx">${idx + 1}</td>${headers.map((_, colIdx) => `<td>${escapeHtml(r[colIdx] ?? '')}</td>`).join('')}</tr>`
 		)
 		.join('')}</tbody>`;
-	return `${summary}<table>${thead}${tbody}</table>`;
+	return `${summary}<div class="table-wrap"><table>${thead}${tbody}</table></div>${truncatedNote}`;
+}
+
+function renderJsonScalar(val: unknown): string {
+	if (val === null) return '<span class="j-null">null</span>';
+	if (typeof val === 'boolean') return `<span class="j-bool">${val ? 'true' : 'false'}</span>`;
+	if (typeof val === 'number') return `<span class="j-num">${val}</span>`;
+	if (typeof val === 'string') return `<span class="j-str">"${escapeHtml(val)}"</span>`;
+	return `<span>${escapeHtml(String(val))}</span>`;
+}
+
+function renderJsonTreeNode(val: unknown, label?: string, depth = 0): string {
+	const keyPart =
+		label !== undefined ? `<span class="j-key">${escapeHtml(label)}</span><span class="j-sep">:</span>` : '';
+
+	if (Array.isArray(val)) {
+		const preview = val
+			.slice(0, 100)
+			.map((item, idx) => renderJsonTreeNode(item, `[${idx}]`, depth + 1))
+			.join('');
+		const tail =
+			val.length > 100
+				? `<div class="j-leaf muted">... ${val.length - 100} more item(s)</div>`
+				: '';
+		return `<details ${depth < 2 ? 'open' : ''} class="j-node">
+			<summary class="j-summary">${keyPart}<span class="type-tag tag-arr">ARR · ${val.length}</span></summary>
+			<div class="j-children">${preview}${tail}</div>
+		</details>`;
+	}
+
+	if (val && typeof val === 'object') {
+		const entries = Object.entries(val as Record<string, unknown>);
+		const body = entries
+			.slice(0, 120)
+			.map(([k, v]) => renderJsonTreeNode(v, k, depth + 1))
+			.join('');
+		const tail =
+			entries.length > 120
+				? `<div class="j-leaf muted">... ${entries.length - 120} more key(s)</div>`
+				: '';
+		return `<details ${depth < 2 ? 'open' : ''} class="j-node">
+			<summary class="j-summary">${keyPart}<span class="type-tag tag-obj">OBJ · ${entries.length}</span></summary>
+			<div class="j-children">${body}${tail}</div>
+		</details>`;
+	}
+
+	return `<div class="j-leaf">${keyPart}${renderJsonScalar(val)}</div>`;
+}
+
+function renderJsonArrayTable(items: Record<string, unknown>[]): string {
+	const colSet = new Set<string>();
+	for (const row of items.slice(0, 40)) {
+		for (const k of Object.keys(row)) {
+			colSet.add(k);
+		}
+	}
+	const cols = Array.from(colSet).slice(0, 16);
+	if (cols.length === 0) return '';
+
+	const shown = items.slice(0, 100);
+	const thead = `<thead><tr><th class="row-idx">#</th>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead>`;
+	const tbody = `<tbody>${shown
+		.map(
+			(row, idx) =>
+				`<tr><td class="row-idx">${idx + 1}</td>${cols
+					.map((c) => {
+						const cell = row[c];
+						if (cell === undefined) return '<td class="muted">—</td>';
+						if (typeof cell === 'object' && cell !== null) {
+							return `<td class="mono-cell">${escapeHtml(JSON.stringify(cell))}</td>`;
+						}
+						return `<td>${renderJsonScalar(cell)}</td>`;
+					})
+					.join('')}</tr>`
+		)
+		.join('')}</tbody>`;
+	return `<div class="table-wrap">${`<table>${thead}${tbody}</table>`}</div>`;
 }
 
 function renderJsonPreviewHtml(raw: string): string {
 	try {
-		const parsed = JSON.parse(raw);
-		const pretty = escapeHtml(JSON.stringify(parsed, null, 2));
-		const rootSummary = Array.isArray(parsed)
-			? `ARRAY (${parsed.length} items)`
+		const parsed = JSON.parse(raw) as unknown;
+		const summaryText = Array.isArray(parsed)
+			? `ARRAY · ${parsed.length} record(s)`
 			: typeof parsed === 'object' && parsed !== null
-				? `OBJECT (${Object.keys(parsed).length} keys)`
+				? `OBJECT · ${Object.keys(parsed).length} key(s)`
 				: typeof parsed;
-		const highlighted = pretty
-			.replace(/(&quot;[^&]*?&quot;)(\s*:)/g, '<span class="j-key">$1</span>$2')
-			.replace(/:\s*(&quot;[^&]*?&quot;)/g, ': <span class="j-str">$1</span>')
-			.replace(/:\s*(\b\d+(?:\.\d+)?\b)/g, ': <span class="j-num">$1</span>')
-			.replace(/:\s*(\b(?:true|false|null)\b)/g, ': <span class="j-bool">$1</span>');
-		return `<div class="preview-pill preview-ok">VALID JSON · ${rootSummary}</div><pre class="json-pre">${highlighted}</pre>`;
+
+		const isObjArray =
+			Array.isArray(parsed) &&
+			parsed.length > 0 &&
+			parsed.every((item) => item && typeof item === 'object' && !Array.isArray(item));
+
+		const tableBlock = isObjArray
+			? renderJsonArrayTable(parsed as Record<string, unknown>[])
+			: '';
+		const treeHtml = renderJsonTreeNode(parsed);
+
+		const header = `<div class="preview-header"><span class="preview-pill json-pill">VALID JSON</span><span class="meta-text">${summaryText}</span></div>`;
+		if (tableBlock) {
+			return `${header}${tableBlock}<details class="raw-tree-toggle"><summary class="meta-text">Inspect Interactive JSON Tree</summary><div class="tree-box">${treeHtml}</div></details>`;
+		}
+		return `${header}<div class="tree-box">${treeHtml}</div>`;
 	} catch (err) {
 		const reason = err instanceof Error ? err.message : 'Syntax error';
-		return `<div class="preview-pill preview-err">INVALID JSON · ${escapeHtml(reason)}</div><pre style="white-space:pre-wrap;">${escapeHtml(raw)}</pre>`;
+		return `<div class="preview-header"><span class="preview-pill err-pill">INVALID JSON</span><span class="meta-text err-text">${escapeHtml(reason)}</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
 	}
 }
 
@@ -1096,58 +1187,168 @@ export function buildPreviewSrcDoc(
 ): string {
 	const format = detectContentFormat(content, forcedFormat);
 	const analysis = analyzeCsvJsonContent(content, forcedFormat);
-	const themeBg = darkCanvas ? '#061128' : '#ffffff';
-	const themeFg = darkCanvas ? '#e6f4ff' : '#0f172a';
-	const cyan = darkCanvas ? '#00e5ff' : '#0284c7';
-	const surface = darkCanvas ? 'rgba(15, 32, 72, 0.85)' : '#f1f5f9';
-	const border = darkCanvas ? 'rgba(56, 189, 248, 0.35)' : '#cbd5e1';
+	const themeBg = darkCanvas ? '#081022' : '#ffffff';
+	const themeFg = darkCanvas ? '#e2e8f0' : '#0f172a';
+	const mutedFg = darkCanvas ? '#94a3b8' : '#64748b';
+	const accentBlue = darkCanvas ? '#38bdf8' : '#0284c7';
+	const accentGreen = darkCanvas ? '#34d399' : '#059669';
+	const surface = darkCanvas ? '#0f1b33' : '#f8fafc';
+	const zebra = darkCanvas ? 'rgba(30, 41, 59, 0.35)' : '#f8fafc';
+	const border = darkCanvas ? 'rgba(148, 163, 184, 0.18)' : '#e2e8f0';
 
 	const baseCss = `<style>
+		*, *::before, *::after { box-sizing: border-box; }
 		html, body {
 			margin: 0;
-			padding: 16px;
+			padding: 14px;
 			background: ${themeBg};
 			color: ${themeFg};
-			font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
-			line-height: 1.55;
+			font-family: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+			font-size: 13px;
+			line-height: 1.5;
 			word-break: break-word;
 		}
-		pre, code {
-			font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-			background: ${surface};
-			padding: 0.15em 0.38em;
-			border-radius: 4px;
+		.preview-header {
+			display: flex;
+			align-items: center;
+			flex-wrap: wrap;
+			gap: 8px;
+			margin-bottom: 12px;
 		}
-		pre { padding: 12px; overflow-x: auto; border: 1px solid ${border}; }
-		table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
-		th, td { border: 1px solid ${border}; padding: 7px 10px; text-align: left; }
-		th { background: ${surface}; color: ${cyan}; font-family: ui-monospace, monospace; font-size: 0.8rem; }
-		.row-idx { opacity: 0.6; font-family: ui-monospace, monospace; width: 42px; }
 		.preview-pill {
-			display: inline-block;
-			margin-bottom: 10px;
-			padding: 4px 10px;
+			display: inline-flex;
+			align-items: center;
+			padding: 3px 10px;
 			border-radius: 999px;
-			border: 1px solid ${border};
-			background: ${surface};
-			color: ${cyan};
-			font-family: ui-monospace, monospace;
+			font-family: 'JetBrains Mono', ui-monospace, monospace;
 			font-size: 11px;
 			font-weight: 700;
+			border: 1px solid ${border};
+			background: ${surface};
 		}
-		.preview-err { color: #fb7185; border-color: rgba(251, 113, 133, 0.55); }
-		.j-key { color: ${cyan}; font-weight: 600; }
-		.j-str { color: ${darkCanvas ? '#7dd3fc' : '#0369a1'}; }
-		.j-num { color: ${darkCanvas ? '#34d399' : '#047857'}; }
+		.json-pill {
+			color: ${accentBlue};
+			border-color: ${darkCanvas ? 'rgba(56, 189, 248, 0.38)' : 'rgba(2, 132, 199, 0.3)'};
+			background: ${darkCanvas ? 'rgba(56, 189, 248, 0.12)' : '#eff6ff'};
+		}
+		.csv-pill {
+			color: ${accentGreen};
+			border-color: ${darkCanvas ? 'rgba(52, 211, 153, 0.38)' : 'rgba(5, 150, 105, 0.3)'};
+			background: ${darkCanvas ? 'rgba(16, 185, 129, 0.12)' : '#ecfdf5'};
+		}
+		.err-pill {
+			color: ${darkCanvas ? '#fda4af' : '#dc2626'};
+			border-color: ${darkCanvas ? 'rgba(251, 113, 133, 0.45)' : 'rgba(220, 38, 38, 0.3)'};
+			background: ${darkCanvas ? 'rgba(225, 29, 72, 0.16)' : '#fef2f2'};
+		}
+		.meta-text {
+			font-size: 12px;
+			color: ${mutedFg};
+			font-weight: 500;
+		}
+		.err-text { color: ${darkCanvas ? '#fda4af' : '#dc2626'}; }
+		.empty-msg, .muted { color: ${mutedFg}; font-family: 'JetBrains Mono', ui-monospace, monospace; }
+		.table-wrap {
+			width: 100%;
+			overflow-x: auto;
+			border: 1px solid ${border};
+			border-radius: 10px;
+		}
+		table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+		th, td { border-bottom: 1px solid ${border}; border-right: 1px solid ${border}; padding: 8px 11px; text-align: left; }
+		th:last-child, td:last-child { border-right: none; }
+		tbody tr:last-child td { border-bottom: none; }
+		tbody tr:nth-child(even) td { background: ${zebra}; }
+		th {
+			position: sticky;
+			top: 0;
+			background: ${surface};
+			color: ${themeFg};
+			font-family: 'JetBrains Mono', ui-monospace, monospace;
+			font-size: 11px;
+			font-weight: 700;
+			letter-spacing: 0.03em;
+		}
+		.row-idx { color: ${mutedFg}; font-family: 'JetBrains Mono', ui-monospace, monospace; width: 38px; text-align: center; }
+		.mono-cell { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; }
+		.tree-box {
+			border: 1px solid ${border};
+			border-radius: 10px;
+			background: ${surface};
+			padding: 8px 10px;
+			font-family: 'JetBrains Mono', ui-monospace, monospace;
+			font-size: 11.5px;
+		}
+		.j-node { margin: 1px 0; }
+		.j-summary {
+			cursor: pointer;
+			list-style: none;
+			display: flex;
+			align-items: center;
+			gap: 6px;
+			padding: 2px 5px;
+			border-radius: 5px;
+		}
+		.j-summary:hover { background: ${darkCanvas ? 'rgba(56, 189, 248, 0.1)' : '#e2e8f0'}; }
+		.j-summary::before {
+			content: '▸';
+			font-size: 10px;
+			color: ${mutedFg};
+			transition: transform 120ms ease;
+		}
+		details[open] > .j-summary::before { transform: rotate(90deg); }
+		.j-children {
+			margin-left: 12px;
+			padding-left: 8px;
+			border-left: 1px dashed ${border};
+		}
+		.j-leaf {
+			display: flex;
+			align-items: baseline;
+			flex-wrap: wrap;
+			gap: 5px;
+			padding: 1.5px 5px 1.5px 14px;
+		}
+		.j-key { color: ${accentBlue}; font-weight: 600; }
+		.j-sep { color: ${mutedFg}; margin-right: 2px; }
+		.j-str { color: ${darkCanvas ? '#bae6fd' : '#0369a1'}; }
+		.j-num { color: ${accentGreen}; font-weight: 600; }
 		.j-bool { color: ${darkCanvas ? '#fbbf24' : '#b45309'}; font-weight: 600; }
+		.j-null { color: ${mutedFg}; font-style: italic; }
+		.type-tag {
+			padding: 1px 6px;
+			border-radius: 999px;
+			font-size: 10px;
+			font-weight: 600;
+			background: ${darkCanvas ? 'rgba(148, 163, 184, 0.14)' : '#e2e8f0'};
+			color: ${mutedFg};
+		}
+		.raw-tree-toggle { margin-top: 12px; }
+		.raw-tree-toggle > summary { cursor: pointer; margin-bottom: 8px; }
+		.code-fallback {
+			margin: 0;
+			padding: 12px;
+			border-radius: 10px;
+			border: 1px solid ${border};
+			background: ${surface};
+			font-family: 'JetBrains Mono', ui-monospace, monospace;
+			font-size: 12px;
+			white-space: pre-wrap;
+		}
+		.truncate-note {
+			margin-top: 8px;
+			font-size: 11.5px;
+			color: ${mutedFg};
+			font-family: 'JetBrains Mono', ui-monospace, monospace;
+		}
 	</style>`;
 
 	if (!content.trim()) {
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><p style="opacity:0.55;font-family:monospace;">// Preview buffer empty — choose a preset or enter valid JSON / CSV data.</p></body></html>`;
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><p class="empty-msg">Buffer empty — pick a template or enter valid JSON / CSV data.</p></body></html>`;
 	}
 
 	if (!analysis.valid && analysis.formatLabel === 'UNSUPPORTED FORMAT') {
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-pill preview-err">UNSUPPORTED FORMAT · ONLY CSV & JSON ALLOWED</div><pre style="white-space:pre-wrap;">${escapeHtml(content)}</pre></body></html>`;
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-header"><span class="preview-pill err-pill">UNSUPPORTED FORMAT</span><span class="meta-text err-text">Only CSV (.csv) and JSON (.json) are allowed</span></div><pre class="code-fallback">${escapeHtml(content)}</pre></body></html>`;
 	}
 
 	if (format.kind === 'csv') {
