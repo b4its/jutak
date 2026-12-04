@@ -76,13 +76,13 @@
 <style>
 	.toast-viewport {
 		position: fixed;
-		top: 68px;
-		right: 18px;
+		top: 64px;
+		right: 16px;
 		z-index: 90;
 		width: min(390px, calc(100vw - 24px));
 		display: flex;
 		flex-direction: column;
-		gap: 0.6rem;
+		gap: 0.55rem;
 		pointer-events: none;
 	}
 
@@ -93,13 +93,13 @@
 		display: flex;
 		align-items: flex-start;
 		gap: 0.68rem;
-		padding: 0.78rem 0.85rem 0.86rem 0.92rem;
+		padding: 0.75rem 0.82rem 0.82rem 0.92rem;
 		border-radius: var(--radius-md);
-		background: var(--bg-panel);
+		background: var(--bg-toast, var(--bg-panel));
 		border: 1px solid var(--border-mid);
-		box-shadow: var(--shadow-panel), var(--shadow-glow);
-		backdrop-filter: blur(16px);
-		-webkit-backdrop-filter: blur(16px);
+		box-shadow: 0 12px 32px rgba(2, 6, 23, 0.24), var(--shadow-panel);
+		backdrop-filter: blur(14px);
+		-webkit-backdrop-filter: blur(14px);
 		animation: toast-slide-in 190ms cubic-bezier(0.22, 1, 0.36, 1);
 	}
 
@@ -197,8 +197,9 @@
 
 	.toast-msg {
 		margin: 0;
-		font-size: 0.84rem;
-		line-height: 1.38;
+		font-family: var(--font-sans);
+		font-size: 0.8rem;
+		line-height: 1.42;
 		color: var(--text-secondary);
 		word-break: break-word;
 	}

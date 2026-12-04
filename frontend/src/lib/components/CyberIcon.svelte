@@ -34,7 +34,9 @@
 		| 'send'
 		| 'x'
 		| 'info'
-		| 'alert';
+		| 'alert'
+		| 'refresh'
+		| 'folder';
 
 	interface Props {
 		name: IconName;
@@ -183,5 +185,10 @@
 		<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
 		<line x1="12" y1="9" x2="12" y2="13" />
 		<line x1="12" y1="17" x2="12.01" y2="17" />
+	{:else if name === 'refresh'}
+		<polyline points="23 4 23 10 17 10" />
+		<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+	{:else if name === 'folder'}
+		<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
 	{/if}
 </svg>

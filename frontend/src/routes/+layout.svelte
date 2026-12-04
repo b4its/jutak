@@ -125,7 +125,7 @@
 	<link rel="preconnect" href="https://fonts.googleapis.com" />
 	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
 	<link
-		href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Oswald:wght@400;500;600;700&display=swap"
+		href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Oswald:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
 		rel="stylesheet"
 	/>
 </svelte:head>
@@ -138,41 +138,40 @@
 					<span class="brand-icon">
 						<CyberIcon name="terminal" size={16} />
 					</span>
-					<span class="brand-text mono">
-						<strong>JUTAK</strong><span class="brand-sep">//</span><span class="brand-sub">CYBER_TERM</span>
+					<span class="brand-text">
+						<strong class="brand-name display-font">JUTAK</strong><span class="brand-sub">Data Studio</span>
 					</span>
 				</a>
 
-				<nav class="nav-links mono" aria-label="Primary navigation">
+				<nav class="nav-links" aria-label="Primary navigation">
 					<a href="/" class="nav-link" class:active={currentPath === '/'}>
-						<span class="nav-prefix">~/</span>
-						<span>HOME</span>
+						<span>Overview</span>
 					</a>
 					<a
 						href="/attack"
-						class="nav-link nav-link-attack"
+						class="nav-link"
 						class:active={currentPath.startsWith('/attack')}
 					>
 						<span class="nav-dot" aria-hidden="true"></span>
-						<span>/ATTACK</span>
+						<span>Data Console</span>
 					</a>
 				</nav>
 
 				<div class="nav-right">
 					<button
 						type="button"
-						class="theme-toggle mono"
+						class="theme-toggle"
 						onclick={toggleTheme}
 						aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-						title={theme === 'dark' ? 'Switch to Cyber Light mode' : 'Switch to Cyber Dark mode'}
+						title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
 					>
 						<CyberIcon name={theme === 'dark' ? 'sun' : 'moon'} size={14} />
-						<span class="theme-label">{theme === 'dark' ? 'LIGHT' : 'DARK'}</span>
+						<span class="theme-label">{theme === 'dark' ? 'Light' : 'Dark'}</span>
 					</button>
 
-					<div class="nav-status mono" aria-label="System status">
+					<div class="nav-status mono" aria-label="Accepted data formats">
 						<span class="status-pulse" aria-hidden="true"></span>
-						<span>NODE:ONLINE</span>
+						<span>CSV · JSON</span>
 					</div>
 				</div>
 			</div>
@@ -199,9 +198,9 @@
 	}
 
 	.nav-inner {
-		max-width: 1520px;
+		max-width: 1480px;
 		margin: 0 auto;
-		padding: 0.62rem 1.25rem;
+		padding: 0.52rem 1.25rem;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
@@ -213,7 +212,7 @@
 		align-items: center;
 		gap: 0.6rem;
 		text-decoration: none;
-		color: var(--text-primary);
+		color: var(--text-heading);
 		flex-shrink: 0;
 	}
 
@@ -223,71 +222,65 @@
 		justify-content: center;
 		width: 32px;
 		height: 32px;
-		border-radius: 8px;
-		color: var(--cyber-cyan);
-		background: var(--badge-cyan-bg);
-		border: 1px solid var(--badge-cyan-border);
-		box-shadow: var(--shadow-glow);
+		border-radius: 9px;
+		color: #ffffff;
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+		box-shadow: 0 2px 10px rgba(37, 99, 235, 0.28);
 	}
 
 	.brand-text {
-		font-size: 0.9rem;
-		letter-spacing: 0.08em;
+		display: inline-flex;
+		align-items: baseline;
+		gap: 0.45rem;
 	}
 
-	.brand-sep {
-		color: var(--cyber-cyan);
-		margin: 0 0.28rem;
+	.brand-name {
+		font-size: 1.12rem;
+		font-weight: 700;
+		letter-spacing: 0.05em;
 	}
 
 	.brand-sub {
-		color: var(--text-secondary);
+		color: var(--text-muted);
 		font-size: 0.78rem;
+		font-weight: 600;
 	}
 
 	.nav-links {
 		display: flex;
 		align-items: center;
-		gap: 0.45rem;
+		gap: 0.3rem;
+		padding: 3px;
+		border-radius: var(--radius-md);
+		background: var(--bg-subpanel);
+		border: 1px solid var(--border-dim);
 	}
 
 	.nav-link {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.35rem;
-		padding: 0.36rem 0.78rem;
-		border-radius: var(--radius-sm);
-		border: 1px solid var(--border-dim);
-		background: var(--btn-bg);
+		gap: 0.4rem;
+		padding: 0.34rem 0.85rem;
+		border-radius: 8px;
+		border: 1px solid transparent;
+		background: transparent;
 		color: var(--text-secondary);
-		font-size: 0.75rem;
+		font-size: 0.82rem;
 		font-weight: 600;
-		letter-spacing: 0.06em;
 		text-decoration: none;
 		transition: all 140ms ease;
 		white-space: nowrap;
 	}
 
 	.nav-link:hover {
-		border-color: var(--cyber-sky);
 		color: var(--text-heading);
-		background: var(--btn-hover-bg);
+		background: var(--bg-hover);
 	}
 
 	.nav-link.active {
-		border-color: var(--cyber-cyan);
 		color: #ffffff;
 		background: linear-gradient(135deg, #0284c7, #2563eb);
-		box-shadow: var(--shadow-glow);
-	}
-
-	.nav-link.active .nav-prefix,
-	.nav-link.active .nav-dot {
-		color: #e0f2fe;
-	}
-
-	.nav-prefix {
-		color: var(--cyber-cyan);
+		box-shadow: 0 2px 10px rgba(37, 99, 235, 0.25);
 	}
 
 	.nav-dot {
@@ -295,18 +288,16 @@
 		height: 7px;
 		border-radius: 999px;
 		background: var(--cyber-cyan);
-		box-shadow: 0 0 8px var(--cyber-cyan);
 	}
 
 	.nav-link.active .nav-dot {
-		background: #e0f2fe;
-		box-shadow: 0 0 8px #ffffff;
+		background: #ffffff;
 	}
 
 	.nav-right {
 		display: flex;
 		align-items: center;
-		gap: 0.55rem;
+		gap: 0.5rem;
 		flex-shrink: 0;
 	}
 
@@ -314,57 +305,52 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 0.38rem;
-		padding: 0.34rem 0.68rem;
+		padding: 0.36rem 0.75rem;
 		border-radius: 999px;
 		border: 1px solid var(--border-mid);
 		background: var(--btn-bg);
-		color: var(--cyber-cyan);
-		font-size: 0.71rem;
+		color: var(--text-primary);
+		font-size: 0.78rem;
 		font-weight: 600;
-		letter-spacing: 0.05em;
 		cursor: pointer;
 		transition: all 140ms ease;
 		white-space: nowrap;
 	}
 
 	.theme-toggle:hover {
-		border-color: var(--cyber-cyan);
+		border-color: var(--cyber-sky);
 		background: var(--btn-hover-bg);
-		box-shadow: var(--shadow-glow);
+		color: var(--text-heading);
 	}
 
 	.nav-status {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.45rem;
-		padding: 0.28rem 0.65rem;
+		gap: 0.42rem;
+		padding: 0.3rem 0.68rem;
 		border-radius: 999px;
-		border: 1px solid var(--badge-cyan-border);
-		background: var(--badge-cyan-bg);
-		font-size: 0.7rem;
-		color: var(--badge-cyan-text);
-		letter-spacing: 0.06em;
+		border: 1px solid var(--csv-border);
+		background: var(--csv-bg);
+		font-size: 0.71rem;
+		font-weight: 600;
+		color: var(--csv-accent);
 	}
 
 	.status-pulse {
-		width: 8px;
-		height: 8px;
+		width: 7px;
+		height: 7px;
 		border-radius: 999px;
 		background: var(--status-ok);
-		box-shadow: 0 0 10px var(--status-ok);
 	}
 
 	.main-container {
-		max-width: 1520px;
+		max-width: 1480px;
 		margin: 0 auto;
-		padding: 1.25rem;
+		padding: 0.95rem 1.25rem 1.5rem;
 	}
 
 	@media (max-width: 820px) {
-		.nav-status {
-			display: none;
-		}
-		.brand-sep,
+		.nav-status,
 		.brand-sub {
 			display: none;
 		}
@@ -372,25 +358,22 @@
 
 	@media (max-width: 640px) {
 		.nav-inner {
-			padding: 0.5rem 0.75rem;
+			padding: 0.45rem 0.75rem;
 			gap: 0.45rem;
 		}
-		.brand-text {
-			font-size: 0.82rem;
-		}
-		.nav-links {
-			gap: 0.32rem;
+		.brand-name {
+			font-size: 0.98rem;
 		}
 		.nav-link {
-			padding: 0.3rem 0.52rem;
-			font-size: 0.69rem;
+			padding: 0.28rem 0.62rem;
+			font-size: 0.76rem;
 		}
 		.theme-toggle {
-			padding: 0.3rem 0.52rem;
-			font-size: 0.68rem;
+			padding: 0.3rem 0.58rem;
+			font-size: 0.74rem;
 		}
 		.main-container {
-			padding: 0.75rem;
+			padding: 0.7rem 0.75rem 1.2rem;
 		}
 	}
 
