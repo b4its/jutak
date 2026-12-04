@@ -1,6 +1,7 @@
 <script lang="ts">
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import {
+		extractDroppedFiles,
 		formatBytes,
 		isLikelyTextExtension,
 		type AttachedFileItem
@@ -31,8 +32,20 @@
 	let fileInputEl: HTMLInputElement | null = $state(null);
 	let isDragging = $state(false);
 	let dragDepth = $state(0);
+	let searchQuery = $state('');
 
 	let totalBytes = $derived(files.reduce((sum, item) => sum + item.size, 0));
+	let analyzingCount = $derived(files.filter((f) => f.status === 'analyzing').length);
+	let filteredFiles = $derived.by(() => {
+		const q = searchQuery.trim().toLowerCase();
+		if (!q) return files;
+		return files.filter(
+			(item) =>
+				item.name.toLowerCase().includes(q) ||
+				item.extension.toLowerCase().includes(q) ||
+				item.analysis.formatLabel.toLowerCase().includes(q)
+		);
+	});
 
 	function triggerFilePicker() {
 		fileInputEl?.click();
@@ -68,14 +81,15 @@
 		}
 	}
 
-	function handleDrop(event: DragEvent) {
+	async function handleDrop(event: DragEvent) {
 		event.preventDefault();
 		dragDepth = 0;
 		isDragging = false;
 
-		const dropped = event.dataTransfer?.files;
-		if (dropped && dropped.length > 0) {
-			onAddFiles(Array.from(dropped));
+		if (!event.dataTransfer) return;
+		const dropped = await extractDroppedFiles(event.dataTransfer);
+		if (dropped.length > 0) {
+			onAddFiles(dropped);
 		}
 	}
 
@@ -152,7 +166,7 @@
 					{/if}
 				</p>
 				<p class="drop-subtitle mono">
-					ALL FORMATS ACCEPTED · HTML / TXT / JSON / XML / SVG / SCRIPTS / BINARY
+					UNLIMITED MULTI-FILE &amp; FOLDER DROP · HTML / CSV / JSON / MD / IMAGES / PDF / BINARY
 				</p>
 			</div>
 
@@ -166,16 +180,37 @@
 
 		{#if files.length > 0}
 			<div class="queue-header mono">
-				<span>STAGED QUEUE ({files.length})</span>
+				<span>
+					UPLOADED LIST ({files.length})
+					{#if analyzingCount > 0}
+						· ANALYZING {analyzingCount}...
+					{/if}
+				</span>
 				<span>TOTAL: {formatBytes(totalBytes)}</span>
 			</div>
 
+			{#if files.length > 4}
+				<div class="queue-filter">
+					<span class="filter-icon" aria-hidden="true">
+						<CyberIcon name="search" size={13} />
+					</span>
+					<input
+						type="search"
+						class="cyber-input filter-input"
+						bind:value={searchQuery}
+						placeholder={`Filter ${files.length} uploaded files by name or format...`}
+						aria-label="Filter uploaded files"
+					/>
+				</div>
+			{/if}
+
 			<ul class="file-list" aria-label="Uploaded files">
-				{#each files as item (item.id)}
+				{#each filteredFiles as item, idx (item.id)}
 					{@const textCapable = isLikelyTextExtension(item.name, item.type)}
 					{@const isSelected = selectedFileId === item.id}
 					<li class="file-row" class:file-row-selected={isSelected}>
 						<div class="file-main">
+							<span class="row-num mono">#{String(idx + 1).padStart(2, '0')}</span>
 							<span class="ext-pill mono" class:ext-text={textCapable}>
 								{item.extension}
 							</span>
@@ -184,7 +219,7 @@
 								<div class="file-meta mono">
 									<span>{formatBytes(item.size)}</span>
 									<span>·</span>
-									<span>{item.analysis.formatLabel}</span>
+									<span>{item.status === 'analyzing' ? 'ANALYZING...' : item.analysis.formatLabel}</span>
 									{#if !item.analysis.isBinaryLikely && item.analysis.lineCount > 0}
 										<span>·</span>
 										<span>{item.analysis.lineCount}L</span>
@@ -210,10 +245,10 @@
 									class="cyber-btn btn-compact"
 									class:cyber-btn-primary={isSelected}
 									onclick={() => onSelectFile(isSelected ? null : item.id)}
-									title={isSelected ? 'Show aggregate analysis for all files' : 'Inspect this file in Analyzer'}
+									title={isSelected ? 'Show all files preview & aggregate analysis' : 'Preview & inspect this file'}
 								>
 									<CyberIcon name="eye" size={13} />
-									<span>{isSelected ? 'INSPECTING' : 'INSPECT'}</span>
+									<span>{isSelected ? 'PREVIEWING' : 'PREVIEW / INSPECT'}</span>
 								</button>
 							{/if}
 							{#if onLoadToEditor}
@@ -407,6 +442,25 @@
 		padding: 0 0.15rem;
 	}
 
+	.queue-filter {
+		position: relative;
+		display: flex;
+		align-items: center;
+	}
+
+	.filter-icon {
+		position: absolute;
+		left: 0.65rem;
+		color: var(--text-muted);
+		pointer-events: none;
+		display: inline-flex;
+	}
+
+	.filter-input {
+		padding-left: 2rem;
+		font-size: 0.75rem;
+	}
+
 	.file-list {
 		list-style: none;
 		margin: 0;
@@ -414,8 +468,15 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.55rem;
-		max-height: 290px;
+		max-height: 430px;
 		overflow-y: auto;
+	}
+
+	.row-num {
+		font-size: 0.68rem;
+		font-weight: 700;
+		color: var(--text-muted);
+		flex-shrink: 0;
 	}
 
 	.file-row {
