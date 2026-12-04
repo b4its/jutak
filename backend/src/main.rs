@@ -245,6 +245,20 @@ async fn upload_handler(
     let elapsed_secs = started.elapsed().as_secs_f64().max(0.0001);
     let throughput_mb_s = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs;
     let type_dirs: Vec<String> = type_set.into_iter().collect();
+
+    if uploaded_count == 0 && failed_count > 0 {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(ApiError {
+                ok: false,
+                error: errors
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Only CSV (.csv) and JSON (.json) files are allowed.".to_string()),
+            }),
+        ));
+    }
+
     let target_dir = if type_dirs.len() == 1 {
         state
             .storage
@@ -343,19 +357,16 @@ mod tests {
                     .as_bytes(),
                 );
                 for file_idx in 0..50 {
-                    let (fname, content) = match file_idx % 3 {
-                        0 => (
+                    let (fname, content) = if file_idx % 2 == 0 {
+                        (
                             format!("item-{batch_id}-{file_idx}.json"),
                             format!("{{\"batch\":{batch_id},\"idx\":{file_idx}}}"),
-                        ),
-                        1 => (
+                        )
+                    } else {
+                        (
                             format!("item-{batch_id}-{file_idx}.csv"),
                             format!("batch,idx\n{batch_id},{file_idx}\n"),
-                        ),
-                        _ => (
-                            format!("item-{batch_id}-{file_idx}.txt"),
-                            format!("payload batch {batch_id} file {file_idx}"),
-                        ),
+                        )
                     };
                     body.extend_from_slice(
                         format!(
@@ -389,7 +400,7 @@ mod tests {
         assert_eq!(storage.total_uploaded_files.load(Ordering::Relaxed), 400);
         assert!(temp_media.join("json").is_dir());
         assert!(temp_media.join("csv").is_dir());
-        assert!(temp_media.join("txt").is_dir());
+        assert!(!temp_media.join("txt").exists());
 
         let (listed_json, has_more_json) = storage
             .list_media_paginated(Some("json"), 0, 50)
@@ -398,6 +409,91 @@ mod tests {
         assert_eq!(listed_json.len(), 50);
         assert!(has_more_json);
         assert!(listed_json.iter().all(|e| e.relative_path.starts_with("json/")));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&temp_media).await;
+    }
+
+    async fn send_multipart(addr: std::net::SocketAddr, boundary: &str, files: &[(&str, &str)]) -> String {
+        let mut body = Vec::new();
+        for (fname, content) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /api/upload HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_non_csv_json_files() {
+        let temp_media = std::env::temp_dir().join(format!(
+            "jutak-reject-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = MediaStorage::new(temp_media.clone(), 16).await.unwrap();
+        let state = AppState {
+            storage: storage.clone(),
+            max_concurrent_io: 16,
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 1. All-invalid batch returns 415 Unsupported Media Type and creates no folders
+        let bad_resp = send_multipart(
+            addr,
+            "----BadOnlyBoundary",
+            &[
+                ("page.html", "<h1>No</h1>"),
+                ("notes.md", "# No"),
+                ("compose.yml", "service: x"),
+            ],
+        )
+        .await;
+        assert!(bad_resp.contains("415 Unsupported Media Type"), "Expected 415, got: {bad_resp}");
+        assert!(!temp_media.join("html").exists());
+        assert!(!temp_media.join("md").exists());
+        assert!(!temp_media.join("yml").exists());
+
+        // 2. Mixed batch saves CSV & JSON while rejecting invalid files cleanly
+        let mixed_resp = send_multipart(
+            addr,
+            "----MixedBoundary",
+            &[
+                ("good.json", "{\"ok\":true}"),
+                ("bad.pdf", "%PDF-1.4"),
+                ("good.csv", "a,b\n1,2\n"),
+            ],
+        )
+        .await;
+        assert!(mixed_resp.contains("200 OK"), "Expected 200 partial response, got: {mixed_resp}");
+        assert!(mixed_resp.contains("\"uploaded_count\":2"), "Expected 2 uploaded: {mixed_resp}");
+        assert!(mixed_resp.contains("\"failed_count\":1"), "Expected 1 failed: {mixed_resp}");
+        assert!(temp_media.join("json/good.json").exists());
+        assert!(temp_media.join("csv/good.csv").exists());
+        assert!(!temp_media.join("pdf").exists());
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&temp_media).await;

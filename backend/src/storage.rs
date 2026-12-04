@@ -78,31 +78,26 @@ impl MediaStorage {
         }
     }
 
-    /// Classifies each uploaded file into a sanitized lowercase folder under `media/<type>/`
-    /// such as `media/json/`, `media/csv/`, `media/html/`, `media/pdf/`, etc.
-    pub fn classify_type_dir(raw_filename: &str, safe_rel: &Path) -> String {
-        let ext_opt = safe_rel
+    /// Permits only CSV (`.csv`) and JSON (`.json`) files and maps them directly
+    /// to `media/csv/` or `media/json/`. Any other extension or extensionless file is rejected.
+    pub fn classify_type_dir(raw_filename: &str, safe_rel: &Path) -> Result<String, String> {
+        let ext = safe_rel
             .extension()
             .or_else(|| Path::new(raw_filename).extension())
-            .and_then(|e| e.to_str());
+            .and_then(|e| e.to_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
 
-        let cleaned: String = ext_opt
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(16)
-            .collect();
-
-        match cleaned.as_str() {
-            "" => "other".to_string(),
-            "htm" | "xhtml" | "shtml" | "mht" | "mhtml" => "html".to_string(),
-            "markdown" => "md".to_string(),
-            "yaml" => "yml".to_string(),
-            "jsonl" | "ndjson" => "json".to_string(),
-            "jpeg" => "jpg".to_string(),
-            _ => cleaned,
+        match ext.as_str() {
+            "csv" => Ok("csv".to_string()),
+            "json" => Ok("json".to_string()),
+            "" => Err(
+                "Unsupported file (missing extension): only CSV (.csv) and JSON (.json) files are allowed."
+                    .to_string(),
+            ),
+            other => Err(format!(
+                "Unsupported file type \".{other}\": only CSV (.csv) and JSON (.json) files are allowed."
+            )),
         }
     }
 
@@ -243,7 +238,7 @@ impl MediaStorage {
         field: &mut Field<'_>,
     ) -> Result<StoredFileMeta, String> {
         let safe_rel = Self::sanitize_relative_path(raw_filename);
-        let file_type = Self::classify_type_dir(raw_filename, &safe_rel);
+        let file_type = Self::classify_type_dir(raw_filename, &safe_rel)?;
         let type_dir = self.root_dir.join(&file_type);
         let candidate_path = type_dir.join(&safe_rel);
 
@@ -491,35 +486,25 @@ mod tests {
     }
 
     #[test]
-    fn classify_type_dir_groups_by_extension_cleanly() {
+    fn classify_type_dir_allows_only_csv_and_json() {
         assert_eq!(
-            MediaStorage::classify_type_dir("payload.json", Path::new("payload.json")),
+            MediaStorage::classify_type_dir("payload.json", Path::new("payload.json")).unwrap(),
             "json"
         );
         assert_eq!(
-            MediaStorage::classify_type_dir("events.jsonl", Path::new("events.jsonl")),
+            MediaStorage::classify_type_dir("PAYLOAD.JSON", Path::new("nested/PAYLOAD.JSON"))
+                .unwrap(),
             "json"
         );
         assert_eq!(
-            MediaStorage::classify_type_dir("users.csv", Path::new("nested/users.csv")),
+            MediaStorage::classify_type_dir("users.csv", Path::new("nested/users.csv")).unwrap(),
             "csv"
         );
-        assert_eq!(
-            MediaStorage::classify_type_dir("index.htm", Path::new("index.htm")),
-            "html"
-        );
-        assert_eq!(
-            MediaStorage::classify_type_dir("README.markdown", Path::new("README.markdown")),
-            "md"
-        );
-        assert_eq!(
-            MediaStorage::classify_type_dir("docker-compose.yaml", Path::new("docker-compose.yaml")),
-            "yml"
-        );
-        assert_eq!(
-            MediaStorage::classify_type_dir("Makefile", Path::new("Makefile")),
-            "other"
-        );
+        assert!(MediaStorage::classify_type_dir("events.jsonl", Path::new("events.jsonl")).is_err());
+        assert!(MediaStorage::classify_type_dir("index.html", Path::new("index.html")).is_err());
+        assert!(MediaStorage::classify_type_dir("README.md", Path::new("README.md")).is_err());
+        assert!(MediaStorage::classify_type_dir("doc.pdf", Path::new("doc.pdf")).is_err());
+        assert!(MediaStorage::classify_type_dir("Makefile", Path::new("Makefile")).is_err());
     }
 
     #[test]
