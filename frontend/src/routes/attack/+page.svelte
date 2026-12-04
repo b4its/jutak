@@ -5,20 +5,23 @@
 	import UniversalHtmlEditor from '#lib/components/UniversalHtmlEditor.svelte';
 	import {
 		EDITOR_PRESETS,
+		aggregateUploaderAnalysis,
 		analyzeHtmlDocument,
 		computeSha256,
 		detectContentFormat,
 		formatBytes,
 		formatTimestamp,
 		getFileExtension,
-		readFileAsTextSmart,
-		type AttachedFileItem
+		inspectUploadedFile,
+		type AttackSessionMode,
+		type AttachedFileItem,
+		type SessionSubmissionReceipt
 	} from '#lib/utils/attackHelpers.ts';
 
 	interface TerminalLogEntry {
 		id: string;
 		time: string;
-		level: 'SYS' | 'FILE' | 'EDITOR' | 'STAGE' | 'WARN' | string;
+		level: 'SYS' | 'FILE' | 'EDITOR' | 'SUBMIT' | 'SESSION' | 'WARN' | string;
 		message: string;
 	}
 
@@ -26,34 +29,47 @@
 		'jutak-theme'
 	);
 
-	let attachedFiles: AttachedFileItem[] = $state([]);
-	let editorContent = $state(EDITOR_PRESETS[0].content);
-	let activeFilename: string | null = $state(null);
-	let loadingFileId: string | null = $state(null);
+	// Dual-session state: 'editor' (Text Editor ON, File Uploader OFF) | 'uploader' (File Uploader ON, Text Editor OFF)
+	let activeSession: AttackSessionMode = $state('editor');
 	let targetLabel = $state('session-alpha-01');
-	let noticeBanner: string | null = $state(null);
+
+	// Session A: Text Editor state
+	let editorContent = $state(EDITOR_PRESETS[0].content);
 	let editorSha256 = $state('calculating...');
-	let lastStagedDigest: string | null = $state(null);
+	let editorReceipt: SessionSubmissionReceipt | null = $state(null);
+
+	// Session B: File Uploader state
+	let attachedFiles: AttachedFileItem[] = $state([]);
+	let selectedFileId: string | null = $state(null);
+	let uploaderManifestSha256 = $state('no-files-queued');
+	let uploaderReceipt: SessionSubmissionReceipt | null = $state(null);
 
 	let logs: TerminalLogEntry[] = $state([
 		{
 			id: 'init-1',
 			time: formatTimestamp(),
 			level: 'SYS',
-			message: 'JUTAK Attack Terminal initialized on route /attack'
+			message: 'JUTAK Attack Console mounted on /attack'
 		},
 		{
 			id: 'init-2',
 			time: formatTimestamp(),
-			level: 'EDITOR',
-			message: 'Universal HTML & Text buffer ready (Source / Split Preview / Rich WYSIWYG)'
+			level: 'SESSION',
+			message: 'Active session: TEXT EDITOR (File Uploader OFF)'
 		}
 	]);
 
-	let formatInfo = $derived(detectContentFormat(editorContent));
-	let htmlAnalysis = $derived(analyzeHtmlDocument(editorContent));
+	// Session-scoped Text Editor derived analysis
+	let editorFormatInfo = $derived(detectContentFormat(editorContent));
+	let editorHtmlAnalysis = $derived(analyzeHtmlDocument(editorContent));
 	let editorByteSize = $derived(new TextEncoder().encode(editorContent).length);
-	let totalAttachedBytes = $derived(attachedFiles.reduce((acc, f) => acc + f.size, 0));
+	let editorLineCount = $derived(editorContent === '' ? 0 : editorContent.split('\n').length);
+
+	// Session-scoped File Uploader derived analysis
+	let uploaderStats = $derived(aggregateUploaderAnalysis(attachedFiles));
+	let inspectedFile = $derived(
+		selectedFileId ? (attachedFiles.find((f) => f.id === selectedFileId) ?? null) : null
+	);
 
 	$effect(() => {
 		const snapshot = editorContent;
@@ -61,6 +77,25 @@
 		computeSha256(snapshot).then((digest) => {
 			if (!cancelled) {
 				editorSha256 = digest;
+			}
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	$effect(() => {
+		const manifest = attachedFiles
+			.map((item) => `${item.name}:${item.size}:${item.sha256}`)
+			.join('|');
+		if (!manifest) {
+			uploaderManifestSha256 = 'no-files-queued';
+			return;
+		}
+		let cancelled = false;
+		computeSha256(manifest).then((digest) => {
+			if (!cancelled) {
+				uploaderManifestSha256 = digest;
 			}
 		});
 		return () => {
@@ -78,6 +113,20 @@
 		logs = [...logs.slice(-79), entry];
 	}
 
+	function setSession(next: AttackSessionMode) {
+		if (next === activeSession) return;
+		activeSession = next;
+		if (next === 'editor') {
+			appendLog('SESSION', 'Switched to TEXT EDITOR session (File Uploader turned OFF)');
+		} else {
+			appendLog('SESSION', 'Switched to FILE UPLOADER session (Text Editor turned OFF)');
+		}
+	}
+
+	function toggleSessionSwitch() {
+		setSession(activeSession === 'editor' ? 'uploader' : 'editor');
+	}
+
 	async function handleAddFiles(newFiles: File[]) {
 		const createdItems: AttachedFileItem[] = [];
 
@@ -91,6 +140,8 @@
 				sha256 = '';
 			}
 
+			const analysis = await inspectUploadedFile(file);
+
 			createdItems.push({
 				id,
 				file,
@@ -99,10 +150,14 @@
 				type: file.type,
 				extension: getFileExtension(file.name),
 				sha256,
-				addedAt: formatTimestamp()
+				addedAt: formatTimestamp(),
+				analysis
 			});
 
-			appendLog('FILE', `Queued "${file.name}" (${formatBytes(file.size)}, ${file.type || 'generic'})`);
+			appendLog(
+				'FILE',
+				`Uploaded "${file.name}" (${formatBytes(file.size)}, ${analysis.formatLabel})`
+			);
 		}
 
 		attachedFiles = [...attachedFiles, ...createdItems];
@@ -111,66 +166,71 @@
 	function handleRemoveFile(id: string) {
 		const target = attachedFiles.find((f) => f.id === id);
 		attachedFiles = attachedFiles.filter((f) => f.id !== id);
+		if (selectedFileId === id) {
+			selectedFileId = null;
+		}
 		if (target) {
-			appendLog('FILE', `Removed "${target.name}" from queue`);
-			if (activeFilename === target.name) {
-				activeFilename = null;
-			}
+			appendLog('FILE', `Removed "${target.name}" from File Uploader queue`);
 		}
 	}
 
 	function handleClearFiles() {
 		const count = attachedFiles.length;
 		attachedFiles = [];
-		activeFilename = null;
-		appendLog('FILE', `Cleared ${count} queued file(s)`);
+		selectedFileId = null;
+		uploaderReceipt = null;
+		appendLog('FILE', `Cleared ${count} file(s) from File Uploader session`);
 	}
 
-	async function handleLoadToEditor(item: AttachedFileItem, mode: 'replace' | 'append') {
-		loadingFileId = item.id;
-		noticeBanner = null;
-
-		try {
-			const { text, isBinaryLikely } = await readFileAsTextSmart(item.file);
-			if (mode === 'append' && editorContent.trim().length > 0) {
-				editorContent = `${editorContent.replace(/\s*$/, '')}\n\n${text}`;
-				appendLog('EDITOR', `Appended "${item.name}" (${formatBytes(item.size)}) to active buffer`);
-			} else {
-				editorContent = text;
-				activeFilename = item.name;
-				appendLog('EDITOR', `Loaded "${item.name}" (${formatBytes(item.size)}) into editor`);
-			}
-
-			if (isBinaryLikely) {
-				noticeBanner = `"${item.name}" appears to contain binary bytes. Showing UTF-8 decoded preview in editor while original file bytes stay intact in queue.`;
-				appendLog('WARN', `Binary byte signature detected in "${item.name}"`);
-			}
-		} catch (err) {
-			const reason = err instanceof Error ? err.message : 'Unable to read file';
-			noticeBanner = `Failed to read "${item.name}": ${reason}`;
-			appendLog('WARN', `Read error on "${item.name}": ${reason}`);
-		} finally {
-			loadingFileId = null;
-		}
+	function handleResetEditorSession() {
+		editorContent = '';
+		editorReceipt = null;
+		appendLog('EDITOR', 'Reset Text Editor session buffer');
 	}
 
-	async function handleStageBundle() {
+	async function handleSubmitTextEditor() {
+		if (!editorContent.trim()) return;
 		const digest = await computeSha256(editorContent);
-		lastStagedDigest = digest;
-		const sessionName = targetLabel.trim() || 'unnamed-session';
+		const target = targetLabel.trim() || 'unnamed-target';
+		const summary = `${editorFormatInfo.label} · ${formatBytes(editorByteSize)} · ${editorHtmlAnalysis.tagCount} HTML tags`;
+
+		editorReceipt = {
+			id: `ed-${Date.now()}`,
+			session: 'editor',
+			target,
+			summary,
+			digest,
+			submittedAt: formatTimestamp()
+		};
+
 		appendLog(
-			'STAGE',
-			`Verified bundle [${sessionName}] · ${attachedFiles.length} file(s) (${formatBytes(totalAttachedBytes)}) + ${formatInfo.label} buffer (${formatBytes(editorByteSize)}) · SHA256:${digest.slice(0, 12)}`
+			'SUBMIT',
+			`[TEXT EDITOR SUBMIT] Target="${target}" · ${summary} · SHA256:${digest.slice(0, 12)}`
 		);
 	}
 
-	function handleResetWorkspace() {
-		attachedFiles = [];
-		editorContent = '';
-		activeFilename = null;
-		noticeBanner = null;
-		lastStagedDigest = null;
-		appendLog('SYS', 'Workspace buffers reset to clean standby state');
+	async function handleSubmitFileUploader() {
+		if (attachedFiles.length === 0) return;
+		const manifest = attachedFiles
+			.map((item) => `${item.name}:${item.size}:${item.sha256}`)
+			.join('|');
+		const digest = await computeSha256(manifest);
+		const target = targetLabel.trim() || 'unnamed-target';
+		const summary = `${uploaderStats.fileCount} file(s) · ${formatBytes(uploaderStats.totalBytes)} · ${uploaderStats.extensions.join(', ')}`;
+
+		uploaderReceipt = {
+			id: `up-${Date.now()}`,
+			session: 'uploader',
+			target,
+			summary,
+			digest,
+			submittedAt: formatTimestamp()
+		};
+
+		appendLog(
+			'SUBMIT',
+			`[FILE UPLOADER SUBMIT] Target="${target}" · ${summary} · MANIFEST:${digest.slice(0, 12)}`
+		);
 	}
 
 	function clearLogs() {
@@ -190,144 +250,375 @@
 </svelte:head>
 
 <div class="attack-page">
-	<!-- Top Command Telemetry Header -->
-	<section class="cyber-panel command-banner" aria-label="Attack route command header">
+	<!-- Top Command Header + Dual-Session Switch Bar -->
+	<section class="cyber-panel command-banner" aria-label="Attack route command and session switcher">
 		<div class="command-top">
 			<div class="prompt-block">
 				<div class="cli-line mono">
 					<span class="cli-user">root@jutak</span><span class="cli-sep">:</span><span class="cli-route">~/routes/attack</span><span class="cli-dollar">$</span>
-					<span class="cli-cmd">attack-console --mode=universal-html --ingest=any</span>
+					<span class="cli-cmd">
+						{#if activeSession === 'editor'}
+							attack-console --session=text-editor --uploader=off
+						{:else}
+							attack-console --session=file-uploader --text-editor=off
+						{/if}
+					</span>
 					<span class="terminal-cursor" aria-hidden="true"></span>
 				</div>
-				<h1 class="page-title">Attack Payload &amp; Universal HTML Terminal</h1>
+				<h1 class="page-title">Attack Payload Console</h1>
 				<p class="page-subtitle">
-					Upload any payload files and author, paste, inspect, or visually compose raw HTML5, scripts, styles, SVG, JSON, or plain text.
+					Switch between <strong>Text Editor</strong> and <strong>File Uploader</strong> sessions. Only the active session is analyzed and submitted.
 				</p>
 			</div>
 
-			<div class="command-controls">
-				<div class="session-field">
-					<label for="session-tag" class="field-label mono">SESSION / TARGET TAG</label>
-					<input
-						id="session-tag"
-						type="text"
-						class="cyber-input"
-						bind:value={targetLabel}
-						placeholder="e.g. target-node-01"
-					/>
-				</div>
-
-				<div class="command-buttons">
-					<button type="button" class="cyber-btn cyber-btn-primary" onclick={handleStageBundle}>
-						<CyberIcon name="play" size={14} />
-						<span>STAGE &amp; VERIFY</span>
-					</button>
-					<button type="button" class="cyber-btn cyber-btn-danger" onclick={handleResetWorkspace}>
-						<CyberIcon name="trash" size={14} />
-						<span>RESET</span>
-					</button>
-				</div>
+			<div class="session-field">
+				<label for="session-tag" class="field-label mono">SESSION / TARGET TAG</label>
+				<input
+					id="session-tag"
+					type="text"
+					class="cyber-input"
+					bind:value={targetLabel}
+					placeholder="e.g. target-node-01"
+				/>
 			</div>
 		</div>
 
-		<div class="telemetry-strip mono">
-			<span class="cyber-badge cyber-badge-cyan">ROUTE: /attack</span>
-			<span class="cyber-badge">FILES: {attachedFiles.length} ({formatBytes(totalAttachedBytes)})</span>
-			<span class="cyber-badge">BUFFER: {formatBytes(editorByteSize)}</span>
-			<span class="cyber-badge">FORMAT: {formatInfo.label}</span>
-			{#if lastStagedDigest}
-				<span class="cyber-badge cyber-badge-cyan">
-					STAGED #{lastStagedDigest.slice(0, 10)}
+		<!-- Dedicated Switch Button Bar separating Text Editor & File Uploader -->
+		<div class="switch-bar">
+			<div class="switch-cluster" role="group" aria-label="Attack input session switch">
+				<button
+					type="button"
+					class="session-opt mono"
+					class:session-opt-active={activeSession === 'uploader'}
+					aria-pressed={activeSession === 'uploader'}
+					onclick={() => setSession('uploader')}
+				>
+					<CyberIcon name="upload" size={14} />
+					<span>FILE UPLOADER</span>
+				</button>
+
+				<button
+					type="button"
+					role="switch"
+					aria-checked={activeSession === 'editor'}
+					aria-label="Toggle between File Uploader and Text Editor session"
+					class="cyber-switch"
+					class:switch-editor={activeSession === 'editor'}
+					onclick={toggleSessionSwitch}
+					title="Switch active session"
+				>
+					<span class="switch-thumb"></span>
+				</button>
+
+				<button
+					type="button"
+					class="session-opt mono"
+					class:session-opt-active={activeSession === 'editor'}
+					aria-pressed={activeSession === 'editor'}
+					onclick={() => setSession('editor')}
+				>
+					<CyberIcon name="code" size={14} />
+					<span>TEXT EDITOR</span>
+				</button>
+			</div>
+
+			<div class="session-status-badges mono">
+				<span class="cyber-badge" class:cyber-badge-cyan={activeSession === 'editor'}>
+					TEXT EDITOR: {activeSession === 'editor' ? 'ON' : 'OFF'}
 				</span>
-			{/if}
+				<span class="cyber-badge" class:cyber-badge-cyan={activeSession === 'uploader'}>
+					FILE UPLOADER: {activeSession === 'uploader' ? 'ON' : 'OFF'}
+				</span>
+			</div>
 		</div>
 	</section>
 
-	{#if noticeBanner}
-		<div class="cyber-panel notice-bar" role="status">
-			<span class="mono notice-tag">[NOTICE]</span>
-			<span class="notice-text">{noticeBanner}</span>
-			<button
-				type="button"
-				class="cyber-btn cyber-btn-ghost btn-dismiss"
-				onclick={() => (noticeBanner = null)}
-			>
-				DISMISS
-			</button>
+	<!-- Active Session Workspace + Session-Scoped Analyzer & Submit -->
+	<div class="session-workspace">
+		<div class="primary-pane">
+			{#if activeSession === 'editor'}
+				<UniversalHtmlEditor
+					bind:value={editorContent}
+					theme={themeCtx?.current ?? 'dark'}
+					onLog={appendLog}
+				/>
+			{:else}
+				<FileDropzone
+					files={attachedFiles}
+					{selectedFileId}
+					onAddFiles={handleAddFiles}
+					onRemoveFile={handleRemoveFile}
+					onClearFiles={handleClearFiles}
+					onSelectFile={(id) => (selectedFileId = id)}
+				/>
+			{/if}
 		</div>
-	{/if}
 
-	<!-- Main Dual Workspace Grid -->
-	<div class="workspace-grid">
-		<div class="left-rail">
-			<FileDropzone
-				files={attachedFiles}
-				{loadingFileId}
-				onAddFiles={handleAddFiles}
-				onRemoveFile={handleRemoveFile}
-				onClearFiles={handleClearFiles}
-				onLoadToEditor={handleLoadToEditor}
-			/>
-
-			<!-- Payload Structural Telemetry Card -->
-			<section class="cyber-panel telemetry-panel" aria-labelledby="telemetry-heading">
-				<header class="cyber-panel-header">
-					<div class="terminal-label" id="telemetry-heading">
-						<CyberIcon name="shield" size={15} />
-						<span>03 // PAYLOAD_INSPECTOR</span>
-					</div>
-					<span class="cyber-badge">{htmlAnalysis.isFullDoc ? 'FULL DOC' : 'FRAGMENT / RAW'}</span>
-				</header>
-
-				<div class="telemetry-body">
-					<div class="stat-grid">
-						<div class="stat-tile">
-							<span class="stat-label mono">HTML TAGS</span>
-							<span class="stat-val mono">{htmlAnalysis.tagCount}</span>
+		<!-- Session-Scoped Analyzer & Dedicated Per-Session Submit Panel -->
+		<aside class="inspector-rail" aria-label="Active session analyzer and submit controls">
+			{#if activeSession === 'editor'}
+				<!-- SESSION A: TEXT EDITOR ANALYZER & SUBMIT -->
+				<section class="cyber-panel analyzer-panel" aria-labelledby="editor-analyzer-heading">
+					<header class="cyber-panel-header">
+						<div class="terminal-label" id="editor-analyzer-heading">
+							<CyberIcon name="shield" size={15} />
+							<span>ANALYZER // TEXT_EDITOR</span>
 						</div>
-						<div class="stat-tile">
-							<span class="stat-label mono">&lt;SCRIPT&gt;</span>
-							<span class="stat-val mono">{htmlAnalysis.scriptCount}</span>
-						</div>
-						<div class="stat-tile">
-							<span class="stat-label mono">&lt;STYLE&gt;</span>
-							<span class="stat-val mono">{htmlAnalysis.styleCount}</span>
-						</div>
-						<div class="stat-tile">
-							<span class="stat-label mono">&lt;FORM&gt; / &lt;IFRAME&gt;</span>
-							<span class="stat-val mono">{htmlAnalysis.formCount} / {htmlAnalysis.iframeCount}</span>
-						</div>
-					</div>
+						<span class="cyber-badge cyber-badge-cyan">{editorFormatInfo.label}</span>
+					</header>
 
-					<div class="digest-box">
-						<span class="digest-label mono">BUFFER SHA-256 DIGEST</span>
-						<code class="digest-value mono" title={editorSha256}>
-							{editorSha256}
-						</code>
-					</div>
+					<div class="analyzer-body">
+						<div class="session-source-banner mono">
+							<span>MODE: <strong>TEXT EDITOR ACTIVE</strong></span>
+							<span class="off-pill">UPLOADER: OFF</span>
+						</div>
 
-					{#if htmlAnalysis.uniqueTags.length > 0}
-						<div class="tag-cloud">
-							<span class="digest-label mono">DETECTED ELEMENTS</span>
-							<div class="tag-list">
-								{#each htmlAnalysis.uniqueTags as tag (tag)}
-									<span class="tag-pill mono">&lt;{tag}&gt;</span>
-								{/each}
+						<div class="stat-grid">
+							<div class="stat-tile">
+								<span class="stat-label mono">HTML TAGS</span>
+								<span class="stat-val mono">{editorHtmlAnalysis.tagCount}</span>
+							</div>
+							<div class="stat-tile">
+								<span class="stat-label mono">&lt;SCRIPT&gt; / &lt;STYLE&gt;</span>
+								<span class="stat-val mono">
+									{editorHtmlAnalysis.scriptCount} / {editorHtmlAnalysis.styleCount}
+								</span>
+							</div>
+							<div class="stat-tile">
+								<span class="stat-label mono">&lt;FORM&gt; / &lt;IFRAME&gt;</span>
+								<span class="stat-val mono">
+									{editorHtmlAnalysis.formCount} / {editorHtmlAnalysis.iframeCount}
+								</span>
+							</div>
+							<div class="stat-tile">
+								<span class="stat-label mono">BUFFER SIZE</span>
+								<span class="stat-val mono">{formatBytes(editorByteSize)} ({editorLineCount}L)</span>
 							</div>
 						</div>
-					{/if}
-				</div>
-			</section>
-		</div>
 
-		<div class="editor-column">
-			<UniversalHtmlEditor
-				bind:value={editorContent}
-				{activeFilename}
-				theme={themeCtx?.current ?? 'dark'}
-				onLog={appendLog}
-			/>
-		</div>
+						<div class="digest-box">
+							<span class="digest-label mono">TEXT EDITOR SHA-256 DIGEST</span>
+							<code class="digest-value mono" title={editorSha256}>{editorSha256}</code>
+						</div>
+
+						{#if editorHtmlAnalysis.uniqueTags.length > 0}
+							<div class="tag-cloud">
+								<span class="digest-label mono">DETECTED HTML ELEMENTS</span>
+								<div class="tag-list">
+									{#each editorHtmlAnalysis.uniqueTags as tag (tag)}
+										<span class="tag-pill mono">&lt;{tag}&gt;</span>
+									{/each}
+								</div>
+							</div>
+						{/if}
+
+						<!-- Dedicated Submit Section for Text Editor ONLY -->
+						<div class="submit-box">
+							<div class="submit-head mono">
+								<span>TEXT EDITOR SUBMIT</span>
+								<span>{editorContent.trim() ? 'READY' : 'EMPTY'}</span>
+							</div>
+							<button
+								id="submit-text-editor"
+								type="button"
+								class="cyber-btn cyber-btn-primary submit-btn"
+								disabled={!editorContent.trim()}
+								onclick={handleSubmitTextEditor}
+							>
+								<CyberIcon name="send" size={15} />
+								<span>SUBMIT TEXT EDITOR</span>
+							</button>
+							<button
+								type="button"
+								class="cyber-btn cyber-btn-danger reset-btn"
+								disabled={!editorContent && !editorReceipt}
+								onclick={handleResetEditorSession}
+							>
+								<CyberIcon name="trash" size={14} />
+								<span>RESET TEXT EDITOR</span>
+							</button>
+						</div>
+
+						{#if editorReceipt}
+							<div class="receipt-card mono" role="status">
+								<div class="receipt-title">
+									<CyberIcon name="check" size={14} />
+									<span>TEXT EDITOR SUBMITTED</span>
+									<span class="receipt-time">{editorReceipt.submittedAt}</span>
+								</div>
+								<div class="receipt-line">TARGET: {editorReceipt.target}</div>
+								<div class="receipt-line">{editorReceipt.summary}</div>
+								<div class="receipt-hash">SHA256: {editorReceipt.digest.slice(0, 24)}...</div>
+							</div>
+						{/if}
+					</div>
+				</section>
+			{:else}
+				<!-- SESSION B: FILE UPLOADER ANALYZER & SUBMIT -->
+				<section class="cyber-panel analyzer-panel" aria-labelledby="uploader-analyzer-heading">
+					<header class="cyber-panel-header">
+						<div class="terminal-label" id="uploader-analyzer-heading">
+							<CyberIcon name="shield" size={15} />
+							<span>ANALYZER // FILE_UPLOADER</span>
+						</div>
+						<span class="cyber-badge cyber-badge-cyan">
+							{inspectedFile
+								? inspectedFile.extension
+								: `${uploaderStats.fileCount} ${uploaderStats.fileCount === 1 ? 'FILE' : 'FILES'}`}
+						</span>
+					</header>
+
+					<div class="analyzer-body">
+						<div class="session-source-banner mono">
+							<span>MODE: <strong>FILE UPLOADER ACTIVE</strong></span>
+							<span class="off-pill">EDITOR: OFF</span>
+						</div>
+
+						{#if inspectedFile}
+							<div class="inspect-banner mono">
+								<span>INSPECTING: {inspectedFile.name}</span>
+								<button
+									type="button"
+									class="link-reset mono"
+									onclick={() => (selectedFileId = null)}
+								>
+									SHOW ALL
+								</button>
+							</div>
+
+							<div class="stat-grid">
+								<div class="stat-tile">
+									<span class="stat-label mono">FILE FORMAT</span>
+									<span class="stat-val mono">{inspectedFile.analysis.formatLabel}</span>
+								</div>
+								<div class="stat-tile">
+									<span class="stat-label mono">FILE SIZE</span>
+									<span class="stat-val mono">{formatBytes(inspectedFile.size)}</span>
+								</div>
+								<div class="stat-tile">
+									<span class="stat-label mono">HTML TAGS</span>
+									<span class="stat-val mono">{inspectedFile.analysis.tagCount}</span>
+								</div>
+								<div class="stat-tile">
+									<span class="stat-label mono">&lt;SCRIPT&gt; / &lt;STYLE&gt;</span>
+									<span class="stat-val mono">
+										{inspectedFile.analysis.scriptCount} / {inspectedFile.analysis.styleCount}
+									</span>
+								</div>
+							</div>
+
+							<div class="digest-box">
+								<span class="digest-label mono">FILE SHA-256 DIGEST</span>
+								<code class="digest-value mono" title={inspectedFile.sha256}>
+									{inspectedFile.sha256 || 'unavailable'}
+								</code>
+							</div>
+
+							{#if inspectedFile.analysis.uniqueTags.length > 0}
+								<div class="tag-cloud">
+									<span class="digest-label mono">DETECTED FILE ELEMENTS</span>
+									<div class="tag-list">
+										{#each inspectedFile.analysis.uniqueTags as tag (tag)}
+											<span class="tag-pill mono">&lt;{tag}&gt;</span>
+										{/each}
+									</div>
+								</div>
+							{/if}
+						{:else}
+							<div class="stat-grid">
+								<div class="stat-tile">
+									<span class="stat-label mono">TOTAL FILES</span>
+									<span class="stat-val mono">{uploaderStats.fileCount}</span>
+								</div>
+								<div class="stat-tile">
+									<span class="stat-label mono">TOTAL PAYLOAD</span>
+									<span class="stat-val mono">{formatBytes(uploaderStats.totalBytes)}</span>
+								</div>
+								<div class="stat-tile">
+									<span class="stat-label mono">TEXT / BINARY</span>
+									<span class="stat-val mono">
+										{uploaderStats.textFileCount} / {uploaderStats.binaryFileCount}
+									</span>
+								</div>
+								<div class="stat-tile">
+									<span class="stat-label mono">HTML TAGS FOUND</span>
+									<span class="stat-val mono">{uploaderStats.tagCount}</span>
+								</div>
+							</div>
+
+							<div class="digest-box">
+								<span class="digest-label mono">UPLOADER MANIFEST SHA-256</span>
+								<code class="digest-value mono" title={uploaderManifestSha256}>
+									{uploaderManifestSha256}
+								</code>
+							</div>
+
+							{#if uploaderStats.extensions.length > 0}
+								<div class="tag-cloud">
+									<span class="digest-label mono">QUEUED FILE TYPES</span>
+									<div class="tag-list">
+										{#each uploaderStats.extensions as ext (ext)}
+											<span class="tag-pill mono">.{ext.toLowerCase()}</span>
+										{/each}
+									</div>
+								</div>
+							{/if}
+
+							{#if uploaderStats.uniqueTags.length > 0}
+								<div class="tag-cloud">
+									<span class="digest-label mono">HTML TAGS ACROSS FILES</span>
+									<div class="tag-list">
+										{#each uploaderStats.uniqueTags as tag (tag)}
+											<span class="tag-pill mono">&lt;{tag}&gt;</span>
+										{/each}
+									</div>
+								</div>
+							{/if}
+						{/if}
+
+						<!-- Dedicated Submit Section for File Uploader ONLY -->
+						<div class="submit-box">
+							<div class="submit-head mono">
+								<span>FILE UPLOADER SUBMIT</span>
+								<span>{attachedFiles.length > 0 ? `${attachedFiles.length} READY` : 'NO FILES'}</span>
+							</div>
+							<button
+								id="submit-file-uploader"
+								type="button"
+								class="cyber-btn cyber-btn-primary submit-btn"
+								disabled={attachedFiles.length === 0}
+								onclick={handleSubmitFileUploader}
+							>
+								<CyberIcon name="upload" size={15} />
+								<span>SUBMIT FILE UPLOADER</span>
+							</button>
+							<button
+								type="button"
+								class="cyber-btn cyber-btn-danger reset-btn"
+								disabled={attachedFiles.length === 0 && !uploaderReceipt}
+								onclick={handleClearFiles}
+							>
+								<CyberIcon name="trash" size={14} />
+								<span>RESET FILE UPLOADER</span>
+							</button>
+						</div>
+
+						{#if uploaderReceipt}
+							<div class="receipt-card mono" role="status">
+								<div class="receipt-title">
+									<CyberIcon name="check" size={14} />
+									<span>FILE UPLOADER SUBMITTED</span>
+									<span class="receipt-time">{uploaderReceipt.submittedAt}</span>
+								</div>
+								<div class="receipt-line">TARGET: {uploaderReceipt.target}</div>
+								<div class="receipt-line">{uploaderReceipt.summary}</div>
+								<div class="receipt-hash">MANIFEST: {uploaderReceipt.digest.slice(0, 24)}...</div>
+							</div>
+						{/if}
+					</div>
+				</section>
+			{/if}
+		</aside>
 	</div>
 
 	<!-- Terminal Event Log Stream -->
@@ -335,7 +626,7 @@
 		<header class="cyber-panel-header">
 			<div class="terminal-label" id="log-heading">
 				<CyberIcon name="terminal" size={15} />
-				<span>04 // TERMINAL_EVENT_LOG</span>
+				<span>03 // TERMINAL_EVENT_LOG</span>
 			</div>
 			<button type="button" class="cyber-btn cyber-btn-ghost btn-clear-log" onclick={clearLogs}>
 				CLEAR LOG
@@ -349,7 +640,8 @@
 					<span
 						class="log-level"
 						class:lvl-warn={entry.level === 'WARN'}
-						class:lvl-stage={entry.level === 'STAGE'}
+						class:lvl-submit={entry.level === 'SUBMIT'}
+						class:lvl-session={entry.level === 'SESSION'}
 						class:lvl-file={entry.level === 'FILE'}
 					>
 						[{entry.level}]
@@ -379,7 +671,7 @@
 
 	.command-top {
 		display: flex;
-		align-items: flex-start;
+		align-items: flex-end;
 		justify-content: space-between;
 		flex-wrap: wrap;
 		gap: 1rem 1.5rem;
@@ -434,19 +726,12 @@
 		max-width: 68ch;
 	}
 
-	.command-controls {
-		display: flex;
-		align-items: flex-end;
-		flex-wrap: wrap;
-		gap: 0.75rem;
-		flex: 0 1 auto;
-	}
-
 	.session-field {
 		display: flex;
 		flex-direction: column;
 		gap: 0.28rem;
-		min-width: 210px;
+		min-width: 240px;
+		flex: 0 1 280px;
 	}
 
 	.field-label {
@@ -455,72 +740,163 @@
 		color: var(--text-muted);
 	}
 
-	.command-buttons {
+	/* Session Switch Bar */
+	.switch-bar {
 		display: flex;
 		align-items: center;
+		justify-content: space-between;
 		flex-wrap: wrap;
-		gap: 0.5rem;
+		gap: 0.75rem;
+		padding-top: 0.85rem;
+		border-top: 1px solid var(--border-subtle);
 	}
 
-	.telemetry-strip {
+	.switch-cluster {
+		display: inline-flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.55rem;
+		padding: 0.35rem 0.5rem;
+		border-radius: var(--radius-md);
+		background: var(--bg-subpanel);
+		border: 1px solid var(--border-dim);
+	}
+
+	.session-opt {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		padding: 0.42rem 0.78rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--text-muted);
+		font-size: 0.74rem;
+		font-weight: 700;
+		letter-spacing: 0.05em;
+		cursor: pointer;
+		transition: all 140ms ease;
+	}
+
+	.session-opt:hover {
+		color: var(--text-primary);
+		background: var(--bg-hover);
+	}
+
+	.session-opt-active {
+		color: #ffffff;
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+		border-color: rgba(56, 189, 248, 0.8);
+		box-shadow: var(--shadow-glow);
+	}
+
+	.cyber-switch {
+		position: relative;
+		width: 52px;
+		height: 28px;
+		padding: 3px;
+		border-radius: 999px;
+		border: 1px solid var(--border-mid);
+		background: var(--bg-input);
+		cursor: pointer;
+		transition: border-color 150ms ease, box-shadow 150ms ease;
+		flex-shrink: 0;
+	}
+
+	.cyber-switch:hover {
+		border-color: var(--cyber-cyan);
+		box-shadow: var(--shadow-glow);
+	}
+
+	.switch-thumb {
+		display: block;
+		width: 20px;
+		height: 20px;
+		border-radius: 999px;
+		background: linear-gradient(135deg, #38bdf8, #2563eb);
+		box-shadow: 0 0 10px rgba(0, 229, 255, 0.5);
+		transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+		transform: translateX(0);
+	}
+
+	.cyber-switch.switch-editor .switch-thumb {
+		transform: translateX(24px);
+		background: linear-gradient(135deg, #00e5ff, #0284c7);
+	}
+
+	.session-status-badges {
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
 		gap: 0.45rem;
-		padding-top: 0.75rem;
-		border-top: 1px solid var(--border-subtle);
 	}
 
-	.notice-bar {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 0.65rem;
-		padding: 0.68rem 1rem;
-		border-color: var(--notice-border);
-		background: var(--notice-bg);
-	}
-
-	.notice-tag {
-		font-size: 0.75rem;
-		font-weight: 700;
-		color: var(--status-warn);
-	}
-
-	.notice-text {
-		flex: 1;
-		font-size: 0.84rem;
-		color: var(--notice-text);
-	}
-
-	.btn-dismiss {
-		padding: 0.25rem 0.6rem;
-		font-size: 0.7rem;
-	}
-
-	.workspace-grid {
+	/* Main Workspace Grid: Active Input Left, Analyzer + Submit Right */
+	.session-workspace {
 		display: grid;
-		grid-template-columns: minmax(330px, 400px) minmax(0, 1fr);
+		grid-template-columns: minmax(0, 1fr) minmax(320px, 390px);
 		gap: 1.05rem;
 		align-items: start;
 	}
 
-	.left-rail {
-		display: flex;
-		flex-direction: column;
-		gap: 1.05rem;
+	.primary-pane,
+	.inspector-rail {
 		min-width: 0;
 	}
 
-	.editor-column {
-		min-width: 0;
-	}
-
-	.telemetry-body {
+	.analyzer-body {
 		padding: 0.95rem 1rem;
 		display: flex;
 		flex-direction: column;
 		gap: 0.85rem;
+	}
+
+	.session-source-banner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		padding: 0.5rem 0.7rem;
+		border-radius: var(--radius-sm);
+		background: var(--badge-cyan-bg);
+		border: 1px solid var(--badge-cyan-border);
+		font-size: 0.69rem;
+		color: var(--badge-cyan-text);
+	}
+
+	.off-pill {
+		color: var(--text-muted);
+		font-weight: 600;
+	}
+
+	.inspect-banner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		padding: 0.45rem 0.68rem;
+		border-radius: var(--radius-sm);
+		background: var(--badge-bg);
+		border: 1px solid var(--badge-border);
+		font-size: 0.7rem;
+		color: var(--badge-text);
+	}
+
+	.inspect-banner span {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.link-reset {
+		background: transparent;
+		border: none;
+		color: var(--cyber-cyan);
+		font-size: 0.68rem;
+		font-weight: 700;
+		text-decoration: underline;
+		cursor: pointer;
+		flex-shrink: 0;
 	}
 
 	.stat-grid {
@@ -546,9 +922,10 @@
 	}
 
 	.stat-val {
-		font-size: 0.98rem;
+		font-size: 0.94rem;
 		font-weight: 700;
 		color: var(--cyber-cyan);
+		word-break: break-word;
 	}
 
 	.digest-box {
@@ -595,6 +972,72 @@
 		color: var(--text-secondary);
 	}
 
+	/* Per-Session Submit Box */
+	.submit-box {
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+		padding-top: 0.75rem;
+		border-top: 1px solid var(--border-subtle);
+	}
+
+	.submit-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		font-size: 0.68rem;
+		letter-spacing: 0.06em;
+		color: var(--text-muted);
+	}
+
+	.submit-btn {
+		width: 100%;
+		padding: 0.66rem 1rem;
+		font-size: 0.8rem;
+	}
+
+	.reset-btn {
+		width: 100%;
+		padding: 0.48rem 0.85rem;
+		font-size: 0.74rem;
+	}
+
+	.receipt-card {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		padding: 0.68rem 0.78rem;
+		border-radius: var(--radius-sm);
+		background: var(--badge-cyan-bg);
+		border: 1px solid var(--cyber-cyan);
+		font-size: 0.7rem;
+		color: var(--text-primary);
+	}
+
+	.receipt-title {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		font-weight: 700;
+		color: var(--cyber-cyan);
+	}
+
+	.receipt-time {
+		margin-left: auto;
+		color: var(--text-muted);
+		font-weight: 500;
+	}
+
+	.receipt-line {
+		color: var(--text-secondary);
+		word-break: break-word;
+	}
+
+	.receipt-hash {
+		color: var(--text-muted);
+		word-break: break-all;
+	}
+
 	.btn-clear-log {
 		padding: 0.26rem 0.6rem;
 		font-size: 0.68rem;
@@ -634,8 +1077,12 @@
 		color: var(--cyber-blue);
 	}
 
-	.log-level.lvl-stage {
+	.log-level.lvl-session {
 		color: var(--cyber-cyan);
+	}
+
+	.log-level.lvl-submit {
+		color: var(--status-ok);
 	}
 
 	.log-level.lvl-warn {
@@ -647,33 +1094,26 @@
 		word-break: break-word;
 	}
 
-	@media (max-width: 1180px) {
-		.workspace-grid {
+	@media (max-width: 1120px) {
+		.session-workspace {
 			grid-template-columns: 1fr;
-		}
-		.left-rail {
-			display: grid;
-			grid-template-columns: repeat(2, minmax(0, 1fr));
-			align-items: start;
 		}
 	}
 
-	@media (max-width: 760px) {
-		.left-rail {
-			grid-template-columns: 1fr;
-		}
-		.command-controls {
-			width: 100%;
-		}
+	@media (max-width: 720px) {
 		.session-field {
 			flex: 1 1 100%;
 			min-width: 0;
 		}
-		.command-buttons {
+		.switch-cluster {
 			width: 100%;
+			justify-content: space-between;
 		}
-		.command-buttons .cyber-btn {
+		.session-opt {
 			flex: 1 1 auto;
+			justify-content: center;
+			padding: 0.4rem 0.45rem;
+			font-size: 0.69rem;
 		}
 	}
 
@@ -681,7 +1121,7 @@
 		.command-banner {
 			padding: 0.9rem;
 		}
-		.telemetry-body {
+		.analyzer-body {
 			padding: 0.85rem;
 		}
 		.log-stream {
@@ -693,6 +1133,9 @@
 	@media (max-width: 360px) {
 		.stat-grid {
 			grid-template-columns: 1fr;
+		}
+		.session-opt span {
+			font-size: 0.64rem;
 		}
 	}
 </style>
