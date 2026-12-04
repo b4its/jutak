@@ -11,6 +11,7 @@
 		detectContentFormat,
 		formatBytes,
 		formatContentByKind,
+		generateHashedFilename,
 		getSnippetsForFormat,
 		type EditorMode,
 		type FormatSelector
@@ -194,16 +195,16 @@
 		}
 	}
 
-	function handleDownload() {
-		const ext = formatInfo.ext || 'txt';
-		const downloadName = activeFilename ? `edited-${activeFilename}` : `jutak-payload.${ext}`;
+	async function handleDownload() {
+		const ext = formatInfo.ext === 'csv' ? 'csv' : 'json';
+		const downloadName = await generateHashedFilename(ext);
 		const blob = new Blob([value], { type: formatInfo.mime || 'text/plain;charset=utf-8' });
 		const url = URL.createObjectURL(blob);
 		const anchor = document.createElement('a');
 		anchor.href = url;
 		anchor.download = downloadName;
 		anchor.click();
-		URL.revokeObjectURL(url);
+		setTimeout(() => URL.revokeObjectURL(url), 1000);
 		const msg = `Downloaded "${downloadName}" (${formatBytes(byteCount)})`;
 		emitLog('EXPORT', msg);
 		notify('success', 'FILE EXPORTED', msg);

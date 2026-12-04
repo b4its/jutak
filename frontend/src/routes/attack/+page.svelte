@@ -149,7 +149,7 @@
 				notify(
 					'error',
 					'RUST ENGINE OFFLINE',
-					'Backend server is unreachable on /api/health (port 8080).'
+					'Backend server is unreachable on /api/health.'
 				);
 			}
 		}
@@ -395,7 +395,7 @@
 		if (liveHealth?.ok) return true;
 
 		const offlineMsg =
-			'Rust backend server (port 8080) is OFFLINE. Jalankan backend Rust (./backend/target/release/backend atau cargo run) lalu klik PING.';
+			'Rust backend server is OFFLINE. Start the backend service (make up or cargo run) then click PING.';
 		if (mode === 'editor') {
 			editorReceipt = null;
 			editorErrorMsg = offlineMsg;
@@ -404,11 +404,11 @@
 			uploadProgress = null;
 			uploadErrorMsg = offlineMsg;
 		}
-		appendLog('WARN', 'Upload aborted: Rust backend engine on port 8080 is OFFLINE');
+		appendLog('WARN', 'Upload aborted: Rust backend engine is OFFLINE');
 		notify(
 			'error',
 			'RUST ENGINE OFFLINE',
-			'Cannot upload: Rust backend on port 8080 is unreachable.',
+			'Cannot upload: Rust backend is unreachable.',
 			6000
 		);
 		return false;
@@ -500,6 +500,7 @@
 			throughputMbS: 0,
 			targetDir: '',
 			typeDirs: [],
+			savedPaths: [],
 			errors: []
 		};
 
@@ -520,7 +521,7 @@
 			uploadProgress = result;
 
 			if (result.uploadedFiles === 0 && result.failedFiles > 0) {
-				const reason = result.errors[0] ?? 'Rust backend server is unreachable on port 8080';
+				const reason = result.errors[0] ?? 'Rust backend server is unreachable';
 				uploaderReceipt = null;
 				uploadErrorMsg = `${result.failedFiles} file(s) failed: ${reason}`;
 				appendLog('WARN', `Rust upload failed: 0/${result.totalFiles} saved (${reason})`);
@@ -531,10 +532,17 @@
 					6500
 				);
 			} else {
-				const manifestSeed = `${result.uploadedFiles}:${result.uploadedBytes}:${result.typeDirs.join(',')}`;
+				const manifestSeed = `${result.uploadedFiles}:${result.uploadedBytes}:${result.typeDirs.join(',')}:${result.savedPaths.join(',')}`;
 				const digest = await computeSha256(manifestSeed);
 				const destFolders = formatMediaTypeFolders(result.typeDirs);
-				const summary = `${result.uploadedFiles}/${result.totalFiles} saved (${formatBytes(result.uploadedBytes)}) · ${result.throughputMbS} MB/s -> ${destFolders}`;
+				const sampleNames =
+					result.savedPaths.length > 0
+						? ` · ${result.savedPaths
+								.slice(0, 2)
+								.map((p) => `media/${p}`)
+								.join(', ')}${result.uploadedFiles > 2 ? ` (+${result.uploadedFiles - 2} hashed)` : ''}`
+						: '';
+				const summary = `${result.uploadedFiles}/${result.totalFiles} saved (${formatBytes(result.uploadedBytes)}) · ${result.throughputMbS} MB/s -> ${destFolders}${sampleNames}`;
 
 				uploaderReceipt = {
 					id: `up-${Date.now()}`,
@@ -552,7 +560,7 @@
 					notify(
 						'warning',
 						'UPLOAD PARTIAL',
-						`Saved ${result.uploadedFiles}/${result.totalFiles} file(s) (${destFolders}), ${result.failedFiles} failed.`,
+						`Saved ${result.uploadedFiles}/${result.totalFiles} hashed file(s) -> ${destFolders}, ${result.failedFiles} failed.`,
 						5500
 					);
 				} else {
@@ -560,7 +568,7 @@
 					notify(
 						'success',
 						'UPLOAD TO MEDIA COMPLETE',
-						`Saved ${result.uploadedFiles} file(s) (${formatBytes(result.uploadedBytes)}) -> ${destFolders} at ${result.throughputMbS} MB/s.`,
+						`Saved ${result.uploadedFiles} file(s) with hashed names (${formatBytes(result.uploadedBytes)}) -> ${destFolders}${sampleNames} at ${result.throughputMbS} MB/s.`,
 						5200
 					);
 				}
@@ -575,7 +583,7 @@
 				notify('warning', 'UPLOAD CANCELLED', 'Multipart upload stopped by user.');
 			} else {
 				const msg = err instanceof Error ? err.message : 'Unable to reach Rust /api/upload';
-				uploadErrorMsg = `Rust upload error: ${msg}. Ensure backend server is running on port 8080.`;
+				uploadErrorMsg = `Rust upload error: ${msg}. Ensure backend service is running.`;
 				appendLog('WARN', `Rust upload error: ${msg}`);
 				notify('error', 'UPLOAD FAILED', uploadErrorMsg, 6000);
 			}
@@ -660,13 +668,13 @@
 		</div>
 
 		<div class="session-field">
-			<label for="session-tag" class="field-label">Target / Filename Tag</label>
+			<label for="session-tag" class="field-label">Session Tag</label>
 			<input
 				id="session-tag"
 				type="text"
 				class="cyber-input tag-input mono"
 				bind:value={targetLabel}
-				placeholder="e.g. dataset-01"
+				placeholder="e.g. session-alpha-01"
 			/>
 		</div>
 	</section>
@@ -770,7 +778,7 @@
 							<div class="digest-head">
 								<span class="digest-label">Destination Path</span>
 								<span class="digest-dest mono">
-									media/{editorFormatInfo.ext}/{(targetLabel.trim() || 'session-alpha-01').replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/\.(csv|json)$/i, '')}.{editorFormatInfo.ext}
+									media/{editorFormatInfo.ext}/&lt;sha256(ts:{editorFormatInfo.ext})&gt;.{editorFormatInfo.ext}
 								</span>
 							</div>
 							<div class="digest-hash mono" title={editorSha256}>SHA-256: {editorSha256}</div>
@@ -916,7 +924,7 @@
 							<div class="digest-box">
 								<div class="digest-head">
 									<span class="digest-label">Target Directories</span>
-									<span class="digest-dest mono">media/csv/ · media/json/</span>
+									<span class="digest-dest mono">media/csv/&lt;sha256(ts:csv)&gt;.csv · media/json/&lt;sha256(ts:json)&gt;.json</span>
 								</div>
 								<div class="digest-hash mono" title={uploaderManifestSha256}>
 									Manifest: {uploaderManifestSha256}
