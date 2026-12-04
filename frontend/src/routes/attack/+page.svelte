@@ -64,6 +64,7 @@
 	let uploaderManifestSha256 = $state('no-files-queued');
 	let uploaderReceipt: SessionSubmissionReceipt | null = $state(null);
 	let rustHealth: RustHealthStatus | null = $state(null);
+	let showLogs = $state(true);
 	let isUploadingToRust = $state(false);
 	let uploadProgress: ParallelUploadProgress | null = $state(null);
 	let uploadErrorMsg: string | null = $state(null);
@@ -606,86 +607,67 @@
 </svelte:head>
 
 <div class="attack-page">
-	<!-- Top Command Header + Dual-Session Switch Bar -->
-	<section class="cyber-panel command-banner" aria-label="Attack route command and session switcher">
-		<div class="command-top">
-			<div class="prompt-block">
-				<div class="cli-line mono">
-					<span class="cli-user">root@jutak</span><span class="cli-sep">:</span><span class="cli-route">~/routes/attack</span><span class="cli-dollar">$</span>
-					<span class="cli-cmd">
-						{#if activeSession === 'editor'}
-							attack-console --session=text-editor --uploader=off
-						{:else}
-							attack-console --session=file-uploader --text-editor=off
-						{/if}
-					</span>
-					<span class="terminal-cursor" aria-hidden="true"></span>
+	<!-- Compact Studio Control Header + Session Switcher -->
+	<section class="cyber-panel studio-bar" aria-label="Attack data console and session switcher">
+		<div class="studio-title-group">
+			<div class="studio-title-row">
+				<h1 class="page-title display-font">Attack Data Console</h1>
+				<div class="format-pair">
+					<span class="cyber-badge cyber-badge-csv">CSV</span>
+					<span class="cyber-badge cyber-badge-json">JSON</span>
 				</div>
-				<h1 class="page-title">Attack Data Console</h1>
-				<p class="page-subtitle">
-					Switch between <strong>Text Editor</strong> and <strong>File Uploader</strong> sessions. Strictly accepts <strong>CSV (.csv)</strong> and <strong>JSON (.json)</strong> datasets saved into <code>media/csv</code> &amp; <code>media/json</code>.
-				</p>
 			</div>
-
-			<div class="session-field">
-				<label for="session-tag" class="field-label mono">SESSION / TARGET TAG</label>
-				<input
-					id="session-tag"
-					type="text"
-					class="cyber-input"
-					bind:value={targetLabel}
-					placeholder="e.g. target-node-01"
-				/>
-			</div>
+			<p class="page-subtitle">
+				Create or upload datasets stored into <code>media/csv/</code> &amp; <code>media/json/</code>.
+			</p>
 		</div>
 
-		<!-- Dedicated Switch Button Bar separating Text Editor & File Uploader -->
-		<div class="switch-bar">
-			<div class="switch-cluster" role="group" aria-label="Attack input session switch">
-				<button
-					type="button"
-					class="session-opt mono"
-					class:session-opt-active={activeSession === 'uploader'}
-					aria-pressed={activeSession === 'uploader'}
-					onclick={() => setSession('uploader')}
-				>
-					<CyberIcon name="upload" size={14} />
-					<span>FILE UPLOADER</span>
-				</button>
+		<div class="switch-cluster" role="group" aria-label="Attack input session switch">
+			<button
+				type="button"
+				class="session-opt"
+				class:session-opt-active={activeSession === 'uploader'}
+				aria-pressed={activeSession === 'uploader'}
+				onclick={() => setSession('uploader')}
+			>
+				<CyberIcon name="upload" size={14} />
+				<span>File Uploader</span>
+			</button>
 
-				<button
-					type="button"
-					role="switch"
-					aria-checked={activeSession === 'editor'}
-					aria-label="Toggle between File Uploader and Text Editor session"
-					class="cyber-switch"
-					class:switch-editor={activeSession === 'editor'}
-					onclick={toggleSessionSwitch}
-					title="Switch active session"
-				>
-					<span class="switch-thumb"></span>
-				</button>
+			<button
+				type="button"
+				role="switch"
+				aria-checked={activeSession === 'editor'}
+				aria-label="Toggle between File Uploader and Text Editor session"
+				class="cyber-switch"
+				class:switch-editor={activeSession === 'editor'}
+				onclick={toggleSessionSwitch}
+				title="Switch active session"
+			>
+				<span class="switch-thumb"></span>
+			</button>
 
-				<button
-					type="button"
-					class="session-opt mono"
-					class:session-opt-active={activeSession === 'editor'}
-					aria-pressed={activeSession === 'editor'}
-					onclick={() => setSession('editor')}
-				>
-					<CyberIcon name="code" size={14} />
-					<span>TEXT EDITOR</span>
-				</button>
-			</div>
+			<button
+				type="button"
+				class="session-opt"
+				class:session-opt-active={activeSession === 'editor'}
+				aria-pressed={activeSession === 'editor'}
+				onclick={() => setSession('editor')}
+			>
+				<CyberIcon name="code" size={14} />
+				<span>Text Editor</span>
+			</button>
+		</div>
 
-			<div class="session-status-badges mono">
-				<span class="cyber-badge" class:cyber-badge-cyan={activeSession === 'editor'}>
-					TEXT EDITOR: {activeSession === 'editor' ? 'ON' : 'OFF'}
-				</span>
-				<span class="cyber-badge" class:cyber-badge-cyan={activeSession === 'uploader'}>
-					FILE UPLOADER: {activeSession === 'uploader' ? 'ON' : 'OFF'}
-				</span>
-			</div>
+		<div class="session-field">
+			<label for="session-tag" class="field-label">Target / Filename Tag</label>
+			<input
+				id="session-tag"
+				type="text"
+				class="cyber-input tag-input mono"
+				bind:value={targetLabel}
+				placeholder="e.g. dataset-01"
+			/>
 		</div>
 	</section>
 
@@ -722,67 +704,81 @@
 
 		<!-- Session-Scoped Analyzer & Dedicated Per-Session Submit Panel -->
 		<aside class="inspector-rail" aria-label="Active session analyzer and submit controls">
+			{#snippet engineBadge()}
+				<div class="engine-pill-row">
+					<span
+						class="engine-pill mono"
+						class:engine-on={Boolean(rustHealth?.ok)}
+						class:engine-off={!rustHealth?.ok}
+					>
+						<span class="engine-dot" aria-hidden="true"></span>
+						<span>
+							{rustHealth?.ok ? `Rust · ${rustHealth.max_concurrent_io} IO` : 'Engine Offline'}
+						</span>
+					</span>
+					<button
+						type="button"
+						class="ping-btn"
+						onclick={() => refreshRustHealth(true)}
+						title={rustHealth?.media_dir || 'Check Rust backend /api/health'}
+						aria-label="Ping Rust engine"
+					>
+						<CyberIcon name="refresh" size={13} />
+						<span>Ping</span>
+					</button>
+				</div>
+			{/snippet}
+
 			{#if activeSession === 'editor'}
-				<!-- SESSION A: TEXT EDITOR ANALYZER & SUBMIT -->
+				<!-- SESSION A: TEXT EDITOR INSPECTOR & SUBMIT -->
 				<section class="cyber-panel analyzer-panel" aria-labelledby="editor-analyzer-heading">
 					<header class="cyber-panel-header">
 						<div class="terminal-label" id="editor-analyzer-heading">
-							<CyberIcon name="shield" size={15} />
-							<span>ANALYZER // TEXT_EDITOR</span>
+							<CyberIcon name="shield" size={16} />
+							<span>Editor Inspector</span>
 						</div>
-						<span class="cyber-badge cyber-badge-cyan">{editorFormatInfo.label}</span>
+						{@render engineBadge()}
 					</header>
 
 					<div class="analyzer-body">
-						<div class="session-source-banner mono">
-							<span>MODE: <strong>TEXT EDITOR ACTIVE</strong></span>
-							<span class="off-pill">UPLOADER: OFF</span>
-						</div>
-
-						<div class="rust-status-bar mono">
-							<span>
-								RUST ENGINE:
-								<strong class:rust-on={Boolean(rustHealth?.ok)} class:rust-off={!rustHealth?.ok}>
-									{rustHealth?.ok ? `ONLINE (${rustHealth.max_concurrent_io} IO)` : 'OFFLINE'}
-								</strong>
-							</span>
-							<button
-								type="button"
-								class="link-reset mono"
-								onclick={() => refreshRustHealth(true)}
-								title={rustHealth?.media_dir || 'Check Rust backend /api/health'}
-							>
-								PING
-							</button>
-						</div>
-
 						<div class="stat-grid">
 							<div class="stat-tile">
-								<span class="stat-label mono">FORMAT STATUS</span>
-								<span class="stat-val mono">{editorDataAnalysis.formatLabel}</span>
+								<span class="stat-label">Format Status</span>
+								<span
+									class="stat-val display-font"
+									class:stat-ok={editorDataAnalysis.valid}
+									class:stat-err={!editorDataAnalysis.valid}
+								>
+									{editorDataAnalysis.formatLabel}
+								</span>
 							</div>
 							<div class="stat-tile">
-								<span class="stat-label mono">RECORDS / ROWS</span>
-								<span class="stat-val mono">{editorDataAnalysis.recordCount}</span>
+								<span class="stat-label">Records / Rows</span>
+								<span class="stat-val display-font">{editorDataAnalysis.recordCount}</span>
 							</div>
 							<div class="stat-tile">
-								<span class="stat-label mono">FIELDS / COLS</span>
-								<span class="stat-val mono">{editorDataAnalysis.fieldCount}</span>
+								<span class="stat-label">Fields / Cols</span>
+								<span class="stat-val display-font">{editorDataAnalysis.fieldCount}</span>
 							</div>
 							<div class="stat-tile">
-								<span class="stat-label mono">BUFFER SIZE</span>
-								<span class="stat-val mono">{formatBytes(editorByteSize)} ({editorLineCount}L)</span>
+								<span class="stat-label">Payload Size</span>
+								<span class="stat-val display-font">{formatBytes(editorByteSize)}</span>
 							</div>
 						</div>
 
 						<div class="digest-box">
-							<span class="digest-label mono">TEXT EDITOR SHA-256 DIGEST</span>
-							<code class="digest-value mono" title={editorSha256}>{editorSha256}</code>
+							<div class="digest-head">
+								<span class="digest-label">Destination Path</span>
+								<span class="digest-dest mono">
+									media/{editorFormatInfo.ext}/{(targetLabel.trim() || 'session-alpha-01').replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/\.(csv|json)$/i, '')}.{editorFormatInfo.ext}
+								</span>
+							</div>
+							<div class="digest-hash mono" title={editorSha256}>SHA-256: {editorSha256}</div>
 						</div>
 
 						{#if editorDataAnalysis.fields.length > 0}
 							<div class="tag-cloud">
-								<span class="digest-label mono">DETECTED FIELDS / HEADERS</span>
+								<span class="digest-label">Detected Fields</span>
 								<div class="tag-list">
 									{#each editorDataAnalysis.fields as field (field)}
 										<span class="tag-pill mono">{field}</span>
@@ -791,12 +787,7 @@
 							</div>
 						{/if}
 
-						<!-- Dedicated Submit Section for Text Editor ONLY -->
 						<div class="submit-box">
-							<div class="submit-head mono">
-								<span>TEXT EDITOR SUBMIT</span>
-								<span>{editorContent.trim() ? 'READY' : 'EMPTY'}</span>
-							</div>
 							<button
 								id="submit-text-editor"
 								type="button"
@@ -805,118 +796,94 @@
 								onclick={handleSubmitTextEditor}
 							>
 								<CyberIcon name="send" size={15} />
-								<span>{isSubmittingEditor ? 'UPLOADING TO MEDIA...' : 'SUBMIT TEXT EDITOR'}</span>
+								<span>
+									{isSubmittingEditor
+										? 'Saving to media/...'
+										: `Save ${editorFormatInfo.ext.toUpperCase()} -> media/${editorFormatInfo.ext}/`}
+								</span>
 							</button>
 							<button
 								type="button"
-								class="cyber-btn cyber-btn-danger reset-btn"
+								class="cyber-btn cyber-btn-ghost reset-btn"
 								disabled={(!editorContent && !editorReceipt && !editorErrorMsg) || isSubmittingEditor}
 								onclick={handleResetEditorSession}
 							>
 								<CyberIcon name="trash" size={14} />
-								<span>RESET TEXT EDITOR</span>
+								<span>Reset Buffer</span>
 							</button>
 						</div>
 
 						{#if editorErrorMsg}
-							<div class="error-card mono" role="alert">
+							<div class="error-card" role="alert">
 								{editorErrorMsg}
 							</div>
 						{/if}
 
 						{#if editorReceipt}
-							<div class="receipt-card mono" role="status">
+							<div class="receipt-card" role="status">
 								<div class="receipt-title">
 									<CyberIcon name="check" size={14} />
-									<span>TEXT EDITOR SUBMITTED</span>
-									<span class="receipt-time">{editorReceipt.submittedAt}</span>
+									<span>Saved to Media</span>
+									<span class="receipt-time mono">{editorReceipt.submittedAt}</span>
 								</div>
-								<div class="receipt-line">TARGET: {editorReceipt.target}</div>
-								<div class="receipt-line">{editorReceipt.summary}</div>
-								<div class="receipt-hash">SHA256: {editorReceipt.digest.slice(0, 24)}...</div>
+								<div class="receipt-line mono">{editorReceipt.summary}</div>
+								<div class="receipt-hash mono">SHA-256: {editorReceipt.digest.slice(0, 24)}...</div>
 							</div>
 						{/if}
 					</div>
 				</section>
 			{:else}
-				<!-- SESSION B: FILE UPLOADER ANALYZER & SUBMIT -->
+				<!-- SESSION B: FILE UPLOADER INSPECTOR & SUBMIT -->
 				<section class="cyber-panel analyzer-panel" aria-labelledby="uploader-analyzer-heading">
 					<header class="cyber-panel-header">
 						<div class="terminal-label" id="uploader-analyzer-heading">
-							<CyberIcon name="shield" size={15} />
-							<span>ANALYZER // FILE_UPLOADER</span>
+							<CyberIcon name="shield" size={16} />
+							<span>Uploader Inspector</span>
 						</div>
-						<span class="cyber-badge cyber-badge-cyan">
-							{inspectedFile
-								? inspectedFile.extension
-								: `${uploaderStats.fileCount} ${uploaderStats.fileCount === 1 ? 'FILE' : 'FILES'}`}
-						</span>
+						{@render engineBadge()}
 					</header>
 
 					<div class="analyzer-body">
-						<div class="session-source-banner mono">
-							<span>MODE: <strong>FILE UPLOADER ACTIVE</strong></span>
-							<span class="off-pill">EDITOR: OFF</span>
-						</div>
-
-						<div class="rust-status-bar mono">
-							<span>
-								RUST ENGINE:
-								<strong class:rust-on={Boolean(rustHealth?.ok)} class:rust-off={!rustHealth?.ok}>
-									{rustHealth?.ok ? `ONLINE (${rustHealth.max_concurrent_io} IO)` : 'OFFLINE'}
-								</strong>
-							</span>
-							<button
-								type="button"
-								class="link-reset mono"
-								onclick={() => refreshRustHealth(true)}
-								title={rustHealth?.media_dir || 'Check Rust backend /api/health'}
-							>
-								PING
-							</button>
-						</div>
-
 						{#if inspectedFile}
-							<div class="inspect-banner mono">
-								<span>INSPECTING: {inspectedFile.name}</span>
+							<div class="inspect-banner">
+								<span class="mono">{inspectedFile.name}</span>
 								<button
 									type="button"
-									class="link-reset mono"
+									class="link-reset"
 									onclick={() => (selectedFileId = null)}
 								>
-									SHOW ALL
+									Show Summary
 								</button>
 							</div>
 
 							<div class="stat-grid">
 								<div class="stat-tile">
-									<span class="stat-label mono">FILE FORMAT</span>
-									<span class="stat-val mono">{inspectedFile.analysis.formatLabel}</span>
+									<span class="stat-label">Format</span>
+									<span class="stat-val display-font">{inspectedFile.analysis.formatLabel}</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">FILE SIZE</span>
-									<span class="stat-val mono">{formatBytes(inspectedFile.size)}</span>
+									<span class="stat-label">Size</span>
+									<span class="stat-val display-font">{formatBytes(inspectedFile.size)}</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">RECORDS / ROWS</span>
-									<span class="stat-val mono">{inspectedFile.analysis.recordCount}</span>
+									<span class="stat-label">Records / Rows</span>
+									<span class="stat-val display-font">{inspectedFile.analysis.recordCount}</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">FIELDS / COLS</span>
-									<span class="stat-val mono">{inspectedFile.analysis.fieldCount}</span>
+									<span class="stat-label">Fields / Cols</span>
+									<span class="stat-val display-font">{inspectedFile.analysis.fieldCount}</span>
 								</div>
 							</div>
 
 							<div class="digest-box">
-								<span class="digest-label mono">FILE SHA-256 DIGEST</span>
-								<code class="digest-value mono" title={inspectedFile.sha256}>
-									{inspectedFile.sha256 || 'unavailable'}
-								</code>
+								<div class="digest-hash mono" title={inspectedFile.sha256}>
+									SHA-256: {inspectedFile.sha256 || 'unavailable'}
+								</div>
 							</div>
 
 							{#if inspectedFile.analysis.fields.length > 0}
 								<div class="tag-cloud">
-									<span class="digest-label mono">DETECTED FIELDS / HEADERS</span>
+									<span class="digest-label">Detected Fields</span>
 									<div class="tag-list">
 										{#each inspectedFile.analysis.fields as field (field)}
 											<span class="tag-pill mono">{field}</span>
@@ -927,46 +894,38 @@
 						{:else}
 							<div class="stat-grid">
 								<div class="stat-tile">
-									<span class="stat-label mono">TOTAL FILES</span>
-									<span class="stat-val mono">{uploaderStats.fileCount}</span>
+									<span class="stat-label">Queued Files</span>
+									<span class="stat-val display-font">{uploaderStats.fileCount}</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">TOTAL PAYLOAD</span>
-									<span class="stat-val mono">{formatBytes(uploaderStats.totalBytes)}</span>
+									<span class="stat-label">Total Size</span>
+									<span class="stat-val display-font">{formatBytes(uploaderStats.totalBytes)}</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">JSON / CSV FILES</span>
-									<span class="stat-val mono">
+									<span class="stat-label">JSON / CSV</span>
+									<span class="stat-val display-font">
 										{uploaderStats.jsonFileCount} / {uploaderStats.csvFileCount}
 									</span>
 								</div>
 								<div class="stat-tile">
-									<span class="stat-label mono">PARSED RECORDS</span>
-									<span class="stat-val mono">{uploaderStats.totalRecords}</span>
+									<span class="stat-label">Parsed Records</span>
+									<span class="stat-val display-font">{uploaderStats.totalRecords}</span>
 								</div>
 							</div>
 
 							<div class="digest-box">
-								<span class="digest-label mono">UPLOADER MANIFEST SHA-256</span>
-								<code class="digest-value mono" title={uploaderManifestSha256}>
-									{uploaderManifestSha256}
-								</code>
-							</div>
-
-							{#if uploaderStats.extensions.length > 0}
-								<div class="tag-cloud">
-									<span class="digest-label mono">ALLOWED QUEUED TYPES</span>
-									<div class="tag-list">
-										{#each uploaderStats.extensions as ext (ext)}
-											<span class="tag-pill mono">.{ext.toLowerCase()}</span>
-										{/each}
-									</div>
+								<div class="digest-head">
+									<span class="digest-label">Target Directories</span>
+									<span class="digest-dest mono">media/csv/ · media/json/</span>
 								</div>
-							{/if}
+								<div class="digest-hash mono" title={uploaderManifestSha256}>
+									Manifest: {uploaderManifestSha256}
+								</div>
+							</div>
 
 							{#if uploaderStats.uniqueFields.length > 0}
 								<div class="tag-cloud">
-									<span class="digest-label mono">FIELDS ACROSS FILES</span>
+									<span class="digest-label">Fields Across Datasets</span>
 									<div class="tag-list">
 										{#each uploaderStats.uniqueFields as field (field)}
 											<span class="tag-pill mono">{field}</span>
@@ -976,12 +935,7 @@
 							{/if}
 						{/if}
 
-						<!-- Dedicated Submit Section for File Uploader ONLY -->
 						<div class="submit-box">
-							<div class="submit-head mono">
-								<span>RUST MEDIA UPLOAD</span>
-								<span>{attachedFiles.length > 0 ? `${attachedFiles.length} READY` : 'NO FILES'}</span>
-							</div>
 							<button
 								id="submit-file-uploader"
 								type="button"
@@ -992,8 +946,10 @@
 								<CyberIcon name="upload" size={15} />
 								<span>
 									{isUploadingToRust
-										? `UPLOADING (${uploadProgress?.uploadedFiles ?? 0}/${attachedFiles.length})...`
-										: 'SUBMIT FILE UPLOADER'}
+										? `Uploading ${uploadProgress?.uploadedFiles ?? 0}/${attachedFiles.length}...`
+										: attachedFiles.length > 0
+											? `Upload ${attachedFiles.length} File(s) to media/`
+											: 'Upload Files to media/'}
 								</span>
 							</button>
 							{#if isUploadingToRust}
@@ -1002,17 +958,17 @@
 									class="cyber-btn cyber-btn-danger reset-btn"
 									onclick={handleCancelUpload}
 								>
-									<span>CANCEL UPLOAD</span>
+									<span>Cancel Upload</span>
 								</button>
 							{/if}
 							<button
 								type="button"
-								class="cyber-btn cyber-btn-danger reset-btn"
+								class="cyber-btn cyber-btn-ghost reset-btn"
 								disabled={(attachedFiles.length === 0 && !uploaderReceipt) || isUploadingToRust}
 								onclick={handleClearFiles}
 							>
 								<CyberIcon name="trash" size={14} />
-								<span>RESET FILE UPLOADER</span>
+								<span>Clear Queue</span>
 							</button>
 						</div>
 
@@ -1028,10 +984,10 @@
 							{@const hasPartialFail = uploadProgress.failedFiles > 0 && uploadProgress.uploadedFiles > 0}
 							<div class="upload-progress-box mono">
 								<div class="progress-meta">
-									<span>{uploadProgress.uploadedFiles} / {uploadProgress.totalFiles} FILES</span>
+									<span>{uploadProgress.uploadedFiles} / {uploadProgress.totalFiles} Files</span>
 									<span>
 										{#if uploadProgress.failedFiles > 0}
-											{savedPct}% · {uploadProgress.failedFiles} FAILED
+											{savedPct}% · {uploadProgress.failedFiles} failed
 										{:else}
 											{savedPct}% · {uploadProgress.throughputMbS} MB/s
 										{/if}
@@ -1049,21 +1005,20 @@
 						{/if}
 
 						{#if uploadErrorMsg}
-							<div class="error-card mono" role="alert">
+							<div class="error-card" role="alert">
 								{uploadErrorMsg}
 							</div>
 						{/if}
 
 						{#if uploaderReceipt}
-							<div class="receipt-card mono" role="status">
+							<div class="receipt-card" role="status">
 								<div class="receipt-title">
 									<CyberIcon name="check" size={14} />
-									<span>FILE UPLOADER SUBMITTED</span>
-									<span class="receipt-time">{uploaderReceipt.submittedAt}</span>
+									<span>Upload Complete</span>
+									<span class="receipt-time mono">{uploaderReceipt.submittedAt}</span>
 								</div>
-								<div class="receipt-line">TARGET: {uploaderReceipt.target}</div>
-								<div class="receipt-line">{uploaderReceipt.summary}</div>
-								<div class="receipt-hash">MANIFEST: {uploaderReceipt.digest.slice(0, 24)}...</div>
+								<div class="receipt-line mono">{uploaderReceipt.summary}</div>
+								<div class="receipt-hash mono">Manifest: {uploaderReceipt.digest.slice(0, 24)}...</div>
 							</div>
 						{/if}
 					</div>
@@ -1072,35 +1027,42 @@
 		</aside>
 	</div>
 
-	<!-- Terminal Event Log Stream -->
+	<!-- Collapsible Activity Log -->
 	<section class="cyber-panel log-panel" aria-labelledby="log-heading">
-		<header class="cyber-panel-header">
+		<header class="cyber-panel-header log-header">
 			<div class="terminal-label" id="log-heading">
 				<CyberIcon name="terminal" size={15} />
-				<span>03 // TERMINAL_EVENT_LOG</span>
+				<span>Activity Log ({logs.length})</span>
 			</div>
-			<button type="button" class="cyber-btn cyber-btn-ghost btn-clear-log" onclick={clearLogs}>
-				CLEAR LOG
-			</button>
+			<div class="log-actions">
+				<button type="button" class="cyber-btn cyber-btn-ghost btn-clear-log" onclick={() => (showLogs = !showLogs)}>
+					{showLogs ? 'Collapse' : 'Expand'}
+				</button>
+				<button type="button" class="cyber-btn cyber-btn-ghost btn-clear-log" onclick={clearLogs}>
+					Clear
+				</button>
+			</div>
 		</header>
 
-		<div class="log-stream mono" role="log" aria-live="polite">
-			{#each logs as entry (entry.id)}
-				<div class="log-line">
-					<span class="log-time">[{entry.time}]</span>
-					<span
-						class="log-level"
-						class:lvl-warn={entry.level === 'WARN'}
-						class:lvl-submit={entry.level === 'SUBMIT'}
-						class:lvl-session={entry.level === 'SESSION'}
-						class:lvl-file={entry.level === 'FILE'}
-					>
-						[{entry.level}]
-					</span>
-					<span class="log-msg">{entry.message}</span>
-				</div>
-			{/each}
-		</div>
+		{#if showLogs}
+			<div class="log-stream mono" role="log" aria-live="polite">
+				{#each logs as entry (entry.id)}
+					<div class="log-line">
+						<span class="log-time">[{entry.time}]</span>
+						<span
+							class="log-level"
+							class:lvl-warn={entry.level === 'WARN'}
+							class:lvl-submit={entry.level === 'SUBMIT'}
+							class:lvl-session={entry.level === 'SESSION'}
+							class:lvl-file={entry.level === 'FILE'}
+						>
+							{entry.level}
+						</span>
+						<span class="log-msg">{entry.message}</span>
+					</div>
+				{/each}
+			</div>
+		{/if}
 	</section>
 </div>
 
@@ -1108,107 +1070,67 @@
 	.attack-page {
 		display: flex;
 		flex-direction: column;
-		gap: 1.05rem;
-	}
-
-	.command-banner {
-		padding: 1.1rem 1.25rem;
-		display: flex;
-		flex-direction: column;
 		gap: 0.9rem;
-		background: var(--bg-panel-banner);
-		border-color: var(--border-mid);
 	}
 
-	.command-top {
-		display: flex;
-		align-items: flex-end;
-		justify-content: space-between;
-		flex-wrap: wrap;
-		gap: 1rem 1.5rem;
-	}
-
-	.prompt-block {
-		flex: 1 1 420px;
-		min-width: 0;
-	}
-
-	.cli-line {
-		font-size: 0.78rem;
-		margin-bottom: 0.35rem;
-		word-break: break-word;
-	}
-
-	.cli-user {
-		color: var(--cyber-cyan);
-		font-weight: 700;
-	}
-
-	.cli-sep {
-		color: var(--text-muted);
-	}
-
-	.cli-route {
-		color: var(--cyber-sky);
-		font-weight: 600;
-	}
-
-	.cli-dollar {
-		color: var(--cyber-cyan);
-		margin: 0 0.45rem 0 0.25rem;
-	}
-
-	.cli-cmd {
-		color: var(--text-secondary);
-	}
-
-	.page-title {
-		margin: 0 0 0.25rem;
-		font-size: clamp(1.38rem, 2.5vw, 1.92rem);
-		font-weight: 700;
-		letter-spacing: 0.03em;
-		text-transform: uppercase;
-		color: var(--text-heading);
-	}
-
-	.page-subtitle {
-		margin: 0;
-		font-size: 0.89rem;
-		color: var(--text-secondary);
-		max-width: 68ch;
-	}
-
-	.session-field {
-		display: flex;
-		flex-direction: column;
-		gap: 0.28rem;
-		min-width: 240px;
-		flex: 0 1 280px;
-	}
-
-	.field-label {
-		font-size: 0.66rem;
-		letter-spacing: 0.08em;
-		color: var(--text-muted);
-	}
-
-	/* Session Switch Bar */
-	.switch-bar {
+	.studio-bar {
+		padding: 0.8rem 1.05rem;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		flex-wrap: wrap;
-		gap: 0.75rem;
-		padding-top: 0.85rem;
-		border-top: 1px solid var(--border-subtle);
+		gap: 0.75rem 1.25rem;
+		background: var(--bg-panel-banner);
+	}
+
+	.studio-title-group {
+		display: flex;
+		flex-direction: column;
+		gap: 0.18rem;
+		min-width: 0;
+		flex: 1 1 250px;
+	}
+
+	.studio-title-row {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.55rem;
+	}
+
+	.format-pair {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+	}
+
+	.page-title {
+		margin: 0;
+		font-size: clamp(1.3rem, 2.2vw, 1.68rem);
+		font-weight: 700;
+		letter-spacing: 0.03em;
+		text-transform: uppercase;
+		color: var(--text-heading);
+		line-height: 1.1;
+	}
+
+	.page-subtitle {
+		margin: 0;
+		font-size: 0.82rem;
+		color: var(--text-secondary);
+	}
+
+	.page-subtitle code {
+		font-family: var(--font-mono);
+		font-size: 0.76rem;
+		color: var(--cyber-sky);
 	}
 
 	.switch-cluster {
 		display: inline-flex;
 		align-items: center;
-		flex-wrap: wrap;
-		gap: 0.55rem;
-		padding: 0.35rem 0.5rem;
+		gap: 0.45rem;
+		padding: 0.28rem 0.38rem;
 		border-radius: var(--radius-md);
 		background: var(--bg-subpanel);
 		border: 1px solid var(--border-dim);
@@ -1217,77 +1139,80 @@
 	.session-opt {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.4rem;
-		padding: 0.42rem 0.78rem;
+		gap: 0.38rem;
+		padding: 0.36rem 0.76rem;
 		border-radius: var(--radius-sm);
 		border: 1px solid transparent;
 		background: transparent;
-		color: var(--text-muted);
-		font-size: 0.74rem;
-		font-weight: 700;
-		letter-spacing: 0.05em;
+		color: var(--text-secondary);
+		font-family: var(--font-sans);
+		font-size: 0.78rem;
+		font-weight: 600;
 		cursor: pointer;
 		transition: all 140ms ease;
 	}
 
 	.session-opt:hover {
-		color: var(--text-primary);
+		color: var(--text-heading);
 		background: var(--bg-hover);
 	}
 
 	.session-opt-active {
 		color: #ffffff;
 		background: linear-gradient(135deg, #0284c7, #2563eb);
-		border-color: rgba(56, 189, 248, 0.8);
-		box-shadow: var(--shadow-glow);
+		box-shadow: 0 2px 10px rgba(37, 99, 235, 0.25);
 	}
 
 	.cyber-switch {
 		position: relative;
-		width: 52px;
-		height: 28px;
+		width: 44px;
+		height: 24px;
 		padding: 3px;
 		border-radius: 999px;
 		border: 1px solid var(--border-mid);
 		background: var(--bg-input);
 		cursor: pointer;
-		transition: border-color 150ms ease, box-shadow 150ms ease;
 		flex-shrink: 0;
-	}
-
-	.cyber-switch:hover {
-		border-color: var(--cyber-cyan);
-		box-shadow: var(--shadow-glow);
 	}
 
 	.switch-thumb {
 		display: block;
-		width: 20px;
-		height: 20px;
+		width: 16px;
+		height: 16px;
 		border-radius: 999px;
-		background: linear-gradient(135deg, #38bdf8, #2563eb);
-		box-shadow: 0 0 10px rgba(0, 229, 255, 0.5);
-		transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+		background: var(--cyber-sky);
+		transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
 		transform: translateX(0);
 	}
 
 	.cyber-switch.switch-editor .switch-thumb {
-		transform: translateX(24px);
-		background: linear-gradient(135deg, #00e5ff, #0284c7);
+		transform: translateX(20px);
 	}
 
-	.session-status-badges {
+	.session-field {
 		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 0.45rem;
+		flex-direction: column;
+		gap: 0.2rem;
+		min-width: 200px;
+		flex: 0 1 235px;
 	}
 
-	/* Main Workspace Grid: Active Input Left, Analyzer + Submit Right */
+	.field-label {
+		font-size: 0.7rem;
+		font-weight: 600;
+		color: var(--text-muted);
+	}
+
+	.tag-input {
+		padding: 0.38rem 0.68rem;
+		font-size: 0.8rem;
+	}
+
+	/* Main Workspace Grid */
 	.session-workspace {
 		display: grid;
-		grid-template-columns: minmax(0, 1fr) minmax(320px, 390px);
-		gap: 1.05rem;
+		grid-template-columns: minmax(0, 1fr) minmax(305px, 365px);
+		gap: 0.95rem;
 		align-items: start;
 	}
 
@@ -1296,53 +1221,71 @@
 		min-width: 0;
 		display: flex;
 		flex-direction: column;
-		gap: 1.05rem;
+		gap: 0.95rem;
 	}
 
 	.analyzer-body {
-		padding: 0.95rem 1rem;
+		padding: 0.9rem;
 		display: flex;
 		flex-direction: column;
-		gap: 0.85rem;
+		gap: 0.78rem;
 	}
 
-	.session-source-banner {
-		display: flex;
+	.engine-pill-row {
+		display: inline-flex;
 		align-items: center;
-		justify-content: space-between;
-		gap: 0.5rem;
-		padding: 0.5rem 0.7rem;
-		border-radius: var(--radius-sm);
-		background: var(--badge-cyan-bg);
-		border: 1px solid var(--badge-cyan-border);
-		font-size: 0.69rem;
-		color: var(--badge-cyan-text);
+		gap: 0.35rem;
 	}
 
-	.off-pill {
-		color: var(--text-muted);
+	.engine-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		padding: 0.18rem 0.55rem;
+		border-radius: 999px;
+		font-size: 0.67rem;
 		font-weight: 600;
-	}
-
-	.rust-status-bar {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.5rem;
-		padding: 0.45rem 0.68rem;
-		border-radius: var(--radius-sm);
-		background: var(--bg-subpanel);
 		border: 1px solid var(--border-dim);
-		font-size: 0.69rem;
+		background: var(--bg-subpanel);
+	}
+
+	.engine-pill.engine-on {
+		border-color: var(--csv-border);
+		background: var(--csv-bg);
+		color: var(--csv-accent);
+	}
+
+	.engine-pill.engine-off {
+		border-color: var(--btn-danger-border);
+		background: var(--btn-danger-bg);
+		color: var(--status-danger);
+	}
+
+	.engine-dot {
+		width: 6px;
+		height: 6px;
+		border-radius: 999px;
+		background: currentColor;
+	}
+
+	.ping-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.28rem;
+		padding: 0.2rem 0.5rem;
+		border-radius: 999px;
+		border: 1px solid var(--border-dim);
+		background: var(--btn-bg);
 		color: var(--text-secondary);
+		font-family: var(--font-sans);
+		font-size: 0.7rem;
+		font-weight: 600;
+		cursor: pointer;
 	}
 
-	.rust-on {
-		color: var(--status-ok);
-	}
-
-	.rust-off {
-		color: var(--status-warn);
+	.ping-btn:hover {
+		border-color: var(--cyber-sky);
+		color: var(--text-heading);
 	}
 
 	.upload-progress-box {
@@ -1353,7 +1296,7 @@
 		border-radius: var(--radius-sm);
 		background: var(--bg-subpanel);
 		border: 1px solid var(--border-mid);
-		font-size: 0.68rem;
+		font-size: 0.69rem;
 		color: var(--text-secondary);
 	}
 
@@ -1368,14 +1311,13 @@
 		width: 100%;
 		height: 7px;
 		border-radius: 999px;
-		background: var(--bg-input);
+		background: var(--border-subtle);
 		overflow: hidden;
-		border: 1px solid var(--border-subtle);
 	}
 
 	.progress-fill {
 		height: 100%;
-		background: linear-gradient(90deg, #0284c7, #00e5ff);
+		background: linear-gradient(90deg, #0284c7, #2563eb);
 		transition: width 120ms ease;
 	}
 
@@ -1384,16 +1326,17 @@
 	}
 
 	.progress-fill.progress-fill-error {
-		background: linear-gradient(90deg, #b91c1c, #ef4444);
+		background: linear-gradient(90deg, #dc2626, #ef4444);
 	}
 
 	.error-card {
-		padding: 0.58rem 0.72rem;
+		padding: 0.62rem 0.76rem;
 		border-radius: var(--radius-sm);
 		background: var(--btn-danger-bg);
 		border: 1px solid var(--btn-danger-border);
-		color: var(--btn-danger-text);
-		font-size: 0.7rem;
+		color: var(--status-danger);
+		font-size: 0.78rem;
+		font-weight: 500;
 		word-break: break-word;
 	}
 
@@ -1404,10 +1347,10 @@
 		gap: 0.5rem;
 		padding: 0.45rem 0.68rem;
 		border-radius: var(--radius-sm);
-		background: var(--badge-bg);
-		border: 1px solid var(--badge-border);
-		font-size: 0.7rem;
-		color: var(--badge-text);
+		background: var(--json-bg);
+		border: 1px solid var(--json-border);
+		font-size: 0.74rem;
+		color: var(--json-accent);
 	}
 
 	.inspect-banner span {
@@ -1419,9 +1362,9 @@
 	.link-reset {
 		background: transparent;
 		border: none;
-		color: var(--cyber-cyan);
-		font-size: 0.68rem;
-		font-weight: 700;
+		color: var(--cyber-sky);
+		font-size: 0.74rem;
+		font-weight: 600;
 		text-decoration: underline;
 		cursor: pointer;
 		flex-shrink: 0;
@@ -1430,53 +1373,76 @@
 	.stat-grid {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 0.55rem;
+		gap: 0.5rem;
 	}
 
 	.stat-tile {
 		display: flex;
 		flex-direction: column;
-		gap: 0.18rem;
-		padding: 0.6rem 0.72rem;
+		gap: 0.12rem;
+		padding: 0.58rem 0.72rem;
 		border-radius: var(--radius-sm);
 		background: var(--bg-subpanel);
 		border: 1px solid var(--border-dim);
 	}
 
 	.stat-label {
-		font-size: 0.64rem;
-		letter-spacing: 0.06em;
+		font-size: 0.71rem;
+		font-weight: 600;
 		color: var(--text-muted);
 	}
 
 	.stat-val {
-		font-size: 0.94rem;
-		font-weight: 700;
-		color: var(--cyber-cyan);
+		font-size: 1.24rem;
+		font-weight: 600;
+		line-height: 1.2;
+		color: var(--text-heading);
 		word-break: break-word;
+	}
+
+	.stat-val.stat-ok {
+		color: var(--status-ok);
+	}
+
+	.stat-val.stat-err {
+		color: var(--status-danger);
 	}
 
 	.digest-box {
 		display: flex;
 		flex-direction: column;
-		gap: 0.28rem;
-		padding: 0.62rem 0.72rem;
+		gap: 0.25rem;
+		padding: 0.58rem 0.72rem;
 		border-radius: var(--radius-sm);
 		background: var(--bg-subpanel);
 		border: 1px solid var(--border-dim);
 	}
 
-	.digest-label {
-		font-size: 0.64rem;
-		letter-spacing: 0.06em;
-		color: var(--text-muted);
+	.digest-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.45rem;
+		flex-wrap: wrap;
 	}
 
-	.digest-value {
-		font-size: 0.7rem;
+	.digest-label {
+		font-size: 0.72rem;
+		font-weight: 600;
+		color: var(--text-secondary);
+	}
+
+	.digest-dest {
+		font-size: 0.71rem;
 		color: var(--cyber-sky);
 		word-break: break-all;
-		line-height: 1.4;
+	}
+
+	.digest-hash {
+		font-size: 0.67rem;
+		color: var(--text-muted);
+		word-break: break-all;
+		line-height: 1.35;
 	}
 
 	.tag-cloud {
@@ -1492,42 +1458,32 @@
 	}
 
 	.tag-pill {
-		padding: 0.16rem 0.44rem;
-		border-radius: 4px;
+		padding: 0.16rem 0.48rem;
+		border-radius: 6px;
 		font-size: 0.68rem;
 		background: var(--badge-cyan-bg);
 		border: 1px solid var(--badge-cyan-border);
-		color: var(--text-secondary);
+		color: var(--badge-cyan-text);
 	}
 
-	/* Per-Session Submit Box */
 	.submit-box {
 		display: flex;
 		flex-direction: column;
-		gap: 0.5rem;
-		padding-top: 0.75rem;
+		gap: 0.45rem;
+		padding-top: 0.65rem;
 		border-top: 1px solid var(--border-subtle);
-	}
-
-	.submit-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		font-size: 0.68rem;
-		letter-spacing: 0.06em;
-		color: var(--text-muted);
 	}
 
 	.submit-btn {
 		width: 100%;
 		padding: 0.66rem 1rem;
-		font-size: 0.8rem;
+		font-size: 0.84rem;
 	}
 
 	.reset-btn {
 		width: 100%;
-		padding: 0.48rem 0.85rem;
-		font-size: 0.74rem;
+		padding: 0.45rem 0.8rem;
+		font-size: 0.77rem;
 	}
 
 	.receipt-card {
@@ -1536,52 +1492,65 @@
 		gap: 0.25rem;
 		padding: 0.68rem 0.78rem;
 		border-radius: var(--radius-sm);
-		background: var(--badge-cyan-bg);
-		border: 1px solid var(--cyber-cyan);
-		font-size: 0.7rem;
+		background: var(--csv-bg);
+		border: 1px solid var(--csv-border);
 		color: var(--text-primary);
 	}
 
 	.receipt-title {
 		display: flex;
 		align-items: center;
-		gap: 0.4rem;
+		gap: 0.38rem;
+		font-size: 0.79rem;
 		font-weight: 700;
-		color: var(--cyber-cyan);
+		color: var(--csv-accent);
 	}
 
 	.receipt-time {
 		margin-left: auto;
+		font-size: 0.68rem;
 		color: var(--text-muted);
 		font-weight: 500;
 	}
 
 	.receipt-line {
-		color: var(--text-secondary);
+		font-size: 0.71rem;
+		color: var(--text-primary);
 		word-break: break-word;
 	}
 
 	.receipt-hash {
+		font-size: 0.67rem;
 		color: var(--text-muted);
 		word-break: break-all;
 	}
 
+	.log-header {
+		padding: 0.55rem 1rem;
+	}
+
+	.log-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.35rem;
+	}
+
 	.btn-clear-log {
-		padding: 0.26rem 0.6rem;
-		font-size: 0.68rem;
+		padding: 0.24rem 0.6rem;
+		font-size: 0.72rem;
 	}
 
 	.log-stream {
-		padding: 0.75rem 1rem;
-		max-height: 175px;
+		padding: 0.62rem 1rem;
+		max-height: 122px;
 		overflow-y: auto;
 		display: flex;
 		flex-direction: column;
-		gap: 0.3rem;
+		gap: 0.26rem;
 		background: var(--bg-log);
 		border-bottom-left-radius: var(--radius-lg);
 		border-bottom-right-radius: var(--radius-lg);
-		font-size: 0.74rem;
+		font-size: 0.72rem;
 	}
 
 	.log-line {
@@ -1589,7 +1558,7 @@
 		align-items: baseline;
 		flex-wrap: wrap;
 		gap: 0.45rem;
-		line-height: 1.45;
+		line-height: 1.4;
 	}
 
 	.log-time {
@@ -1602,7 +1571,7 @@
 	}
 
 	.log-level.lvl-file {
-		color: var(--cyber-blue);
+		color: var(--json-accent);
 	}
 
 	.log-level.lvl-session {
@@ -1628,7 +1597,10 @@
 		}
 	}
 
-	@media (max-width: 720px) {
+	@media (max-width: 760px) {
+		.studio-bar {
+			padding: 0.75rem 0.9rem;
+		}
 		.session-field {
 			flex: 1 1 100%;
 			min-width: 0;
@@ -1640,30 +1612,24 @@
 		.session-opt {
 			flex: 1 1 auto;
 			justify-content: center;
-			padding: 0.4rem 0.45rem;
-			font-size: 0.69rem;
+			padding: 0.36rem 0.5rem;
+			font-size: 0.74rem;
 		}
 	}
 
 	@media (max-width: 640px) {
-		.command-banner {
-			padding: 0.9rem;
-		}
 		.analyzer-body {
-			padding: 0.85rem;
+			padding: 0.8rem;
 		}
 		.log-stream {
-			padding: 0.65rem 0.85rem;
-			font-size: 0.7rem;
+			padding: 0.55rem 0.8rem;
+			font-size: 0.69rem;
 		}
 	}
 
 	@media (max-width: 360px) {
 		.stat-grid {
 			grid-template-columns: 1fr;
-		}
-		.session-opt span {
-			font-size: 0.64rem;
 		}
 	}
 </style>

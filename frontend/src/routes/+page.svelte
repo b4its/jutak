@@ -10,42 +10,45 @@
 	<div class="cyber-panel hub-card">
 		<div class="cyber-panel-header">
 			<div class="terminal-label">
-				<CyberIcon name="terminal" size={15} />
-				<span>JUTAK // COMMAND_GATEWAY</span>
+				<CyberIcon name="terminal" size={16} />
+				<span>JUTAK Data Studio</span>
 			</div>
-			<span class="cyber-badge cyber-badge-cyan">ROUTE READY</span>
+			<div class="hub-badges">
+				<span class="cyber-badge cyber-badge-csv">CSV</span>
+				<span class="cyber-badge cyber-badge-json">JSON</span>
+			</div>
 		</div>
 
 		<div class="hub-body">
 			<p class="prompt-line mono">
-				<span class="prompt-host">root@jutak</span>:<span class="prompt-path">~</span>$ ./init --target /attack <span class="terminal-cursor" aria-hidden="true"></span>
+				<span class="prompt-host">workspace</span>:<span class="prompt-path">~/media</span>$ ready for csv &amp; json <span class="terminal-cursor" aria-hidden="true"></span>
 			</p>
 
-			<h1 class="hub-title">Cyberpunk Terminal Workspace</h1>
+			<h1 class="hub-title display-font">High-Speed CSV &amp; JSON Workspace</h1>
 			<p class="hub-desc">
-				Access the <code>/attack</code> route for high-throughput CSV &amp; JSON dataset editing, inspection, and upload into <code>media/csv</code> and <code>media/json</code>.
+				Open the <code>Data Console</code> to author, inspect, and stream <strong>.csv</strong> &amp; <strong>.json</strong> datasets directly into organized <code>media/csv/</code> and <code>media/json/</code> folders.
 			</p>
 
 			<div class="hub-features">
-				<div class="feature-chip">
-					<CyberIcon name="upload" size={16} />
+				<div class="feature-chip chip-csv">
+					<CyberIcon name="upload" size={18} />
 					<div>
-						<div class="feat-title mono">CSV &amp; JSON INGESTION</div>
-						<div class="feat-sub">Drag &amp; drop strictly .csv and .json files, inspect SHA-256, and stream to Rust.</div>
+						<div class="feat-title">Batch CSV &amp; JSON Upload</div>
+						<div class="feat-sub">Drag &amp; drop thousands of .csv/.json files with live validation and Rust disk streaming.</div>
+					</div>
+				</div>
+				<div class="feature-chip chip-json">
+					<CyberIcon name="code" size={18} />
+					<div>
+						<div class="feat-title">Interactive Studio Editor</div>
+						<div class="feat-sub">Syntax highlighting, JSON array table/tree explorer, CSV sheet preview, and instant formatting.</div>
 					</div>
 				</div>
 				<div class="feature-chip">
-					<CyberIcon name="code" size={16} />
+					<CyberIcon name="shield" size={18} />
 					<div>
-						<div class="feat-title mono">CSV &amp; JSON DATA EDITOR</div>
-						<div class="feat-sub">Edit structured JSON objects/arrays and CSV tables with syntax checks and presets.</div>
-					</div>
-				</div>
-				<div class="feature-chip">
-					<CyberIcon name="shield" size={16} />
-					<div>
-						<div class="feat-title mono">LIVE TABLE &amp; JSON PREVIEW</div>
-						<div class="feat-sub">Real-time split render with light/dark canvas toggle and instant format validation.</div>
+						<div class="feat-title">Strict Type Enforcement</div>
+						<div class="feat-sub">Automatically validates format structure and rejects unsupported extensions with real-time alerts.</div>
 					</div>
 				</div>
 			</div>
@@ -53,7 +56,7 @@
 			<div class="hub-actions">
 				<a href="/attack" class="cyber-btn cyber-btn-primary launch-btn">
 					<CyberIcon name="play" size={15} />
-					<span>OPEN /ATTACK CONSOLE</span>
+					<span>Open Data Console</span>
 					<CyberIcon name="chevron-right" size={15} />
 				</a>
 			</div>
@@ -62,12 +65,18 @@
 </section>
 
 <style>
+	.hub-badges {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+	}
+
 	.hub-wrap {
 		min-height: calc(100vh - 110px);
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		padding: 1rem 0;
+		padding: 1.25rem 0;
 	}
 
 	.hub-card {
@@ -132,24 +141,32 @@
 		display: flex;
 		align-items: flex-start;
 		gap: 0.65rem;
-		padding: 0.85rem;
+		padding: 0.95rem;
 		border-radius: var(--radius-md);
 		border: 1px solid var(--border-dim);
 		background: var(--bg-subpanel);
 		color: var(--cyber-cyan);
 	}
 
+	.feature-chip.chip-csv {
+		color: var(--csv-accent);
+	}
+
+	.feature-chip.chip-json {
+		color: var(--json-accent);
+	}
+
 	.feat-title {
-		font-size: 0.75rem;
+		font-size: 0.86rem;
 		font-weight: 700;
-		color: var(--text-primary);
-		margin-bottom: 0.2rem;
+		color: var(--text-heading);
+		margin-bottom: 0.25rem;
 	}
 
 	.feat-sub {
-		font-size: 0.78rem;
-		color: var(--text-muted);
-		line-height: 1.4;
+		font-size: 0.8rem;
+		color: var(--text-secondary);
+		line-height: 1.45;
 	}
 
 	.hub-actions {
