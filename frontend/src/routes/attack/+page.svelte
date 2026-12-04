@@ -18,6 +18,7 @@
 		inspectAndPrepareFile,
 		isLikelyTextExtension,
 		uploadFilesInParallel,
+		uploadTextEditorPayload,
 		type AttackSessionMode,
 		type AttachedFileItem,
 		type DroppedFileEntry,
@@ -54,6 +55,8 @@
 	let editorFormatSelector: FormatSelector = $state('auto');
 	let editorSha256 = $state('calculating...');
 	let editorReceipt: SessionSubmissionReceipt | null = $state(null);
+	let isSubmittingEditor = $state(false);
+	let editorErrorMsg: string | null = $state(null);
 
 	// Session B: File Uploader state
 	let attachedFiles: AttachedFileItem[] = $state([]);
@@ -153,6 +156,17 @@
 
 	onMount(() => {
 		refreshRustHealth(false);
+		const retryTimer = window.setTimeout(() => {
+			if (!rustHealth?.ok) refreshRustHealth(false);
+		}, 1800);
+		const handleFocus = () => {
+			if (!rustHealth?.ok) refreshRustHealth(false);
+		};
+		window.addEventListener('focus', handleFocus);
+		return () => {
+			window.clearTimeout(retryTimer);
+			window.removeEventListener('focus', handleFocus);
+		};
 	});
 
 	function appendLog(level: string, message: string) {
@@ -365,34 +379,96 @@
 	function handleResetEditorSession() {
 		editorContent = '';
 		editorReceipt = null;
+		editorErrorMsg = null;
 		appendLog('EDITOR', 'Reset Text Editor session buffer');
 		notify('warning', 'TEXT EDITOR RESET', 'Cleared Text Editor buffer and receipt.');
 	}
 
-	async function handleSubmitTextEditor() {
-		if (!editorContent.trim()) return;
-		const digest = await computeSha256(editorContent);
-		const target = targetLabel.trim() || 'unnamed-target';
-		const summary = `${editorFormatInfo.label} · ${formatBytes(editorByteSize)} · ${editorHtmlAnalysis.tagCount} HTML tags`;
+	async function ensureRustReady(mode: 'editor' | 'uploader'): Promise<boolean> {
+		const liveHealth = await fetchRustHealth();
+		rustHealth = liveHealth;
+		if (liveHealth?.ok) return true;
 
-		editorReceipt = {
-			id: `ed-${Date.now()}`,
-			session: 'editor',
-			target,
-			summary,
-			digest,
-			submittedAt: formatTimestamp()
-		};
-
-		appendLog(
-			'SUBMIT',
-			`[TEXT EDITOR SUBMIT] Target="${target}" · ${summary} · SHA256:${digest.slice(0, 12)}`
+		const offlineMsg =
+			'Rust backend server (port 8080) is OFFLINE. Jalankan backend Rust (./backend/target/release/backend atau cargo run) lalu klik PING.';
+		if (mode === 'editor') {
+			editorReceipt = null;
+			editorErrorMsg = offlineMsg;
+		} else {
+			uploaderReceipt = null;
+			uploadProgress = null;
+			uploadErrorMsg = offlineMsg;
+		}
+		appendLog('WARN', 'Upload aborted: Rust backend engine on port 8080 is OFFLINE');
+		notify(
+			'error',
+			'RUST ENGINE OFFLINE',
+			'Cannot upload: Rust backend on port 8080 is unreachable.',
+			6000
 		);
-		notify('success', 'TEXT EDITOR SUBMITTED', `Target "${target}" · ${summary}.`);
+		return false;
+	}
+
+	function formatMediaTypeFolders(typeDirs: string[]): string {
+		if (typeDirs.length === 0) return 'media/';
+		const shown = typeDirs.slice(0, 4).map((t) => `media/${t}`);
+		return typeDirs.length > 4 ? `${shown.join(', ')} (+${typeDirs.length - 4} more)` : shown.join(', ');
+	}
+
+	async function handleSubmitTextEditor() {
+		if (!editorContent.trim() || isSubmittingEditor) return;
+		if (!(await ensureRustReady('editor'))) return;
+
+		const target = targetLabel.trim() || 'session-alpha-01';
+		isSubmittingEditor = true;
+		editorErrorMsg = null;
+
+		try {
+			const fallbackDigest = await computeSha256(editorContent);
+			const { filename, format, response } = await uploadTextEditorPayload(
+				editorContent,
+				target,
+				editorFormatSelector
+			);
+			const savedMeta = response.files?.[0];
+			const savedRel = savedMeta?.relative_path || `${format.ext}/${filename}`;
+			const digest = savedMeta?.sha256 || fallbackDigest;
+			const summary = `${format.label} · ${formatBytes(savedMeta?.bytes ?? editorByteSize)} · ${editorHtmlAnalysis.tagCount} HTML tags -> media/${savedRel}`;
+
+			editorReceipt = {
+				id: `ed-${Date.now()}`,
+				session: 'editor',
+				target,
+				summary,
+				digest,
+				submittedAt: formatTimestamp()
+			};
+
+			appendLog(
+				'SUBMIT',
+				`[TEXT EDITOR UPLOADED] ${filename} -> media/${savedRel} · SHA256:${digest.slice(0, 12)}`
+			);
+			notify(
+				'success',
+				'TEXT EDITOR SUBMITTED',
+				`Saved ${filename} -> media/${savedRel} (${format.label}).`,
+				5200
+			);
+			await refreshRustHealth(false);
+		} catch (err) {
+			editorReceipt = null;
+			const msg = err instanceof Error ? err.message : 'Unable to upload editor buffer to Rust';
+			editorErrorMsg = msg;
+			appendLog('WARN', `Text editor upload failed: ${msg}`);
+			notify('error', 'UPLOAD FAILED', msg, 6000);
+		} finally {
+			isSubmittingEditor = false;
+		}
 	}
 
 	async function handleSubmitFileUploader() {
 		if (attachedFiles.length === 0 || isUploadingToRust) return;
+		if (!(await ensureRustReady('uploader'))) return;
 
 		const target = targetLabel.trim() || 'session-alpha-01';
 		const controller = new AbortController();
@@ -409,12 +485,13 @@
 			totalBatches: Math.ceil(attachedFiles.length / 64),
 			throughputMbS: 0,
 			targetDir: '',
+			typeDirs: [],
 			errors: []
 		};
 
 		appendLog(
 			'SUBMIT',
-			`Streaming ${attachedFiles.length} file(s) (${formatBytes(uploaderStats.totalBytes)}) to Rust engine -> media/${target}`
+			`Streaming ${attachedFiles.length} file(s) (${formatBytes(uploaderStats.totalBytes)}) to Rust engine -> media/<type>/`
 		);
 
 		try {
@@ -427,40 +504,57 @@
 			});
 
 			uploadProgress = result;
-			const manifestSeed = `${result.uploadedFiles}:${result.uploadedBytes}:${result.targetDir}`;
-			const digest = await computeSha256(manifestSeed);
-			const summary = `${result.uploadedFiles}/${result.totalFiles} saved (${formatBytes(result.uploadedBytes)}) · ${result.throughputMbS} MB/s -> ${result.targetDir || '/media'}`;
 
-			uploaderReceipt = {
-				id: `up-${Date.now()}`,
-				session: 'uploader',
-				target,
-				summary,
-				digest,
-				submittedAt: formatTimestamp()
-			};
-
-			if (result.failedFiles > 0) {
-				uploadErrorMsg = `${result.failedFiles} file(s) failed: ${result.errors[0] ?? 'check server log'}`;
-				appendLog('WARN', `Rust upload completed with errors: ${result.failedFiles} failed`);
+			if (result.uploadedFiles === 0 && result.failedFiles > 0) {
+				const reason = result.errors[0] ?? 'Rust backend server is unreachable on port 8080';
+				uploaderReceipt = null;
+				uploadErrorMsg = `${result.failedFiles} file(s) failed: ${reason}`;
+				appendLog('WARN', `Rust upload failed: 0/${result.totalFiles} saved (${reason})`);
 				notify(
-					'warning',
-					'UPLOAD PARTIAL',
-					`Saved ${result.uploadedFiles}/${result.totalFiles} file(s), ${result.failedFiles} failed.`,
-					5500
+					'error',
+					'UPLOAD FAILED',
+					`0/${result.totalFiles} file(s) saved. ${reason}`,
+					6500
 				);
 			} else {
-				appendLog('SUBMIT', `[RUST MEDIA UPLOADED] ${summary}`);
-				notify(
-					'success',
-					'UPLOAD TO MEDIA COMPLETE',
-					`Saved ${result.uploadedFiles} file(s) (${formatBytes(result.uploadedBytes)}) to media/${target} at ${result.throughputMbS} MB/s.`,
-					5200
-				);
+				const manifestSeed = `${result.uploadedFiles}:${result.uploadedBytes}:${result.typeDirs.join(',')}`;
+				const digest = await computeSha256(manifestSeed);
+				const destFolders = formatMediaTypeFolders(result.typeDirs);
+				const summary = `${result.uploadedFiles}/${result.totalFiles} saved (${formatBytes(result.uploadedBytes)}) · ${result.throughputMbS} MB/s -> ${destFolders}`;
+
+				uploaderReceipt = {
+					id: `up-${Date.now()}`,
+					session: 'uploader',
+					target,
+					summary,
+					digest,
+					submittedAt: formatTimestamp()
+				};
+
+				if (result.failedFiles > 0) {
+					const reason = result.errors[0] ?? 'check server log';
+					uploadErrorMsg = `${result.failedFiles} file(s) failed: ${reason}`;
+					appendLog('WARN', `Rust upload partial: ${result.uploadedFiles}/${result.totalFiles} saved, ${result.failedFiles} failed`);
+					notify(
+						'warning',
+						'UPLOAD PARTIAL',
+						`Saved ${result.uploadedFiles}/${result.totalFiles} file(s) (${destFolders}), ${result.failedFiles} failed.`,
+						5500
+					);
+				} else {
+					appendLog('SUBMIT', `[RUST MEDIA UPLOADED] ${summary}`);
+					notify(
+						'success',
+						'UPLOAD TO MEDIA COMPLETE',
+						`Saved ${result.uploadedFiles} file(s) (${formatBytes(result.uploadedBytes)}) -> ${destFolders} at ${result.throughputMbS} MB/s.`,
+						5200
+					);
+				}
 			}
 
 			await refreshRustHealth(false);
 		} catch (err) {
+			uploaderReceipt = null;
 			if (err instanceof DOMException && err.name === 'AbortError') {
 				uploadErrorMsg = 'Upload cancelled by user.';
 				appendLog('WARN', 'Rust multipart upload cancelled by user');
@@ -632,6 +726,23 @@
 							<span class="off-pill">UPLOADER: OFF</span>
 						</div>
 
+						<div class="rust-status-bar mono">
+							<span>
+								RUST ENGINE:
+								<strong class:rust-on={Boolean(rustHealth?.ok)} class:rust-off={!rustHealth?.ok}>
+									{rustHealth?.ok ? `ONLINE (${rustHealth.max_concurrent_io} IO)` : 'OFFLINE'}
+								</strong>
+							</span>
+							<button
+								type="button"
+								class="link-reset mono"
+								onclick={() => refreshRustHealth(true)}
+								title={rustHealth?.media_dir || 'Check Rust backend /api/health'}
+							>
+								PING
+							</button>
+						</div>
+
 						<div class="stat-grid">
 							<div class="stat-tile">
 								<span class="stat-label mono">HTML TAGS</span>
@@ -681,22 +792,28 @@
 								id="submit-text-editor"
 								type="button"
 								class="cyber-btn cyber-btn-primary submit-btn"
-								disabled={!editorContent.trim()}
+								disabled={!editorContent.trim() || isSubmittingEditor}
 								onclick={handleSubmitTextEditor}
 							>
 								<CyberIcon name="send" size={15} />
-								<span>SUBMIT TEXT EDITOR</span>
+								<span>{isSubmittingEditor ? 'UPLOADING TO MEDIA...' : 'SUBMIT TEXT EDITOR'}</span>
 							</button>
 							<button
 								type="button"
 								class="cyber-btn cyber-btn-danger reset-btn"
-								disabled={!editorContent && !editorReceipt}
+								disabled={(!editorContent && !editorReceipt && !editorErrorMsg) || isSubmittingEditor}
 								onclick={handleResetEditorSession}
 							>
 								<CyberIcon name="trash" size={14} />
 								<span>RESET TEXT EDITOR</span>
 							</button>
 						</div>
+
+						{#if editorErrorMsg}
+							<div class="error-card mono" role="alert">
+								{editorErrorMsg}
+							</div>
+						{/if}
 
 						{#if editorReceipt}
 							<div class="receipt-card mono" role="status">
@@ -893,21 +1010,33 @@
 						</div>
 
 						{#if uploadProgress && (isUploadingToRust || uploadProgress.completedBatches > 0)}
-							{@const pct =
+							{@const savedPct =
 								uploadProgress.totalFiles > 0
-									? Math.round(
-											((uploadProgress.uploadedFiles + uploadProgress.failedFiles) /
-												uploadProgress.totalFiles) *
-												100
-										)
+									? Math.round((uploadProgress.uploadedFiles / uploadProgress.totalFiles) * 100)
 									: 0}
+							{@const allFailed =
+								!isUploadingToRust &&
+								uploadProgress.uploadedFiles === 0 &&
+								uploadProgress.failedFiles > 0}
+							{@const hasPartialFail = uploadProgress.failedFiles > 0 && uploadProgress.uploadedFiles > 0}
 							<div class="upload-progress-box mono">
 								<div class="progress-meta">
 									<span>{uploadProgress.uploadedFiles} / {uploadProgress.totalFiles} FILES</span>
-									<span>{pct}% · {uploadProgress.throughputMbS} MB/s</span>
+									<span>
+										{#if uploadProgress.failedFiles > 0}
+											{savedPct}% · {uploadProgress.failedFiles} FAILED
+										{:else}
+											{savedPct}% · {uploadProgress.throughputMbS} MB/s
+										{/if}
+									</span>
 								</div>
 								<div class="progress-track">
-									<div class="progress-fill" style={`width: ${pct}%`}></div>
+									<div
+										class="progress-fill"
+										class:progress-fill-error={allFailed}
+										class:progress-fill-warn={hasPartialFail}
+										style={`width: ${allFailed ? 100 : savedPct}%`}
+									></div>
 								</div>
 							</div>
 						{/if}
@@ -1241,6 +1370,14 @@
 		height: 100%;
 		background: linear-gradient(90deg, #0284c7, #00e5ff);
 		transition: width 120ms ease;
+	}
+
+	.progress-fill.progress-fill-warn {
+		background: linear-gradient(90deg, #d97706, #fbbf24);
+	}
+
+	.progress-fill.progress-fill-error {
+		background: linear-gradient(90deg, #b91c1c, #ef4444);
 	}
 
 	.error-card {
