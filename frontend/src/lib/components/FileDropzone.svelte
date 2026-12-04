@@ -8,19 +8,23 @@
 
 	interface Props {
 		files: AttachedFileItem[];
+		selectedFileId?: string | null;
 		loadingFileId?: string | null;
 		onAddFiles: (files: File[]) => void;
 		onRemoveFile: (id: string) => void;
 		onClearFiles: () => void;
-		onLoadToEditor: (item: AttachedFileItem, mode: 'replace' | 'append') => void;
+		onSelectFile?: (id: string | null) => void;
+		onLoadToEditor?: (item: AttachedFileItem, mode: 'replace' | 'append') => void;
 	}
 
 	let {
 		files,
+		selectedFileId = null,
 		loadingFileId = null,
 		onAddFiles,
 		onRemoveFile,
 		onClearFiles,
+		onSelectFile,
 		onLoadToEditor
 	}: Props = $props();
 
@@ -169,7 +173,8 @@
 			<ul class="file-list" aria-label="Uploaded files">
 				{#each files as item (item.id)}
 					{@const textCapable = isLikelyTextExtension(item.name, item.type)}
-					<li class="file-row">
+					{@const isSelected = selectedFileId === item.id}
+					<li class="file-row" class:file-row-selected={isSelected}>
 						<div class="file-main">
 							<span class="ext-pill mono" class:ext-text={textCapable}>
 								{item.extension}
@@ -179,7 +184,15 @@
 								<div class="file-meta mono">
 									<span>{formatBytes(item.size)}</span>
 									<span>·</span>
-									<span>{item.type || 'application/octet-stream'}</span>
+									<span>{item.analysis.formatLabel}</span>
+									{#if !item.analysis.isBinaryLikely && item.analysis.lineCount > 0}
+										<span>·</span>
+										<span>{item.analysis.lineCount}L</span>
+									{/if}
+									{#if item.analysis.tagCount > 0}
+										<span>·</span>
+										<span>{item.analysis.tagCount} tags</span>
+									{/if}
 									{#if item.sha256}
 										<span>·</span>
 										<span title={`SHA-256: ${item.sha256}`}>
@@ -191,25 +204,39 @@
 						</div>
 
 						<div class="file-actions">
-							<button
-								type="button"
-								class="cyber-btn btn-compact"
-								disabled={loadingFileId === item.id}
-								onclick={() => onLoadToEditor(item, 'replace')}
-								title="Load file contents into the editor (replaces current editor content)"
-							>
-								<CyberIcon name="file-code" size={13} />
-								<span>{loadingFileId === item.id ? 'READING...' : 'LOAD -> EDITOR'}</span>
-							</button>
-							<button
-								type="button"
-								class="cyber-btn cyber-btn-ghost btn-compact"
-								disabled={loadingFileId === item.id}
-								onclick={() => onLoadToEditor(item, 'append')}
-								title="Append file contents to the end of the editor"
-							>
-								<span>+ APPEND</span>
-							</button>
+							{#if onSelectFile}
+								<button
+									type="button"
+									class="cyber-btn btn-compact"
+									class:cyber-btn-primary={isSelected}
+									onclick={() => onSelectFile(isSelected ? null : item.id)}
+									title={isSelected ? 'Show aggregate analysis for all files' : 'Inspect this file in Analyzer'}
+								>
+									<CyberIcon name="eye" size={13} />
+									<span>{isSelected ? 'INSPECTING' : 'INSPECT'}</span>
+								</button>
+							{/if}
+							{#if onLoadToEditor}
+								<button
+									type="button"
+									class="cyber-btn btn-compact"
+									disabled={loadingFileId === item.id}
+									onclick={() => onLoadToEditor(item, 'replace')}
+									title="Load file contents into the editor (replaces current editor content)"
+								>
+									<CyberIcon name="file-code" size={13} />
+									<span>{loadingFileId === item.id ? 'READING...' : 'LOAD -> EDITOR'}</span>
+								</button>
+								<button
+									type="button"
+									class="cyber-btn cyber-btn-ghost btn-compact"
+									disabled={loadingFileId === item.id}
+									onclick={() => onLoadToEditor(item, 'append')}
+									title="Append file contents to the end of the editor"
+								>
+									<span>+ APPEND</span>
+								</button>
+							{/if}
 							<button
 								type="button"
 								class="cyber-btn cyber-btn-danger btn-icon"
@@ -226,7 +253,7 @@
 		{:else}
 			<div class="empty-queue mono">
 				<span class="prompt">&gt;_</span>
-				<span>No files queued yet. Attach any file or edit directly in the HTML editor.</span>
+				<span>No files queued yet. Drop or select any file format to inspect &amp; submit via File Uploader.</span>
 			</div>
 		{/if}
 	</div>
@@ -402,8 +429,10 @@
 		transition: border-color 140ms ease;
 	}
 
-	.file-row:hover {
+	.file-row:hover,
+	.file-row-selected {
 		border-color: var(--cyber-cyan);
+		box-shadow: var(--shadow-glow);
 	}
 
 	.file-main {
