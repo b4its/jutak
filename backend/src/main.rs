@@ -14,9 +14,27 @@ use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
 
-const DEFAULT_MEDIA_DIR: &str = "/home/xmitsu/programming/lomba/imphnen/judol/media";
 const DEFAULT_PORT: u16 = 8080;
 const MAX_RETURNED_META_PER_BATCH: usize = 500;
+
+fn resolve_default_media_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("JUTAK_MEDIA_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // When started directly inside backend/, share the workspace-level ../media folder
+    if cwd.join("Cargo.toml").is_file()
+        && (cwd.join("../media").exists() || cwd.join("../frontend").is_dir())
+    {
+        return cwd.join("../media");
+    }
+
+    cwd.join("media")
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -89,9 +107,7 @@ async fn main() {
         )
         .init();
 
-    let media_dir = std::env::var("JUTAK_MEDIA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_MEDIA_DIR));
+    let media_dir = resolve_default_media_dir();
 
     let port: u16 = std::env::var("JUTAK_PORT")
         .or_else(|_| std::env::var("PORT"))
@@ -154,7 +170,28 @@ fn build_router(state: AppState) -> Router {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
     info!("Shutdown signal received, draining active uploads...");
 }
 
@@ -202,10 +239,10 @@ async fn upload_handler(
         let field_name = field.name().unwrap_or("").to_string();
 
         if field_name == "session" {
-            if let Ok(val) = field.text().await {
-                if !val.trim().is_empty() {
-                    session = MediaStorage::sanitize_session(&val);
-                }
+            if let Ok(val) = field.text().await
+                && !val.trim().is_empty()
+            {
+                session = MediaStorage::sanitize_session(&val);
             }
             continue;
         }
