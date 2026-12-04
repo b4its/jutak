@@ -2,7 +2,27 @@ import adapter from '@sveltejs/adapter-auto';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 
+const backendTarget =
+	(globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+		?.JUTAK_BACKEND_URL || 'http://127.0.0.1:8080';
+
 export default defineConfig({
+	server: {
+		proxy: {
+			'/api': {
+				target: backendTarget,
+				changeOrigin: true
+			}
+		}
+	},
+	preview: {
+		proxy: {
+			'/api': {
+				target: backendTarget,
+				changeOrigin: true
+			}
+		}
+	},
 	plugins: [
 		sveltekit({
 			compilerOptions: {

@@ -52,12 +52,53 @@ export interface AttachedFileItem {
 	extension: string;
 	sha256: string;
 	addedAt: string;
-	status: 'analyzing' | 'ready';
+	status: 'queued' | 'analyzing' | 'ready';
 	previewKind: FilePreviewKind;
 	previewText: string;
 	hexPreview: string;
 	objectUrl?: string;
 	analysis: AttachedFileAnalysis;
+}
+
+export interface DroppedFileEntry {
+	file: File;
+	relativePath: string;
+}
+
+export interface RustHealthStatus {
+	ok: boolean;
+	engine: string;
+	media_dir: string;
+	max_concurrent_io: number;
+	total_uploaded_files: number;
+	total_uploaded_bytes: number;
+	active_uploads: number;
+}
+
+export interface RustUploadBatchResponse {
+	ok: boolean;
+	session: string;
+	target_dir: string;
+	uploaded_count: number;
+	failed_count: number;
+	total_bytes: number;
+	duration_ms: number;
+	throughput_mb_s: number;
+	files_truncated: boolean;
+	errors: string[];
+}
+
+export interface ParallelUploadProgress {
+	uploadedFiles: number;
+	failedFiles: number;
+	uploadedBytes: number;
+	totalFiles: number;
+	totalBytes: number;
+	completedBatches: number;
+	totalBatches: number;
+	throughputMbS: number;
+	targetDir: string;
+	errors: string[];
 }
 
 export interface UploaderAggregateAnalysis {
@@ -592,11 +633,14 @@ interface DropEntryLike {
 	createReader?: () => { readEntries: (cb: (entries: DropEntryLike[]) => void, err?: () => void) => void };
 }
 
-async function collectEntryFiles(entry: DropEntryLike): Promise<File[]> {
+async function collectEntryFiles(entry: DropEntryLike, prefix = ''): Promise<DroppedFileEntry[]> {
 	if (entry.isFile && typeof entry.file === 'function') {
 		return new Promise((resolve) => {
 			entry.file!(
-				(file) => resolve([file]),
+				(file) => {
+					const rel = prefix ? `${prefix}/${file.name}` : file.name;
+					resolve([{ file, relativePath: rel }]);
+				},
 				() => resolve([])
 			);
 		});
@@ -618,13 +662,16 @@ async function collectEntryFiles(entry: DropEntryLike): Promise<File[]> {
 			allEntries.push(...batch);
 		}
 
-		const nested = await Promise.all(allEntries.map((child) => collectEntryFiles(child)));
+		const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+		const nested = await Promise.all(
+			allEntries.map((child) => collectEntryFiles(child, nextPrefix))
+		);
 		return nested.flat();
 	}
 	return [];
 }
 
-export async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
+export async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<DroppedFileEntry[]> {
 	const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
 	const entries: DropEntryLike[] = [];
 
@@ -643,7 +690,158 @@ export async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<F
 		if (flattened.length > 0) return flattened;
 	}
 
-	return dataTransfer.files ? Array.from(dataTransfer.files) : [];
+	return dataTransfer.files
+		? Array.from(dataTransfer.files).map((file) => ({
+				file,
+				relativePath: file.webkitRelativePath || file.name
+			}))
+		: [];
+}
+
+export function createUploadBatches(
+	items: AttachedFileItem[],
+	maxFilesPerBatch = 64,
+	maxBytesPerBatch = 16 * 1024 * 1024
+): AttachedFileItem[][] {
+	const batches: AttachedFileItem[][] = [];
+	let currentBatch: AttachedFileItem[] = [];
+	let currentBytes = 0;
+
+	for (const item of items) {
+		const wouldExceedFiles = currentBatch.length >= maxFilesPerBatch;
+		const wouldExceedBytes =
+			currentBatch.length > 0 && currentBytes + item.size > maxBytesPerBatch;
+
+		if (wouldExceedFiles || wouldExceedBytes) {
+			batches.push(currentBatch);
+			currentBatch = [];
+			currentBytes = 0;
+		}
+
+		currentBatch.push(item);
+		currentBytes += item.size;
+	}
+
+	if (currentBatch.length > 0) {
+		batches.push(currentBatch);
+	}
+
+	return batches;
+}
+
+export async function fetchRustHealth(signal?: AbortSignal): Promise<RustHealthStatus | null> {
+	try {
+		const res = await fetch('/api/health', { signal });
+		if (!res.ok) return null;
+		return (await res.json()) as RustHealthStatus;
+	} catch {
+		return null;
+	}
+}
+
+export async function uploadFilesInParallel(
+	items: AttachedFileItem[],
+	session: string,
+	options?: {
+		concurrency?: number;
+		signal?: AbortSignal;
+		onProgress?: (progress: ParallelUploadProgress) => void;
+	}
+): Promise<ParallelUploadProgress> {
+	const batches = createUploadBatches(items);
+	const totalFiles = items.length;
+	const totalBytes = items.reduce((acc, f) => acc + f.size, 0);
+	const concurrency = Math.max(1, Math.min(options?.concurrency ?? 6, batches.length || 1));
+	const startedAt = performance.now();
+
+	let cursor = 0;
+	let uploadedFiles = 0;
+	let failedFiles = 0;
+	let uploadedBytes = 0;
+	let completedBatches = 0;
+	let targetDir = '';
+	const errors: string[] = [];
+
+	function emitProgress() {
+		const elapsedSecs = Math.max((performance.now() - startedAt) / 1000, 0.001);
+		const throughputMbS = Math.round(((uploadedBytes / (1024 * 1024)) / elapsedSecs) * 100) / 100;
+		options?.onProgress?.({
+			uploadedFiles,
+			failedFiles,
+			uploadedBytes,
+			totalFiles,
+			totalBytes,
+			completedBatches,
+			totalBatches: batches.length,
+			throughputMbS,
+			targetDir,
+			errors: [...errors]
+		});
+	}
+
+	async function runWorker() {
+		while (cursor < batches.length) {
+			if (options?.signal?.aborted) {
+				throw new DOMException('Upload cancelled by user', 'AbortError');
+			}
+			const batchIndex = cursor++;
+			const batch = batches[batchIndex];
+			const formData = new FormData();
+			formData.append('session', session);
+
+			for (const item of batch) {
+				const sendName = item.relativePath || item.name;
+				formData.append('files', item.file, sendName);
+			}
+
+			const query = new URLSearchParams({ session });
+			const res = await fetch(`/api/upload?${query.toString()}`, {
+				method: 'POST',
+				body: formData,
+				signal: options?.signal
+			});
+
+			if (!res.ok) {
+				const text = await res.text().catch(() => res.statusText);
+				failedFiles += batch.length;
+				completedBatches++;
+				if (errors.length < 30) {
+					errors.push(`Batch #${batchIndex + 1} HTTP ${res.status}: ${text.slice(0, 120)}`);
+				}
+				emitProgress();
+				continue;
+			}
+
+			const payload = (await res.json()) as RustUploadBatchResponse;
+			uploadedFiles += payload.uploaded_count;
+			failedFiles += payload.failed_count;
+			uploadedBytes += payload.total_bytes;
+			if (payload.target_dir) {
+				targetDir = payload.target_dir;
+			}
+			for (const err of payload.errors ?? []) {
+				if (errors.length < 30) errors.push(err);
+			}
+			completedBatches++;
+			emitProgress();
+		}
+	}
+
+	await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+
+	const elapsedSecs = Math.max((performance.now() - startedAt) / 1000, 0.001);
+	return {
+		uploadedFiles,
+		failedFiles,
+		uploadedBytes,
+		totalFiles,
+		totalBytes,
+		completedBatches,
+		totalBatches: batches.length,
+		throughputMbS: Math.round(((uploadedBytes / (1024 * 1024)) / elapsedSecs) * 100) / 100,
+		targetDir,
+		errors
+	};
 }
 
 export async function inspectUploadedFile(file: File): Promise<AttachedFileAnalysis> {
