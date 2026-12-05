@@ -279,6 +279,18 @@ fn parse_json_value(raw_text: &str) -> Result<Value, String> {
     }
 }
 
+fn read_text_for_merge(disk_path: &std::path::Path) -> Result<String, String> {
+    let bytes = std::fs::read(disk_path).map_err(|e| format!("failed reading file ({e})"))?;
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    if text.contains('\0') {
+        return Err("binary NUL bytes detected in text dataset".to_string());
+    }
+    Ok(text)
+}
+
 fn file_ext_lower(rel_path: &str) -> &str {
     rel_path
         .rsplit('.')
@@ -343,10 +355,10 @@ fn merge_into_csv(
             continue;
         }
 
-        let raw_text = match std::fs::read_to_string(disk_path) {
+        let raw_text = match read_text_for_merge(disk_path) {
             Ok(text) => text,
-            Err(e) => {
-                let reason = format!("{rel_path}: failed reading UTF-8 text ({e})");
+            Err(err) => {
+                let reason = format!("{rel_path}: {err}");
                 if !options.skip_invalid {
                     return Err(reason);
                 }
@@ -483,7 +495,7 @@ fn merge_into_csv(
     let bytes = csv_out.into_bytes();
     let (preview_text, preview_truncated) = truncate_utf8_preview(&bytes, MAX_PREVIEW_BYTES);
     let field_count = final_headers.len();
-    let fields: Vec<String> = final_headers.into_iter().take(32).collect();
+    let fields: Vec<String> = final_headers.into_iter().take(128).collect();
 
     Ok(MergeResultPayload {
         output_format: "csv".to_string(),
@@ -548,7 +560,7 @@ fn merge_into_json(
 
         if let Value::Object(ref map) = item {
             for k in map.keys() {
-                if field_seen.insert(k.clone()) && field_set.len() < 64 {
+                if field_seen.insert(k.clone()) && field_set.len() < 128 {
                     field_set.push(k.clone());
                 }
             }
@@ -576,10 +588,10 @@ fn merge_into_json(
             continue;
         }
 
-        let raw_text = match std::fs::read_to_string(disk_path) {
+        let raw_text = match read_text_for_merge(disk_path) {
             Ok(text) => text,
-            Err(e) => {
-                let reason = format!("{rel_path}: failed reading UTF-8 text ({e})");
+            Err(err) => {
+                let reason = format!("{rel_path}: {err}");
                 if !options.skip_invalid {
                     return Err(reason);
                 }
@@ -664,7 +676,7 @@ fn merge_into_json(
         skipped_files,
         record_count,
         field_count,
-        fields: field_set.into_iter().take(32).collect(),
+        fields: field_set.into_iter().take(128).collect(),
         preview_text,
         preview_truncated,
     })
@@ -849,6 +861,45 @@ mod tests {
             },
         );
         assert!(only_bad.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_latin1_csv_and_skips_binary_nul_payload() {
+        let dir = make_temp_dir("encoding");
+        let latin1 = dir.join("latin1.csv");
+        let bin = dir.join("binary.csv");
+        let extra = dir.join("extra.csv");
+
+        fs::write(&latin1, b"domain,note\nexample.id,caf\xe9 promo\n").unwrap();
+        fs::write(&bin, b"domain,note\x00\x01\x02").unwrap();
+        let many_cols_hdr: String = (0..45)
+            .map(|i| format!("col_{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many_cols_row: String = (0..45)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(&extra, format!("{many_cols_hdr}\n{many_cols_row}\n")).unwrap();
+
+        let res = merge_files_blocking(
+            MergeMode::AllToJson,
+            &[
+                ("csv/latin1.csv".to_string(), latin1),
+                ("csv/binary.csv".to_string(), bin),
+                ("csv/extra.csv".to_string(), extra),
+            ],
+            MergeOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(res.merged_file_count, 2);
+        assert_eq!(res.skipped_count, 1);
+        assert_eq!(res.record_count, 2);
+        assert_eq!(res.field_count, 47);
+        assert_eq!(res.fields.len(), 47);
 
         let _ = fs::remove_dir_all(&dir);
     }
