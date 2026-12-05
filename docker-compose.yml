@@ -5,6 +5,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     ports:
       - "${BIND_HOST:-0.0.0.0}:${BACKEND_PORT:-8080}:8080"
     environment:
