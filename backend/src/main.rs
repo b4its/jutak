@@ -489,8 +489,17 @@ async fn upload_handler(
     let type_dirs: Vec<String> = type_set.into_iter().collect();
 
     if uploaded_count == 0 && failed_count > 0 {
+        let all_unsupported = !errors.is_empty()
+            && errors
+                .iter()
+                .all(|e| e.contains("only CSV (.csv) and JSON (.json) files are allowed."));
+        let status = if all_unsupported {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
         return Err((
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            status,
             Json(ApiError {
                 ok: false,
                 error: errors

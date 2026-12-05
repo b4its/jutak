@@ -381,36 +381,63 @@ impl MediaStorage {
         Ok(())
     }
 
+    fn split_candidate_parts<'a>(
+        candidate: &'a Path,
+        fallback_parent: &'a Path,
+    ) -> (&'a Path, String, String) {
+        let parent = candidate.parent().unwrap_or(fallback_parent);
+        let stem = candidate
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        let ext = candidate
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        (parent, stem, ext)
+    }
+
+    fn create_new_or_mkdir_sync(
+        path: &Path,
+        parent: &Path,
+    ) -> Result<std::fs::File, std::io::Error> {
+        let open = |target: &Path| std::fs::OpenOptions::new().write(true).create_new(true).open(target);
+        match open(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Self-heal if media subdirectories were deleted externally while server remained live
+                std::fs::create_dir_all(parent)?;
+                open(path)
+            }
+            other => other,
+        }
+    }
+
+    async fn create_new_or_mkdir_async(
+        path: &Path,
+        parent: &Path,
+    ) -> Result<tokio::fs::File, std::io::Error> {
+        match OpenOptions::new().write(true).create_new(true).open(path).await {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent).await?;
+                OpenOptions::new().write(true).create_new(true).open(path).await
+            }
+            other => other,
+        }
+    }
+
     fn open_unique_file_sync(
         candidate: &Path,
         root_dir: &Path,
         collision_seq: &AtomicU64,
     ) -> Result<(PathBuf, std::fs::File), std::io::Error> {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(candidate)
-        {
+        let (parent, stem, ext) = Self::split_candidate_parts(candidate, root_dir);
+        match Self::create_new_or_mkdir_sync(candidate, parent) {
             Ok(file) => Ok((candidate.to_path_buf(), file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let parent = candidate.parent().unwrap_or(root_dir);
-                let stem = candidate
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".to_string());
-                let ext = candidate
-                    .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_default();
-
                 for _ in 0..32 {
                     let seq = collision_seq.fetch_add(1, Ordering::Relaxed);
                     let alt = parent.join(format!("{stem}-{seq}{ext}"));
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&alt)
-                    {
+                    match Self::create_new_or_mkdir_sync(&alt, parent) {
                         Ok(file) => return Ok((alt, file)),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                         Err(e) => return Err(e),
@@ -427,33 +454,14 @@ impl MediaStorage {
     }
 
     async fn open_unique_file(&self, candidate: &Path) -> Result<(PathBuf, tokio::fs::File), std::io::Error> {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(candidate)
-            .await
-        {
+        let (parent, stem, ext) = Self::split_candidate_parts(candidate, &self.root_dir);
+        match Self::create_new_or_mkdir_async(candidate, parent).await {
             Ok(file) => Ok((candidate.to_path_buf(), file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let parent = candidate.parent().unwrap_or(&self.root_dir);
-                let stem = candidate
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".to_string());
-                let ext = candidate
-                    .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_default();
-
                 for _ in 0..32 {
                     let seq = self.collision_seq.fetch_add(1, Ordering::Relaxed);
                     let alt = parent.join(format!("{stem}-{seq}{ext}"));
-                    match OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&alt)
-                        .await
-                    {
+                    match Self::create_new_or_mkdir_async(&alt, parent).await {
                         Ok(file) => return Ok((alt, file)),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                         Err(e) => return Err(e),
@@ -1349,6 +1357,16 @@ mod tests {
         let restarted = MediaStorage::new(base.clone(), 8).await.unwrap();
         let (peek_s3, peek_n3) = restarted.peek_next_session("10.0.0.5").await;
         assert_eq!((peek_s3.as_str(), peek_n3), ("sesi3", 3));
+
+        // Removing the media root subdirectories externally while server stays alive
+        // must self-heal on open rather than failing with os error 2.
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+        let healed = restarted
+            .save_merged_bytes("10.0.0.5", "sesi1", "csv", b"a,b\n9,10\n".to_vec())
+            .await
+            .unwrap();
+        assert!(healed.relative_path.starts_with("10.0.0.5/sesi1/merged/"));
+        assert!(restarted.root_dir.join(&healed.relative_path).is_file());
 
         let _ = tokio::fs::remove_dir_all(&base).await;
     }
