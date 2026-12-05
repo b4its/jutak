@@ -5,24 +5,33 @@
 	import FileDropzone from '#lib/components/FileDropzone.svelte';
 	import FilePreviewStage from '#lib/components/FilePreviewStage.svelte';
 	import UniversalHtmlEditor from '#lib/components/UniversalHtmlEditor.svelte';
+	import UploadedMergePanel from '#lib/components/UploadedMergePanel.svelte';
 	import {
 		EDITOR_PRESETS,
 		aggregateUploaderAnalysis,
 		analyzeCsvJsonContent,
 		computeSha256,
+		deleteMediaFiles,
 		detectContentFormat,
+		fetchMediaList,
 		fetchRustHealth,
 		formatBytes,
 		formatTimestamp,
 		getFileExtension,
+		getMediaDownloadUrl,
 		inspectAndPrepareFile,
 		isAllowedCsvJsonFile,
+		mergeUploadedMedia,
 		uploadFilesInParallel,
 		uploadTextEditorPayload,
 		type AttackSessionMode,
 		type AttachedFileItem,
 		type DroppedFileEntry,
 		type FormatSelector,
+		type MediaEntryInfo,
+		type MergeMode,
+		type MergeRequest,
+		type MergeResponse,
 		type ParallelUploadProgress,
 		type RustHealthStatus,
 		type SessionSubmissionReceipt
@@ -46,13 +55,14 @@
 		toastCtx?.push({ level, title, message, durationMs });
 	}
 
-	// Dual-session state: 'editor' (Text Editor ON, File Uploader OFF) | 'uploader' (File Uploader ON, Text Editor OFF)
+	// Tri-session workspace state: 'editor' | 'uploader' | 'merge'
 	let activeSession: AttackSessionMode = $state('editor');
 	let targetLabel = $state('session-alpha-01');
 
 	// Session A: Text Editor state
 	let editorContent = $state(EDITOR_PRESETS[0].content);
 	let editorFormatSelector: FormatSelector = $state('auto');
+	let editorLoadedFilename: string | null = $state(null);
 	let editorSha256 = $state('calculating...');
 	let editorReceipt: SessionSubmissionReceipt | null = $state(null);
 	let isSubmittingEditor = $state(false);
@@ -61,6 +71,7 @@
 	// Session B: File Uploader state
 	let attachedFiles: AttachedFileItem[] = $state([]);
 	let selectedFileId: string | null = $state(null);
+	let loadingFileId: string | null = $state(null);
 	let uploaderManifestSha256 = $state('no-files-queued');
 	let uploaderReceipt: SessionSubmissionReceipt | null = $state(null);
 	let rustHealth: RustHealthStatus | null = $state(null);
@@ -70,6 +81,23 @@
 	let uploadErrorMsg: string | null = $state(null);
 	let uploadAbortController: AbortController | null = null;
 	const preparingIds = new Set<string>();
+
+	// Session C: Uploaded Media Vault & Merge Studio state
+	let mediaEntries: MediaEntryInfo[] = $state([]);
+	let mediaCsvCount = $state(0);
+	let mediaJsonCount = $state(0);
+	let mediaMergedCount = $state(0);
+	let mediaTotalBytes = $state(0);
+	let isLoadingMedia = $state(false);
+	let latestUploadedPaths: string[] = $state([]);
+	let sessionOriginalNames: Record<string, string> = $state({});
+	let isMerging = $state(false);
+	let lastMergeResult: MergeResponse | null = $state(null);
+	let mergeError: string | null = $state(null);
+
+	let uploadedSourceTotal = $derived(mediaCsvCount + mediaJsonCount);
+	let latestCsvCount = $derived(latestUploadedPaths.filter((p) => p.endsWith('.csv')).length);
+	let latestJsonCount = $derived(latestUploadedPaths.filter((p) => p.endsWith('.json')).length);
 
 	let logs: TerminalLogEntry[] = $state([
 		{
@@ -136,8 +164,30 @@
 		};
 	});
 
+	async function refreshMediaInventory(silent = true) {
+		isLoadingMedia = true;
+		try {
+			const res = await fetchMediaList({ limit: 500 });
+			mediaEntries = res.entries;
+			mediaCsvCount = res.csv_count ?? 0;
+			mediaJsonCount = res.json_count ?? 0;
+			mediaMergedCount = res.merged_count ?? 0;
+			mediaTotalBytes = res.total_bytes ?? 0;
+		} catch (err) {
+			if (!silent) {
+				const msg = err instanceof Error ? err.message : 'Failed reading media/ directory';
+				notify('error', 'MEDIA SYNC FAILED', msg);
+			}
+		} finally {
+			isLoadingMedia = false;
+		}
+	}
+
 	async function refreshRustHealth(announce = false) {
 		rustHealth = await fetchRustHealth();
+		if (rustHealth?.ok) {
+			void refreshMediaInventory(true);
+		}
 		if (announce) {
 			if (rustHealth?.ok) {
 				notify(
@@ -156,12 +206,22 @@
 	}
 
 	onMount(() => {
+		const params = new URLSearchParams(window.location.search);
+		const modeParam = params.get('mode');
+		if (modeParam === 'uploader' || modeParam === 'editor' || modeParam === 'merge') {
+			activeSession = modeParam;
+		}
+
 		refreshRustHealth(false);
 		const retryTimer = window.setTimeout(() => {
 			if (!rustHealth?.ok) refreshRustHealth(false);
 		}, 1800);
 		const handleFocus = () => {
-			if (!rustHealth?.ok) refreshRustHealth(false);
+			if (!rustHealth?.ok) {
+				refreshRustHealth(false);
+			} else {
+				void refreshMediaInventory(true);
+			}
 		};
 		window.addEventListener('focus', handleFocus);
 		return () => {
@@ -183,17 +243,19 @@
 	function setSession(next: AttackSessionMode) {
 		if (next === activeSession) return;
 		activeSession = next;
-		if (next === 'editor') {
-			appendLog('SESSION', 'Switched to TEXT EDITOR session (File Uploader turned OFF)');
-			notify('info', 'SESSION: TEXT EDITOR', 'Text Editor active. File Uploader turned OFF.', 2800);
-		} else {
-			appendLog('SESSION', 'Switched to FILE UPLOADER session (Text Editor turned OFF)');
-			notify('info', 'SESSION: FILE UPLOADER', 'File Uploader active. Text Editor turned OFF.', 2800);
+		if (typeof window !== 'undefined') {
+			const url = new URL(window.location.href);
+			url.searchParams.set('mode', next);
+			window.history.replaceState({}, '', url);
 		}
-	}
-
-	function toggleSessionSwitch() {
-		setSession(activeSession === 'editor' ? 'uploader' : 'editor');
+		if (next === 'editor') {
+			appendLog('SESSION', 'Switched to TEXT EDITOR workspace');
+		} else if (next === 'uploader') {
+			appendLog('SESSION', 'Switched to FILE UPLOADER workspace');
+		} else {
+			appendLog('SESSION', 'Switched to MERGE & VAULT workspace');
+			void refreshMediaInventory(true);
+		}
 	}
 
 	onDestroy(() => {
@@ -383,10 +445,54 @@
 
 	function handleResetEditorSession() {
 		editorContent = '';
+		editorLoadedFilename = null;
 		editorReceipt = null;
 		editorErrorMsg = null;
 		appendLog('EDITOR', 'Reset Text Editor session buffer');
 		notify('warning', 'TEXT EDITOR RESET', 'Cleared Text Editor buffer and receipt.');
+	}
+
+	async function handleLoadQueuedFileToEditor(item: AttachedFileItem, mode: 'replace' | 'append') {
+		if (loadingFileId) return;
+		loadingFileId = item.id;
+		try {
+			const maxLoadBytes = 2 * 1024 * 1024;
+			const text =
+				item.size > maxLoadBytes
+					? await item.file.slice(0, maxLoadBytes).text()
+					: await item.file.text();
+
+			if (mode === 'append' && editorContent.trim()) {
+				editorContent = `${editorContent.trimEnd()}\n${text}`;
+				editorLoadedFilename = `${editorLoadedFilename ? `${editorLoadedFilename} + ` : ''}${item.name}`;
+			} else {
+				editorContent = text;
+				editorLoadedFilename = item.name;
+				editorFormatSelector = item.extension === 'CSV' ? 'csv' : 'json';
+			}
+
+			setSession('editor');
+			appendLog('EDITOR', `${mode === 'append' ? 'Appended' : 'Loaded'} "${item.name}" into Text Editor`);
+			notify(
+				'info',
+				mode === 'append' ? 'APPENDED TO EDITOR' : 'LOADED IN EDITOR',
+				`${item.name}${item.size > maxLoadBytes ? ' (truncated to 2 MB for editor performance)' : ''}`
+			);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Unable to read file text';
+			notify('error', 'READ FAILED', msg);
+		} finally {
+			loadingFileId = null;
+		}
+	}
+
+	function handleLoadContentToEditor(filename: string, content: string, format: 'csv' | 'json') {
+		editorContent = content;
+		editorLoadedFilename = filename;
+		editorFormatSelector = format;
+		setSession('editor');
+		appendLog('EDITOR', `Opened "${filename}" (${format.toUpperCase()}) in Text Editor`);
+		notify('info', 'OPENED IN EDITOR', `Loaded ${filename} into Text Editor.`);
 	}
 
 	async function ensureRustReady(mode: 'editor' | 'uploader'): Promise<boolean> {
@@ -449,6 +555,12 @@
 			const digest = savedMeta?.sha256 || fallbackDigest;
 			const summary = `${format.label} · ${formatBytes(savedMeta?.bytes ?? editorByteSize)} · ${editorDataAnalysis.recordCount} rec -> media/${savedRel}`;
 
+			sessionOriginalNames = {
+				...sessionOriginalNames,
+				[savedRel]: editorLoadedFilename || filename
+			};
+			latestUploadedPaths = [savedRel, ...latestUploadedPaths.filter((p) => p !== savedRel)].slice(0, 2000);
+
 			editorReceipt = {
 				id: `ed-${Date.now()}`,
 				session: 'editor',
@@ -469,6 +581,7 @@
 				5200
 			);
 			await refreshRustHealth(false);
+			await refreshMediaInventory(true);
 		} catch (err) {
 			editorReceipt = null;
 			const msg = err instanceof Error ? err.message : 'Unable to upload editor buffer to Rust';
@@ -501,6 +614,7 @@
 			targetDir: '',
 			typeDirs: [],
 			savedPaths: [],
+			savedFiles: [],
 			errors: []
 		};
 
@@ -553,6 +667,29 @@
 					submittedAt: formatTimestamp()
 				};
 
+				// Track saved server paths and original filename mappings for post-upload Merge & Vault
+				if (result.savedFiles.length > 0) {
+					const nextMap = { ...sessionOriginalNames };
+					const savedByOrigName = new Map<string, string>();
+					const batchPaths: string[] = [];
+					for (const sf of result.savedFiles) {
+						nextMap[sf.relative_path] = sf.original_name;
+						batchPaths.push(sf.relative_path);
+						savedByOrigName.set(sf.original_name, sf.relative_path);
+					}
+					sessionOriginalNames = nextMap;
+					latestUploadedPaths = batchPaths;
+					attachedFiles = attachedFiles.map((item) => {
+						const key = item.relativePath || item.name;
+						const storedRel = savedByOrigName.get(key) ?? savedByOrigName.get(item.name);
+						return storedRel
+							? { ...item, uploadedToMedia: true, storedRelativePath: storedRel }
+							: item;
+					});
+				} else if (result.savedPaths.length > 0) {
+					latestUploadedPaths = [...result.savedPaths];
+				}
+
 				if (result.failedFiles > 0) {
 					const reason = result.errors[0] ?? 'check server log';
 					uploadErrorMsg = `${result.failedFiles} file(s) failed: ${reason}`;
@@ -575,6 +712,7 @@
 			}
 
 			await refreshRustHealth(false);
+			await refreshMediaInventory(true);
 		} catch (err) {
 			uploaderReceipt = null;
 			if (err instanceof DOMException && err.name === 'AbortError') {
@@ -595,6 +733,90 @@
 
 	function handleCancelUpload() {
 		uploadAbortController?.abort();
+	}
+
+	async function handleRunMerge(req: MergeRequest) {
+		if (isMerging) return;
+		const liveHealth = await fetchRustHealth();
+		rustHealth = liveHealth;
+		if (!liveHealth?.ok) {
+			const msg = 'Rust backend is OFFLINE. Start the backend service to merge uploaded files.';
+			mergeError = msg;
+			notify('error', 'RUST ENGINE OFFLINE', msg, 5500);
+			return;
+		}
+
+		isMerging = true;
+		mergeError = null;
+		appendLog('SUBMIT', `Merging uploaded files (${req.mode.toUpperCase()}) into single unified dataset...`);
+
+		try {
+			const result = await mergeUploadedMedia(req);
+			lastMergeResult = result;
+			sessionOriginalNames = {
+				...sessionOriginalNames,
+				[result.stored_file.relative_path]: `unified-${result.output_format}.${result.output_format}`
+			};
+
+			appendLog(
+				'SUBMIT',
+				`[MERGED ${result.output_format.toUpperCase()}] ${result.merged_file_count} file(s) -> ${result.record_count} record(s) saved to media/${result.stored_file.relative_path}`
+			);
+			notify(
+				result.skipped_count > 0 ? 'warning' : 'success',
+				'UNIFIED MERGE COMPLETE',
+				`Merged ${result.merged_file_count} file(s) (${result.record_count} rec) -> media/${result.stored_file.relative_path} (${formatBytes(result.stored_file.bytes)}).`,
+				5500
+			);
+			await refreshMediaInventory(true);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Unable to merge uploaded files';
+			mergeError = msg;
+			appendLog('WARN', `Merge failed: ${msg}`);
+			notify('error', 'MERGE FAILED', msg, 6000);
+		} finally {
+			isMerging = false;
+		}
+	}
+
+	async function handleQuickPostUploadMerge(scope: 'latest' | 'all', mode: MergeMode) {
+		const targetPaths =
+			scope === 'latest' && latestUploadedPaths.length > 0
+				? latestUploadedPaths.filter((p) => {
+						if (mode === 'csv') return p.endsWith('.csv');
+						if (mode === 'json') return p.endsWith('.json');
+						return p.endsWith('.csv') || p.endsWith('.json');
+					})
+				: undefined;
+
+		setSession('merge');
+		await handleRunMerge({
+			mode,
+			paths: targetPaths,
+			include_source: false,
+			deduplicate: false,
+			skip_invalid: true,
+			pretty_json: true
+		});
+	}
+
+	async function handleDeleteMediaPaths(paths: string[]) {
+		if (paths.length === 0) return;
+		try {
+			const res = await deleteMediaFiles(paths);
+			const deletedSet = new Set(res.deleted);
+			latestUploadedPaths = latestUploadedPaths.filter((p) => !deletedSet.has(p));
+			appendLog('FILE', `Deleted ${res.deleted_count} file(s) from media/`);
+			notify(
+				res.errors.length > 0 ? 'warning' : 'info',
+				'MEDIA FILES DELETED',
+				`Deleted ${res.deleted_count} file(s) from server media/.`
+			);
+			await refreshMediaInventory(true);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Failed deleting media files';
+			notify('error', 'DELETE FAILED', msg);
+		}
 	}
 
 	function clearLogs() {
@@ -630,40 +852,47 @@
 			</p>
 		</div>
 
-		<div class="switch-cluster" role="group" aria-label="Attack input session switch">
+		<div class="switch-cluster" role="tablist" aria-label="Console workspace mode">
 			<button
 				type="button"
+				role="tab"
+				aria-selected={activeSession === 'uploader'}
 				class="session-opt"
 				class:session-opt-active={activeSession === 'uploader'}
-				aria-pressed={activeSession === 'uploader'}
 				onclick={() => setSession('uploader')}
 			>
 				<CyberIcon name="upload" size={14} />
 				<span>File Uploader</span>
+				{#if attachedFiles.length > 0}
+					<span class="tab-count mono">{attachedFiles.length}</span>
+				{/if}
 			</button>
 
 			<button
 				type="button"
-				role="switch"
-				aria-checked={activeSession === 'editor'}
-				aria-label="Toggle between File Uploader and Text Editor session"
-				class="cyber-switch"
-				class:switch-editor={activeSession === 'editor'}
-				onclick={toggleSessionSwitch}
-				title="Switch active session"
-			>
-				<span class="switch-thumb"></span>
-			</button>
-
-			<button
-				type="button"
+				role="tab"
+				aria-selected={activeSession === 'editor'}
 				class="session-opt"
 				class:session-opt-active={activeSession === 'editor'}
-				aria-pressed={activeSession === 'editor'}
 				onclick={() => setSession('editor')}
 			>
 				<CyberIcon name="code" size={14} />
 				<span>Text Editor</span>
+			</button>
+
+			<button
+				type="button"
+				role="tab"
+				aria-selected={activeSession === 'merge'}
+				class="session-opt"
+				class:session-opt-active={activeSession === 'merge'}
+				onclick={() => setSession('merge')}
+			>
+				<CyberIcon name="layers" size={14} />
+				<span>Merge &amp; Vault</span>
+				{#if uploadedSourceTotal > 0}
+					<span class="tab-count tab-count-ready mono">{uploadedSourceTotal}</span>
+				{/if}
 			</button>
 		</div>
 
@@ -679,6 +908,33 @@
 		</div>
 	</section>
 
+	<!-- Subtle 3-Step Pipeline Indicator -->
+	<div class="workflow-strip mono" aria-label="Dataset workflow steps">
+		<span class="wf-step" class:wf-active={activeSession !== 'merge'} class:wf-done={uploadedSourceTotal > 0}>
+			<span class="wf-num">1</span>
+			<span>Queue or Author CSV / JSON</span>
+		</span>
+		<span class="wf-arrow" aria-hidden="true">-&gt;</span>
+		<span class="wf-step" class:wf-active={isUploadingToRust || isSubmittingEditor} class:wf-done={uploadedSourceTotal > 0}>
+			<span class="wf-num">2</span>
+			<span>Upload to media/ ({uploadedSourceTotal} saved)</span>
+		</span>
+		<span class="wf-arrow" aria-hidden="true">-&gt;</span>
+		<button
+			type="button"
+			class="wf-step wf-step-btn"
+			class:wf-active={activeSession === 'merge'}
+			class:wf-done={mediaMergedCount > 0}
+			onclick={() => setSession('merge')}
+			title={uploadedSourceTotal > 0
+				? 'Open Merge & Vault to combine uploaded files into one'
+				: 'Upload files first to unlock merging'}
+		>
+			<span class="wf-num">3</span>
+			<span>Merge into 1 Unified File ({mediaMergedCount})</span>
+		</button>
+	</div>
+
 	<!-- Active Session Workspace + Session-Scoped Analyzer & Submit -->
 	<div class="session-workspace">
 		<div class="primary-pane">
@@ -686,18 +942,22 @@
 				<UniversalHtmlEditor
 					bind:value={editorContent}
 					bind:formatSelector={editorFormatSelector}
+					activeFilename={editorLoadedFilename}
 					theme={themeCtx?.current ?? 'dark'}
 					onLog={appendLog}
+					onSubmitToMedia={handleSubmitTextEditor}
 				/>
-			{:else}
+			{:else if activeSession === 'uploader'}
 				<FileDropzone
 					files={attachedFiles}
 					{selectedFileId}
+					{loadingFileId}
 					onAddFiles={handleAddFiles}
 					onRemoveFile={handleRemoveFile}
 					onRemoveFiles={handleRemoveFiles}
 					onClearFiles={handleClearFiles}
 					onSelectFile={(id) => (selectedFileId = id)}
+					onLoadToEditor={handleLoadQueuedFileToEditor}
 				/>
 
 				<FilePreviewStage
@@ -706,6 +966,29 @@
 					theme={themeCtx?.current ?? 'dark'}
 					onSelectFile={(id) => (selectedFileId = id)}
 					onEnsurePrepared={ensureFilesPrepared}
+				/>
+			{:else}
+				<UploadedMergePanel
+					{mediaEntries}
+					csvCount={mediaCsvCount}
+					jsonCount={mediaJsonCount}
+					mergedCount={mediaMergedCount}
+					totalBytes={mediaTotalBytes}
+					queuedCount={attachedFiles.length}
+					{isLoadingMedia}
+					{isMerging}
+					{latestUploadedPaths}
+					{sessionOriginalNames}
+					{lastMergeResult}
+					{mergeError}
+					theme={themeCtx?.current ?? 'dark'}
+					onRefreshMedia={() => refreshMediaInventory(false)}
+					onRunMerge={handleRunMerge}
+					onDeleteMediaPaths={handleDeleteMediaPaths}
+					onLoadContentToEditor={handleLoadContentToEditor}
+					onSwitchToUploader={() => setSession('uploader')}
+					onSwitchToEditor={() => setSession('editor')}
+					onLog={appendLog}
 				/>
 			{/if}
 		</div>
@@ -836,11 +1119,21 @@
 								</div>
 								<div class="receipt-line mono">{editorReceipt.summary}</div>
 								<div class="receipt-hash mono">SHA-256: {editorReceipt.digest.slice(0, 24)}...</div>
+								{#if uploadedSourceTotal > 0}
+									<button
+										type="button"
+										class="cyber-btn btn-compact merge-jump-btn"
+										onclick={() => setSession('merge')}
+									>
+										<CyberIcon name="layers" size={13} />
+										<span>Merge Uploaded Files ({uploadedSourceTotal}) -></span>
+									</button>
+								{/if}
 							</div>
 						{/if}
 					</div>
 				</section>
-			{:else}
+			{:else if activeSession === 'uploader'}
 				<!-- SESSION B: FILE UPLOADER INSPECTOR & SUBMIT -->
 				<section class="cyber-panel analyzer-panel" aria-labelledby="uploader-analyzer-heading">
 					<header class="cyber-panel-header">
@@ -1029,6 +1322,167 @@
 								<div class="receipt-hash mono">Manifest: {uploaderReceipt.digest.slice(0, 24)}...</div>
 							</div>
 						{/if}
+
+						{#if uploadedSourceTotal > 0}
+							<div class="post-upload-merge-card">
+								<div class="pum-head">
+									<CyberIcon name="layers" size={14} />
+									<span>Ready to Merge Uploaded Data</span>
+									<span class="cyber-badge cyber-badge-csv">{uploadedSourceTotal} in media/</span>
+								</div>
+								<p class="pum-desc">
+									Combine uploaded CSV or JSON files into 1 unified file right now or open Merge &amp; Vault for custom options.
+								</p>
+								<div class="pum-actions">
+									{#if latestCsvCount > 0}
+										<button
+											type="button"
+											class="cyber-btn cyber-btn-primary btn-compact"
+											disabled={isMerging}
+											onclick={() => handleQuickPostUploadMerge('latest', 'csv')}
+										>
+											<CyberIcon name="layers" size={13} />
+											<span>Merge Latest CSV ({latestCsvCount}) -> 1 .CSV</span>
+										</button>
+									{:else if mediaCsvCount > 0}
+										<button
+											type="button"
+											class="cyber-btn btn-compact"
+											disabled={isMerging}
+											onclick={() => handleQuickPostUploadMerge('all', 'csv')}
+										>
+											<CyberIcon name="layers" size={13} />
+											<span>Merge All CSV ({mediaCsvCount}) -> 1 .CSV</span>
+										</button>
+									{/if}
+
+									{#if latestJsonCount > 0}
+										<button
+											type="button"
+											class="cyber-btn cyber-btn-primary btn-compact"
+											disabled={isMerging}
+											onclick={() => handleQuickPostUploadMerge('latest', 'json')}
+										>
+											<CyberIcon name="layers" size={13} />
+											<span>Merge Latest JSON ({latestJsonCount}) -> 1 .JSON</span>
+										</button>
+									{:else if mediaJsonCount > 0}
+										<button
+											type="button"
+											class="cyber-btn btn-compact"
+											disabled={isMerging}
+											onclick={() => handleQuickPostUploadMerge('all', 'json')}
+										>
+											<CyberIcon name="layers" size={13} />
+											<span>Merge All JSON ({mediaJsonCount}) -> 1 .JSON</span>
+										</button>
+									{/if}
+
+									{#if mediaCsvCount > 0 && mediaJsonCount > 0}
+										<button
+											type="button"
+											class="cyber-btn btn-compact"
+											disabled={isMerging}
+											onclick={() => handleQuickPostUploadMerge('all', 'all_to_json')}
+										>
+											<CyberIcon name="layers" size={13} />
+											<span>Unify All CSV + JSON -> 1 .JSON</span>
+										</button>
+									{/if}
+
+									<button
+										type="button"
+										class="cyber-btn cyber-btn-ghost btn-compact"
+										onclick={() => setSession('merge')}
+									>
+										<span>Open Merge &amp; Vault Studio -></span>
+									</button>
+								</div>
+							</div>
+						{/if}
+					</div>
+				</section>
+			{:else}
+				<!-- SESSION C: MERGE & VAULT SUMMARY RAIL -->
+				<section class="cyber-panel analyzer-panel" aria-labelledby="merge-rail-heading">
+					<header class="cyber-panel-header">
+						<div class="terminal-label" id="merge-rail-heading">
+							<CyberIcon name="database" size={16} />
+							<span>Server Vault Summary</span>
+						</div>
+						{@render engineBadge()}
+					</header>
+
+					<div class="analyzer-body">
+						<div class="stat-grid">
+							<div class="stat-tile">
+								<span class="stat-label">Uploaded CSV</span>
+								<span class="stat-val display-font">{mediaCsvCount}</span>
+							</div>
+							<div class="stat-tile">
+								<span class="stat-label">Uploaded JSON</span>
+								<span class="stat-val display-font">{mediaJsonCount}</span>
+							</div>
+							<div class="stat-tile">
+								<span class="stat-label">Merged Outputs</span>
+								<span class="stat-val display-font stat-ok">{mediaMergedCount}</span>
+							</div>
+							<div class="stat-tile">
+								<span class="stat-label">Vault Size</span>
+								<span class="stat-val display-font">{formatBytes(mediaTotalBytes)}</span>
+							</div>
+						</div>
+
+						<div class="digest-box">
+							<div class="digest-head">
+								<span class="digest-label">Merged Output Folder</span>
+								<span class="digest-dest mono">media/merged/&lt;sha256(ts:ext)&gt;.csv|json</span>
+							</div>
+							<div class="digest-hash mono">
+								Rule: Only uploaded source files in media/csv/ &amp; media/json/ are eligible for merging.
+							</div>
+						</div>
+
+						{#if lastMergeResult}
+							<div class="receipt-card" role="status">
+								<div class="receipt-title">
+									<CyberIcon name="check" size={14} />
+									<span>Last Unified File</span>
+									<span class="receipt-time mono">{lastMergeResult.duration_ms}ms</span>
+								</div>
+								<div class="receipt-line mono">
+									{lastMergeResult.merged_file_count} file(s) -> {lastMergeResult.record_count} rec · {formatBytes(lastMergeResult.stored_file.bytes)}
+								</div>
+								<div class="receipt-hash mono">media/{lastMergeResult.stored_file.relative_path}</div>
+								<a
+									href={getMediaDownloadUrl(lastMergeResult.stored_file.relative_path)}
+									download={lastMergeResult.stored_file.original_name}
+									class="cyber-btn cyber-btn-primary btn-compact merge-jump-btn"
+								>
+									<CyberIcon name="download" size={13} />
+									<span>Download Unified .{lastMergeResult.output_format.toUpperCase()}</span>
+								</a>
+							</div>
+						{/if}
+
+						<div class="submit-box">
+							<button
+								type="button"
+								class="cyber-btn reset-btn"
+								onclick={() => setSession('uploader')}
+							>
+								<CyberIcon name="upload" size={14} />
+								<span>Upload More Files</span>
+							</button>
+							<button
+								type="button"
+								class="cyber-btn cyber-btn-ghost reset-btn"
+								onclick={() => setSession('editor')}
+							>
+								<CyberIcon name="code" size={14} />
+								<span>Open Text Editor</span>
+							</button>
+						</div>
 					</div>
 				</section>
 			{/if}
@@ -1171,30 +1625,103 @@
 		box-shadow: 0 2px 10px rgba(37, 99, 235, 0.25);
 	}
 
-	.cyber-switch {
-		position: relative;
-		width: 44px;
-		height: 24px;
-		padding: 3px;
+	.tab-count {
+		padding: 0.08rem 0.38rem;
 		border-radius: 999px;
-		border: 1px solid var(--border-mid);
-		background: var(--bg-input);
+		font-size: 0.65rem;
+		font-weight: 700;
+		background: var(--badge-bg);
+		border: 1px solid var(--border-dim);
+		color: var(--text-primary);
+	}
+
+	.tab-count-ready {
+		background: var(--csv-bg);
+		border-color: var(--csv-border);
+		color: var(--csv-accent);
+	}
+
+	.session-opt-active .tab-count {
+		background: rgba(255, 255, 255, 0.22);
+		border-color: rgba(255, 255, 255, 0.35);
+		color: #ffffff;
+	}
+
+	.workflow-strip {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.4rem 0.6rem;
+		padding: 0.45rem 0.85rem;
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+		font-size: 0.7rem;
+		color: var(--text-muted);
+	}
+
+	.wf-step {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.38rem;
+		padding: 0.14rem 0.45rem;
+		border-radius: 999px;
+		border: 1px solid transparent;
+	}
+
+	.wf-step-btn {
+		background: transparent;
+		font-family: inherit;
+		font-size: inherit;
+		color: inherit;
 		cursor: pointer;
-		flex-shrink: 0;
+		transition: all 140ms ease;
 	}
 
-	.switch-thumb {
-		display: block;
-		width: 16px;
-		height: 16px;
+	.wf-step-btn:hover {
+		border-color: var(--cyber-sky);
+		color: var(--text-heading);
+	}
+
+	.wf-num {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 17px;
+		height: 17px;
 		border-radius: 999px;
-		background: var(--cyber-sky);
-		transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
-		transform: translateX(0);
+		font-size: 0.64rem;
+		font-weight: 700;
+		background: var(--bg-input);
+		border: 1px solid var(--border-dim);
+		color: var(--text-secondary);
 	}
 
-	.cyber-switch.switch-editor .switch-thumb {
-		transform: translateX(20px);
+	.wf-step.wf-done {
+		color: var(--csv-accent);
+	}
+
+	.wf-step.wf-done .wf-num {
+		background: var(--csv-bg);
+		border-color: var(--csv-border);
+		color: var(--csv-accent);
+	}
+
+	.wf-step.wf-active {
+		color: var(--text-heading);
+		background: var(--bg-hover);
+		border-color: var(--border-mid);
+	}
+
+	.wf-step.wf-active .wf-num {
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+		border-color: transparent;
+		color: #ffffff;
+	}
+
+	.wf-arrow {
+		color: var(--text-muted);
+		opacity: 0.65;
 	}
 
 	.session-field {
@@ -1230,6 +1757,60 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.95rem;
+	}
+
+	@media (min-width: 1121px) {
+		.inspector-rail {
+			position: sticky;
+			top: 4.35rem;
+		}
+	}
+
+	.btn-compact {
+		padding: 0.34rem 0.62rem;
+		font-size: 0.72rem;
+	}
+
+	.merge-jump-btn {
+		margin-top: 0.35rem;
+		width: 100%;
+	}
+
+	.post-upload-merge-card {
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+		padding: 0.75rem 0.82rem;
+		border-radius: var(--radius-md);
+		border: 1px solid var(--badge-cyan-border);
+		background: var(--bg-dropzone-active);
+	}
+
+	.pum-head {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.38rem;
+		font-size: 0.79rem;
+		font-weight: 700;
+		color: var(--text-heading);
+	}
+
+	.pum-desc {
+		margin: 0;
+		font-size: 0.74rem;
+		color: var(--text-secondary);
+		line-height: 1.42;
+	}
+
+	.pum-actions {
+		display: flex;
+		flex-direction: column;
+		gap: 0.38rem;
+	}
+
+	.pum-actions .cyber-btn {
+		width: 100%;
 	}
 
 	.analyzer-body {
@@ -1615,6 +2196,7 @@
 		}
 		.switch-cluster {
 			width: 100%;
+			flex-wrap: wrap;
 			justify-content: space-between;
 		}
 		.session-opt {

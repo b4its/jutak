@@ -34,30 +34,45 @@
 					<CyberIcon name="upload" size={18} />
 					<div>
 						<div class="feat-title">Batch CSV &amp; JSON Upload</div>
-						<div class="feat-sub">Drag &amp; drop thousands of .csv/.json files with live validation and Rust disk streaming.</div>
+						<div class="feat-sub">Drag &amp; drop files or folders of .csv/.json datasets with live validation and Rust disk streaming.</div>
 					</div>
 				</div>
 				<div class="feature-chip chip-json">
 					<CyberIcon name="code" size={18} />
 					<div>
 						<div class="feat-title">Interactive Studio Editor</div>
-						<div class="feat-sub">Syntax highlighting, JSON array table/tree explorer, CSV sheet preview, and instant formatting.</div>
+						<div class="feat-sub">JSON tree &amp; table explorer, CSV sheet preview, format/minify tools, and instant JSON/CSV conversion.</div>
+					</div>
+				</div>
+				<div class="feature-chip chip-csv">
+					<CyberIcon name="layers" size={18} />
+					<div>
+						<div class="feat-title">Merge Uploaded Datasets</div>
+						<div class="feat-sub">After uploading to <code>media/</code>, unify all CSV or JSON files into one clean, downloadable dataset.</div>
 					</div>
 				</div>
 				<div class="feature-chip">
 					<CyberIcon name="shield" size={18} />
 					<div>
 						<div class="feat-title">Strict Type Enforcement</div>
-						<div class="feat-sub">Automatically validates format structure and rejects unsupported extensions with real-time alerts.</div>
+						<div class="feat-sub">Validates structure, aligns CSV headers cleanly, and tracks SHA-256 hashes with real-time alerts.</div>
 					</div>
 				</div>
 			</div>
 
 			<div class="hub-actions">
-				<a href="/attack" class="cyber-btn cyber-btn-primary launch-btn">
-					<CyberIcon name="play" size={15} />
-					<span>Open Data Console</span>
+				<a href="/attack?mode=uploader" class="cyber-btn cyber-btn-primary launch-btn">
+					<CyberIcon name="upload" size={15} />
+					<span>Upload &amp; Merge Files</span>
 					<CyberIcon name="chevron-right" size={15} />
+				</a>
+				<a href="/attack?mode=editor" class="cyber-btn launch-btn">
+					<CyberIcon name="code" size={15} />
+					<span>Open Studio Editor</span>
+				</a>
+				<a href="/attack?mode=merge" class="cyber-btn cyber-btn-ghost launch-btn">
+					<CyberIcon name="layers" size={15} />
+					<span>Merge &amp; Vault</span>
 				</a>
 			</div>
 		</div>
@@ -133,7 +148,7 @@
 
 	.hub-features {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 0.75rem;
 	}
 
@@ -169,7 +184,17 @@
 		line-height: 1.45;
 	}
 
+	.feat-sub code {
+		font-family: var(--font-mono);
+		font-size: 0.74rem;
+		color: var(--cyber-sky);
+	}
+
 	.hub-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.6rem;
 		padding-top: 0.35rem;
 	}
 
@@ -179,6 +204,9 @@
 	}
 
 	@media (max-width: 640px) {
+		.hub-features {
+			grid-template-columns: 1fr;
+		}
 		.hub-wrap {
 			min-height: auto;
 			padding: 0.5rem 0;

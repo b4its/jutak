@@ -1,0 +1,1491 @@
+<script lang="ts">
+	import { getContext } from 'svelte';
+	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
+	import {
+		buildPreviewSrcDoc,
+		fetchMediaFilePreview,
+		formatBytes,
+		getMediaDownloadUrl,
+		type MediaEntryInfo,
+		type MergeMode,
+		type MergeRequest,
+		type MergeResponse
+	} from '#lib/utils/attackHelpers.ts';
+
+	type VaultFilter = 'all' | 'csv' | 'json' | 'merged';
+	type MergeScope = 'all' | 'latest' | 'selected';
+	type PreviewTab = 'render' | 'raw';
+
+	interface InspectedMediaItem {
+		relativePath: string;
+		filename: string;
+		fileType: 'csv' | 'json';
+		size: number;
+		content: string;
+		truncated: boolean;
+		recordCount?: number;
+		fieldCount?: number;
+		mergedFileCount?: number;
+		skippedCount?: number;
+		skippedFiles?: string[];
+		durationMs?: number;
+		isMergedOutput: boolean;
+	}
+
+	interface Props {
+		mediaEntries: MediaEntryInfo[];
+		csvCount: number;
+		jsonCount: number;
+		mergedCount: number;
+		totalBytes: number;
+		queuedCount?: number;
+		isLoadingMedia?: boolean;
+		isMerging?: boolean;
+		latestUploadedPaths?: string[];
+		sessionOriginalNames?: Record<string, string>;
+		lastMergeResult?: MergeResponse | null;
+		mergeError?: string | null;
+		theme?: 'dark' | 'light';
+		onRefreshMedia: () => void;
+		onRunMerge: (req: MergeRequest) => Promise<void> | void;
+		onDeleteMediaPaths: (paths: string[]) => Promise<void> | void;
+		onLoadContentToEditor: (filename: string, content: string, format: 'csv' | 'json') => void;
+		onSwitchToUploader: () => void;
+		onSwitchToEditor: () => void;
+		onLog?: (level: string, msg: string) => void;
+	}
+
+	let {
+		mediaEntries,
+		csvCount,
+		jsonCount,
+		mergedCount,
+		totalBytes,
+		queuedCount = 0,
+		isLoadingMedia = false,
+		isMerging = false,
+		latestUploadedPaths = [],
+		sessionOriginalNames = {},
+		lastMergeResult = null,
+		mergeError = null,
+		theme = 'dark',
+		onRefreshMedia,
+		onRunMerge,
+		onDeleteMediaPaths,
+		onLoadContentToEditor,
+		onSwitchToUploader,
+		onSwitchToEditor,
+		onLog
+	}: Props = $props();
+
+	const toastCtx = getContext<{
+		push: (input: { level?: ToastLevel; title: string; message: string; durationMs?: number }) => void;
+	} | undefined>('jutak-toast');
+
+	function notify(level: ToastLevel, title: string, message: string, durationMs = 4200) {
+		toastCtx?.push({ level, title, message, durationMs });
+	}
+
+	let vaultFilter: VaultFilter = $state('all');
+	let searchQuery = $state('');
+	let checkedPaths = $state<Record<string, boolean>>({});
+
+	let mergeScope: MergeScope = $state('all');
+	let selectedMode: MergeMode = $state('csv');
+	let userPickedMode = $state(false);
+	let includeSource = $state(false);
+	let deduplicate = $state(false);
+
+	let previewTab: PreviewTab = $state('render');
+	let previewDark = $state(true);
+	let lastSyncedTheme: 'dark' | 'light' | null = null;
+	let customPreview: InspectedMediaItem | null = $state(null);
+	let loadingPreviewPath: string | null = $state(null);
+	let copiedPreview = $state(false);
+	let lastAutoShownMergePath: string | null = null;
+
+	$effect(() => {
+		if (theme !== lastSyncedTheme) {
+			lastSyncedTheme = theme;
+			previewDark = theme === 'dark';
+		}
+	});
+
+	let sourceEntries = $derived(mediaEntries.filter((e) => e.category !== 'merged'));
+	let sourceTotalCount = $derived(csvCount + jsonCount);
+
+	let latestSet = $derived(new Set(latestUploadedPaths));
+	let latestSourceEntries = $derived(
+		sourceEntries.filter((e) => latestSet.has(e.relative_path))
+	);
+
+	let selectedSourcePaths = $derived(
+		sourceEntries.filter((e) => checkedPaths[e.relative_path]).map((e) => e.relative_path)
+	);
+	let selectedVaultPaths = $derived(
+		mediaEntries.filter((e) => checkedPaths[e.relative_path]).map((e) => e.relative_path)
+	);
+
+	// Prune stale selections when entries change
+	$effect(() => {
+		const valid = new Set(mediaEntries.map((e) => e.relative_path));
+		let changed = false;
+		const next: Record<string, boolean> = {};
+		for (const [path, val] of Object.entries(checkedPaths)) {
+			if (val && valid.has(path)) {
+				next[path] = true;
+			} else if (val) {
+				changed = true;
+			}
+		}
+		if (changed) {
+			checkedPaths = next;
+		}
+	});
+
+	// Fallback if 'latest' or 'selected' becomes empty
+	$effect(() => {
+		if (mergeScope === 'latest' && latestUploadedPaths.length === 0) {
+			mergeScope = 'all';
+		}
+	});
+
+	let effectiveScopeCounts = $derived.by(() => {
+		if (mergeScope === 'latest') {
+			let c = 0;
+			let j = 0;
+			for (const p of latestUploadedPaths) {
+				if (p.endsWith('.csv')) c++;
+				else if (p.endsWith('.json')) j++;
+			}
+			return { csv: c, json: j, total: c + j };
+		}
+		if (mergeScope === 'selected') {
+			let c = 0;
+			let j = 0;
+			for (const p of selectedSourcePaths) {
+				if (p.endsWith('.csv')) c++;
+				else if (p.endsWith('.json')) j++;
+			}
+			return { csv: c, json: j, total: c + j };
+		}
+		return { csv: csvCount, json: jsonCount, total: csvCount + jsonCount };
+	});
+
+	// Smart auto-default merge mode based on available uploaded files
+	$effect(() => {
+		const { csv, json } = effectiveScopeCounts;
+		if (!userPickedMode) {
+			if (csv > 0 && json === 0) {
+				selectedMode = 'csv';
+			} else if (json > 0 && csv === 0) {
+				selectedMode = 'json';
+			} else if (csv > 0 && json > 0) {
+				selectedMode = 'all_to_json';
+			}
+		} else {
+			if (selectedMode === 'csv' && csv === 0 && json > 0) {
+				selectedMode = 'json';
+			} else if (selectedMode === 'json' && json === 0 && csv > 0) {
+				selectedMode = 'csv';
+			}
+		}
+	});
+
+	// Automatically display preview when a new merge finishes
+	$effect(() => {
+		if (
+			lastMergeResult &&
+			lastMergeResult.stored_file.relative_path !== lastAutoShownMergePath
+		) {
+			lastAutoShownMergePath = lastMergeResult.stored_file.relative_path;
+			customPreview = {
+				relativePath: lastMergeResult.stored_file.relative_path,
+				filename: lastMergeResult.stored_file.original_name,
+				fileType: lastMergeResult.output_format,
+				size: lastMergeResult.stored_file.bytes,
+				content: lastMergeResult.preview_text,
+				truncated: lastMergeResult.preview_truncated,
+				recordCount: lastMergeResult.record_count,
+				fieldCount: lastMergeResult.field_count,
+				mergedFileCount: lastMergeResult.merged_file_count,
+				skippedCount: lastMergeResult.skipped_count,
+				skippedFiles: lastMergeResult.skipped_files,
+				durationMs: lastMergeResult.duration_ms,
+				isMergedOutput: true
+			};
+			previewTab = 'render';
+		}
+	});
+
+	let modeTargetCount = $derived.by(() => {
+		const { csv, json, total } = effectiveScopeCounts;
+		if (selectedMode === 'csv') return csv;
+		if (selectedMode === 'json') return json;
+		return total;
+	});
+
+	let filteredEntries = $derived.by(() => {
+		const q = searchQuery.trim().toLowerCase();
+		return mediaEntries.filter((entry) => {
+			if (vaultFilter === 'csv' && (entry.category === 'merged' || entry.file_type !== 'csv')) {
+				return false;
+			}
+			if (vaultFilter === 'json' && (entry.category === 'merged' || entry.file_type !== 'json')) {
+				return false;
+			}
+			if (vaultFilter === 'merged' && entry.category !== 'merged') {
+				return false;
+			}
+			if (!q) return true;
+			const orig = (sessionOriginalNames[entry.relative_path] ?? '').toLowerCase();
+			return (
+				entry.filename.toLowerCase().includes(q) ||
+				entry.relative_path.toLowerCase().includes(q) ||
+				orig.includes(q)
+			);
+		});
+	});
+
+	let allFilteredChecked = $derived(
+		filteredEntries.length > 0 &&
+			filteredEntries.every((e) => Boolean(checkedPaths[e.relative_path]))
+	);
+
+	function pickMode(mode: MergeMode) {
+		userPickedMode = true;
+		selectedMode = mode;
+	}
+
+	function toggleSelectAllFiltered() {
+		const next = { ...checkedPaths };
+		if (allFilteredChecked) {
+			for (const e of filteredEntries) {
+				delete next[e.relative_path];
+			}
+		} else {
+			for (const e of filteredEntries) {
+				next[e.relative_path] = true;
+			}
+		}
+		checkedPaths = next;
+	}
+
+	function toggleRowChecked(path: string) {
+		const next = { ...checkedPaths };
+		if (next[path]) {
+			delete next[path];
+		} else {
+			next[path] = true;
+		}
+		checkedPaths = next;
+	}
+
+	async function executeMerge() {
+		if (isMerging || modeTargetCount === 0) return;
+
+		let paths: string[] | undefined;
+		if (mergeScope === 'latest') {
+			paths = latestUploadedPaths.filter((p) => {
+				if (selectedMode === 'csv') return p.endsWith('.csv');
+				if (selectedMode === 'json') return p.endsWith('.json');
+				return p.endsWith('.csv') || p.endsWith('.json');
+			});
+		} else if (mergeScope === 'selected') {
+			paths = selectedSourcePaths.filter((p) => {
+				if (selectedMode === 'csv') return p.endsWith('.csv');
+				if (selectedMode === 'json') return p.endsWith('.json');
+				return p.endsWith('.csv') || p.endsWith('.json');
+			});
+		}
+
+		await onRunMerge({
+			mode: selectedMode,
+			paths,
+			include_source: includeSource,
+			deduplicate,
+			skip_invalid: true,
+			pretty_json: true
+		});
+	}
+
+	async function handlePreviewEntry(entry: MediaEntryInfo) {
+		if (loadingPreviewPath) return;
+		loadingPreviewPath = entry.relative_path;
+		try {
+			const res = await fetchMediaFilePreview(entry.relative_path);
+			customPreview = {
+				relativePath: res.relative_path,
+				filename: sessionOriginalNames[res.relative_path] || res.filename,
+				fileType: res.file_type,
+				size: res.size,
+				content: res.content,
+				truncated: res.truncated,
+				isMergedOutput: entry.category === 'merged'
+			};
+			previewTab = 'render';
+			onLog?.('FILE', `Previewing uploaded media/${res.relative_path}`);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Unable to preview file';
+			notify('error', 'PREVIEW FAILED', msg);
+		} finally {
+			loadingPreviewPath = null;
+		}
+	}
+
+	async function handleCopyPreview() {
+		if (!customPreview?.content) return;
+		try {
+			await navigator.clipboard.writeText(customPreview.content);
+			copiedPreview = true;
+			notify('success', 'COPIED TO CLIPBOARD', `Copied ${customPreview.filename} preview.`);
+			setTimeout(() => {
+				copiedPreview = false;
+			}, 1800);
+		} catch {
+			notify('error', 'CLIPBOARD BLOCKED', 'Clipboard permission denied.');
+		}
+	}
+
+	function handleOpenPreviewInEditor() {
+		if (!customPreview) return;
+		onLoadContentToEditor(customPreview.filename, customPreview.content, customPreview.fileType);
+	}
+
+	async function handleDeleteChecked() {
+		if (selectedVaultPaths.length === 0) return;
+		const targets = [...selectedVaultPaths];
+		checkedPaths = {};
+		if (customPreview && targets.includes(customPreview.relativePath)) {
+			customPreview = null;
+		}
+		await onDeleteMediaPaths(targets);
+	}
+
+	async function handleDeleteSingle(relPath: string) {
+		const next = { ...checkedPaths };
+		delete next[relPath];
+		checkedPaths = next;
+		if (customPreview?.relativePath === relPath) {
+			customPreview = null;
+		}
+		await onDeleteMediaPaths([relPath]);
+	}
+
+	function formatRelativeTime(ms: number): string {
+		if (!ms) return '';
+		const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+		if (diffSec < 60) return 'just now';
+		if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+		if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+		return new Date(ms).toLocaleDateString();
+	}
+</script>
+
+<div class="merge-studio">
+	<!-- PANEL 1: MERGE CONFIGURATOR (ONLY UNLOCKED AFTER UPLOAD) -->
+	<section class="cyber-panel" aria-labelledby="merge-studio-heading">
+		<header class="cyber-panel-header">
+			<div class="header-left">
+				<div class="terminal-label" id="merge-studio-heading">
+					<CyberIcon name="layers" size={16} />
+					<span>Uploaded Dataset Merger</span>
+				</div>
+				<span
+					class="cyber-badge"
+					class:cyber-badge-csv={sourceTotalCount > 0}
+					class:cyber-badge-cyan={sourceTotalCount === 0}
+				>
+					{sourceTotalCount > 0 ? `${sourceTotalCount} Uploaded Ready` : 'Awaiting Upload'}
+				</span>
+			</div>
+
+			<div class="header-actions">
+				<button
+					type="button"
+					class="cyber-btn cyber-btn-ghost btn-compact"
+					onclick={onRefreshMedia}
+					disabled={isLoadingMedia}
+					title="Refresh uploaded files from media/"
+				>
+					<CyberIcon name="refresh" size={13} />
+					<span>{isLoadingMedia ? 'Syncing...' : 'Sync media/'}</span>
+				</button>
+			</div>
+		</header>
+
+		<div class="merge-body">
+			{#if sourceTotalCount === 0}
+				<div class="locked-state">
+					<div class="locked-icon" aria-hidden="true">
+						<CyberIcon name="lock" size={22} />
+					</div>
+					<div class="locked-copy">
+						<h2 class="locked-title">Upload CSV or JSON Files First to Unlock Merging</h2>
+						<p class="locked-desc">
+							Combining CSV or JSON results into one unified file only runs on datasets already uploaded and stored in <code>media/csv/</code> or <code>media/json/</code>.
+						</p>
+						{#if queuedCount > 0}
+							<div class="queued-callout mono">
+								Notice: {queuedCount} file(s) currently queued in File Uploader — click "Upload to media/" first.
+							</div>
+						{/if}
+						<div class="locked-actions">
+							<button type="button" class="cyber-btn cyber-btn-primary" onclick={onSwitchToUploader}>
+								<CyberIcon name="upload" size={14} />
+								<span>Go to File Uploader</span>
+							</button>
+							<button type="button" class="cyber-btn" onclick={onSwitchToEditor}>
+								<CyberIcon name="code" size={14} />
+								<span>Author in Text Editor</span>
+							</button>
+						</div>
+					</div>
+				</div>
+			{:else}
+				<!-- Scope Bar -->
+				<div class="config-block">
+					<div class="block-label">
+						<span>1. Uploaded Source Scope</span>
+						<span class="mono scope-summary">
+							{effectiveScopeCounts.csv} CSV · {effectiveScopeCounts.json} JSON in scope
+						</span>
+					</div>
+
+					<div class="scope-pills" role="group" aria-label="Source files scope">
+						<button
+							type="button"
+							class="scope-pill"
+							class:active={mergeScope === 'all'}
+							onclick={() => (mergeScope = 'all')}
+						>
+							<span>All Uploaded ({sourceTotalCount})</span>
+						</button>
+						<button
+							type="button"
+							class="scope-pill"
+							class:active={mergeScope === 'latest'}
+							disabled={latestSourceEntries.length === 0}
+							onclick={() => (mergeScope = 'latest')}
+							title={latestSourceEntries.length === 0
+								? 'Upload a batch in this session to target only the latest batch'
+								: 'Merge only files from your latest upload batch'}
+						>
+							<span>Latest Upload Batch ({latestSourceEntries.length})</span>
+						</button>
+						<button
+							type="button"
+							class="scope-pill"
+							class:active={mergeScope === 'selected'}
+							onclick={() => (mergeScope = 'selected')}
+						>
+							<span>Custom Checked ({selectedSourcePaths.length})</span>
+						</button>
+					</div>
+
+					{#if mergeScope === 'selected' && selectedSourcePaths.length === 0}
+						<p class="scope-hint">
+							Check 1 or more uploaded CSV/JSON source files in the <strong>Uploaded Media Vault</strong> below to merge only those files.
+						</p>
+					{/if}
+				</div>
+
+				<!-- Merge Output Mode Cards -->
+				<div class="config-block">
+					<div class="block-label">
+						<span>2. Unified Output Format</span>
+						<span class="mono scope-summary">Saved to media/merged/</span>
+					</div>
+
+					<div class="mode-grid" role="radiogroup" aria-label="Merge output mode">
+						<button
+							type="button"
+							role="radio"
+							aria-checked={selectedMode === 'csv'}
+							class="mode-card"
+							class:mode-active={selectedMode === 'csv'}
+							disabled={effectiveScopeCounts.csv === 0}
+							onclick={() => pickMode('csv')}
+						>
+							<div class="mode-top">
+								<span class="cyber-badge cyber-badge-csv">CSV -> .CSV</span>
+								<span class="mono mode-count">{effectiveScopeCounts.csv} file(s)</span>
+							</div>
+							<div class="mode-title">Merge All CSV</div>
+							<div class="mode-sub">Aligns headers across uploaded CSVs into 1 unified sheet.</div>
+						</button>
+
+						<button
+							type="button"
+							role="radio"
+							aria-checked={selectedMode === 'json'}
+							class="mode-card"
+							class:mode-active={selectedMode === 'json'}
+							disabled={effectiveScopeCounts.json === 0}
+							onclick={() => pickMode('json')}
+						>
+							<div class="mode-top">
+								<span class="cyber-badge cyber-badge-json">JSON -> .JSON</span>
+								<span class="mono mode-count">{effectiveScopeCounts.json} file(s)</span>
+							</div>
+							<div class="mode-title">Merge All JSON</div>
+							<div class="mode-sub">Combines uploaded JSON arrays &amp; objects into 1 JSON array.</div>
+						</button>
+
+						<button
+							type="button"
+							role="radio"
+							aria-checked={selectedMode === 'all_to_json'}
+							class="mode-card"
+							class:mode-active={selectedMode === 'all_to_json'}
+							disabled={effectiveScopeCounts.total === 0}
+							onclick={() => pickMode('all_to_json')}
+						>
+							<div class="mode-top">
+								<span class="cyber-badge cyber-badge-cyan">ALL -> .JSON</span>
+								<span class="mono mode-count">{effectiveScopeCounts.total} file(s)</span>
+							</div>
+							<div class="mode-title">Unify CSV + JSON -> JSON</div>
+							<div class="mode-sub">Converts every uploaded CSV &amp; JSON into 1 unified JSON array.</div>
+						</button>
+
+						<button
+							type="button"
+							role="radio"
+							aria-checked={selectedMode === 'all_to_csv'}
+							class="mode-card"
+							class:mode-active={selectedMode === 'all_to_csv'}
+							disabled={effectiveScopeCounts.total === 0}
+							onclick={() => pickMode('all_to_csv')}
+						>
+							<div class="mode-top">
+								<span class="cyber-badge cyber-badge-csv">ALL -> .CSV</span>
+								<span class="mono mode-count">{effectiveScopeCounts.total} file(s)</span>
+							</div>
+							<div class="mode-title">Unify CSV + JSON -> CSV</div>
+							<div class="mode-sub">Normalizes every uploaded CSV &amp; JSON into 1 unified CSV table.</div>
+						</button>
+					</div>
+				</div>
+
+				<!-- Options & Execute -->
+				<div class="execute-bar">
+					<div class="merge-options">
+						<label class="opt-check">
+							<input type="checkbox" class="cyber-checkbox" bind:checked={deduplicate} />
+							<span>Deduplicate identical records</span>
+						</label>
+						<label class="opt-check">
+							<input type="checkbox" class="cyber-checkbox" bind:checked={includeSource} />
+							<span>Include <code>_source_file</code> field</span>
+						</label>
+					</div>
+
+					<button
+						id="execute-merge-btn"
+						type="button"
+						class="cyber-btn cyber-btn-primary merge-cta"
+						disabled={isMerging || modeTargetCount === 0}
+						onclick={executeMerge}
+					>
+						<CyberIcon name="layers" size={15} />
+						<span>
+							{#if isMerging}
+								Merging {modeTargetCount} Uploaded File(s)...
+							{:else}
+								Merge {modeTargetCount} Uploaded File(s) -> 1 {selectedMode === 'csv' || selectedMode === 'all_to_csv' ? 'CSV' : 'JSON'}
+							{/if}
+						</span>
+					</button>
+				</div>
+
+				{#if mergeError}
+					<div class="error-banner" role="alert">
+						<CyberIcon name="alert" size={15} />
+						<span>{mergeError}</span>
+					</div>
+				{/if}
+			{/if}
+		</div>
+	</section>
+
+	<!-- PANEL 2: UNIFIED OUTPUT & FILE PREVIEW STAGE -->
+	{#if customPreview}
+		<section class="cyber-panel" aria-labelledby="merged-preview-heading">
+			<header class="cyber-panel-header">
+				<div class="header-left">
+					<div class="terminal-label" id="merged-preview-heading">
+						<CyberIcon name="eye" size={16} />
+						<span>{customPreview.isMergedOutput ? 'Unified Merged Output' : 'Uploaded File Preview'}</span>
+					</div>
+					<span
+						class="cyber-badge"
+						class:cyber-badge-csv={customPreview.fileType === 'csv'}
+						class:cyber-badge-json={customPreview.fileType === 'json'}
+					>
+						{customPreview.fileType.toUpperCase()} · {formatBytes(customPreview.size)}
+					</span>
+					{#if customPreview.recordCount !== undefined}
+						<span class="cyber-badge cyber-badge-cyan">
+							{customPreview.recordCount} rec · {customPreview.fieldCount ?? 0} cols
+						</span>
+					{/if}
+				</div>
+
+				<div class="header-actions">
+					<div class="subtab-group" role="group" aria-label="Merged output view">
+						<button
+							type="button"
+							class="subtab"
+							class:active={previewTab === 'render'}
+							onclick={() => (previewTab = 'render')}
+						>
+							{customPreview.fileType === 'csv' ? 'Table' : 'Structured'}
+						</button>
+						<button
+							type="button"
+							class="subtab"
+							class:active={previewTab === 'raw'}
+							onclick={() => (previewTab = 'raw')}
+						>
+							Raw
+						</button>
+					</div>
+
+					<button
+						type="button"
+						class="cyber-btn cyber-btn-ghost btn-compact"
+						onclick={() => (previewDark = !previewDark)}
+					>
+						{previewDark ? 'Dark Canvas' : 'Light Canvas'}
+					</button>
+				</div>
+			</header>
+
+			<div class="preview-meta-bar">
+				<div class="preview-path mono" title={customPreview.relativePath}>
+					<span>media/{customPreview.relativePath}</span>
+					{#if customPreview.mergedFileCount !== undefined}
+						<span class="meta-sep">·</span>
+						<span>Merged {customPreview.mergedFileCount} source file(s) in {customPreview.durationMs ?? 0}ms</span>
+					{/if}
+				</div>
+
+				<div class="preview-btn-group">
+					<a
+						href={getMediaDownloadUrl(customPreview.relativePath)}
+						download={customPreview.filename}
+						class="cyber-btn cyber-btn-primary btn-compact"
+					>
+						<CyberIcon name="download" size={13} />
+						<span>Download .{customPreview.fileType}</span>
+					</a>
+					<button type="button" class="cyber-btn btn-compact" onclick={handleCopyPreview}>
+						<CyberIcon name={copiedPreview ? 'check' : 'copy'} size={13} />
+						<span>{copiedPreview ? 'Copied' : 'Copy'}</span>
+					</button>
+					<button type="button" class="cyber-btn btn-compact" onclick={handleOpenPreviewInEditor}>
+						<CyberIcon name="file-code" size={13} />
+						<span>Open in Editor</span>
+					</button>
+				</div>
+			</div>
+
+			{#if customPreview.skippedCount && customPreview.skippedCount > 0}
+				<div class="warn-banner mono">
+					<CyberIcon name="alert" size={14} />
+					<span>
+						Skipped {customPreview.skippedCount} invalid file(s): {customPreview.skippedFiles?.slice(0, 3).join(' | ')}
+					</span>
+				</div>
+			{/if}
+
+			{#if customPreview.truncated}
+				<div class="warn-banner mono">
+					<CyberIcon name="info" size={14} />
+					<span>
+						Showing first 512 KB preview of {formatBytes(customPreview.size)} file — click Download for the complete merged file.
+					</span>
+				</div>
+			{/if}
+
+			<div class="merged-stage">
+				{#if previewTab === 'raw'}
+					<pre class="code-dump mono">{customPreview.content || '// Empty file'}</pre>
+				{:else}
+					<iframe
+						title={`Merged preview for ${customPreview.relativePath}`}
+						class="merged-iframe"
+						sandbox=""
+						srcdoc={buildPreviewSrcDoc(customPreview.content, previewDark, customPreview.fileType)}
+					></iframe>
+				{/if}
+			</div>
+		</section>
+	{/if}
+
+	<!-- PANEL 3: SERVER MEDIA VAULT (media/csv, media/json, media/merged) -->
+	<section class="cyber-panel" aria-labelledby="vault-heading">
+		<header class="cyber-panel-header">
+			<div class="header-left">
+				<div class="terminal-label" id="vault-heading">
+					<CyberIcon name="database" size={16} />
+					<span>Uploaded Media Vault</span>
+				</div>
+				<span class="cyber-badge">{mediaEntries.length} Files · {formatBytes(totalBytes)}</span>
+			</div>
+
+			<div class="vault-filter-tabs" role="tablist" aria-label="Filter media directory">
+				<button
+					type="button"
+					role="tab"
+					aria-selected={vaultFilter === 'all'}
+					class="vtab"
+					class:active={vaultFilter === 'all'}
+					onclick={() => (vaultFilter = 'all')}
+				>
+					All ({mediaEntries.length})
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={vaultFilter === 'csv'}
+					class="vtab"
+					class:active={vaultFilter === 'csv'}
+					onclick={() => (vaultFilter = 'csv')}
+				>
+					CSV ({csvCount})
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={vaultFilter === 'json'}
+					class="vtab"
+					class:active={vaultFilter === 'json'}
+					onclick={() => (vaultFilter = 'json')}
+				>
+					JSON ({jsonCount})
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={vaultFilter === 'merged'}
+					class="vtab"
+					class:active={vaultFilter === 'merged'}
+					onclick={() => (vaultFilter = 'merged')}
+				>
+					Merged ({mergedCount})
+				</button>
+			</div>
+		</header>
+
+		<div class="vault-body">
+			{#if mediaEntries.length > 0}
+				<div class="vault-controls">
+					<div class="search-wrap">
+						<span class="search-icon" aria-hidden="true">
+							<CyberIcon name="search" size={13} />
+						</span>
+						<input
+							type="search"
+							class="cyber-input search-input"
+							bind:value={searchQuery}
+							placeholder="Search uploaded files by name, hash, or folder..."
+							aria-label="Search uploaded media files"
+						/>
+					</div>
+
+					<div class="vault-bulk">
+						<label class="select-all mono">
+							<input
+								type="checkbox"
+								class="cyber-checkbox"
+								checked={allFilteredChecked}
+								onchange={toggleSelectAllFiltered}
+							/>
+							<span>{allFilteredChecked ? 'DESELECT' : 'SELECT ALL'}</span>
+						</label>
+
+						{#if selectedVaultPaths.length > 0}
+							{#if selectedSourcePaths.length > 0}
+								<button
+									type="button"
+									class="cyber-btn cyber-btn-primary btn-compact"
+									onclick={() => (mergeScope = 'selected')}
+								>
+									<CyberIcon name="layers" size={13} />
+									<span>Use {selectedSourcePaths.length} in Merge</span>
+								</button>
+							{/if}
+							<button
+								type="button"
+								class="cyber-btn cyber-btn-danger btn-compact"
+								onclick={handleDeleteChecked}
+							>
+								<CyberIcon name="trash" size={13} />
+								<span>Delete ({selectedVaultPaths.length})</span>
+							</button>
+						{/if}
+					</div>
+				</div>
+
+				{#if filteredEntries.length === 0}
+					<div class="empty-vault mono">No uploaded files match your active filter.</div>
+				{:else}
+					<ul class="vault-list" aria-label="Server media files">
+						{#each filteredEntries as entry (entry.relative_path)}
+							{@const originalName = sessionOriginalNames[entry.relative_path]}
+							{@const isMerged = entry.category === 'merged'}
+							{@const isChecked = Boolean(checkedPaths[entry.relative_path])}
+							{@const isActivePreview = customPreview?.relativePath === entry.relative_path}
+							<li
+								class="vault-row"
+								class:vault-row-checked={isChecked}
+								class:vault-row-active={isActivePreview}
+							>
+								<label class="vault-main">
+									<input
+										type="checkbox"
+										class="cyber-checkbox"
+										checked={isChecked}
+										onchange={() => toggleRowChecked(entry.relative_path)}
+									/>
+									<span
+										class="ext-pill mono"
+										class:ext-csv={entry.file_type === 'csv'}
+										class:ext-json={entry.file_type === 'json'}
+									>
+										{entry.file_type.toUpperCase()}
+									</span>
+									{#if isMerged}
+										<span class="cat-pill cat-merged mono">MERGED</span>
+									{:else if latestSet.has(entry.relative_path)}
+										<span class="cat-pill cat-new mono">LATEST</span>
+									{/if}
+									<div class="vault-info">
+										<div class="vault-name mono" title={entry.relative_path}>
+											{originalName || entry.filename}
+										</div>
+										<div class="vault-meta mono">
+											<span>media/{entry.relative_path}</span>
+											<span>·</span>
+											<span>{formatBytes(entry.size)}</span>
+											{#if entry.modified_ms > 0}
+												<span>·</span>
+												<span>{formatRelativeTime(entry.modified_ms)}</span>
+											{/if}
+										</div>
+									</div>
+								</label>
+
+								<div class="vault-actions">
+									<button
+										type="button"
+										class="cyber-btn btn-compact"
+										class:cyber-btn-primary={isActivePreview}
+										disabled={loadingPreviewPath === entry.relative_path}
+										onclick={() => handlePreviewEntry(entry)}
+									>
+										<CyberIcon name="eye" size={13} />
+										<span>{loadingPreviewPath === entry.relative_path ? 'Loading...' : 'Preview'}</span>
+									</button>
+									<a
+										href={getMediaDownloadUrl(entry.relative_path)}
+										download={originalName || entry.filename}
+										class="cyber-btn cyber-btn-ghost btn-compact"
+										title={`Download ${entry.relative_path}`}
+									>
+										<CyberIcon name="download" size={13} />
+										<span>Download</span>
+									</a>
+									<button
+										type="button"
+										class="cyber-btn cyber-btn-danger btn-icon"
+										onclick={() => handleDeleteSingle(entry.relative_path)}
+										aria-label={`Delete ${entry.relative_path}`}
+										title={`Delete media/${entry.relative_path}`}
+									>
+										<CyberIcon name="trash" size={13} />
+									</button>
+								</div>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			{:else}
+				<div class="empty-vault mono">
+					<span>media/csv/, media/json/, and media/merged/ are currently empty.</span>
+				</div>
+			{/if}
+		</div>
+	</section>
+</div>
+
+<style>
+	.merge-studio {
+		display: flex;
+		flex-direction: column;
+		gap: 0.95rem;
+	}
+
+	.header-left,
+	.header-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.48rem;
+	}
+
+	.btn-compact {
+		padding: 0.3rem 0.6rem;
+		font-size: 0.71rem;
+	}
+
+	.btn-icon {
+		padding: 0.3rem 0.45rem;
+	}
+
+	.merge-body {
+		padding: 1rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.95rem;
+	}
+
+	.locked-state {
+		display: flex;
+		align-items: flex-start;
+		gap: 1rem;
+		padding: 1.25rem;
+		border-radius: var(--radius-md);
+		border: 1px dashed var(--border-mid);
+		background: var(--bg-subpanel);
+	}
+
+	.locked-icon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 46px;
+		height: 46px;
+		border-radius: 12px;
+		background: var(--notice-bg);
+		border: 1px solid var(--notice-border);
+		color: var(--status-warn);
+		flex-shrink: 0;
+	}
+
+	.locked-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 0.55rem;
+		min-width: 0;
+	}
+
+	.locked-title {
+		margin: 0;
+		font-size: 0.98rem;
+		font-weight: 700;
+		color: var(--text-heading);
+	}
+
+	.locked-desc {
+		margin: 0;
+		font-size: 0.82rem;
+		color: var(--text-secondary);
+		line-height: 1.5;
+	}
+
+	.locked-desc code {
+		font-family: var(--font-mono);
+		font-size: 0.76rem;
+		color: var(--cyber-sky);
+	}
+
+	.queued-callout {
+		padding: 0.48rem 0.72rem;
+		border-radius: var(--radius-sm);
+		background: var(--notice-bg);
+		border: 1px solid var(--notice-border);
+		color: var(--notice-text);
+		font-size: 0.74rem;
+	}
+
+	.locked-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		padding-top: 0.25rem;
+	}
+
+	.config-block {
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+	}
+
+	.block-label {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+		font-size: 0.77rem;
+		font-weight: 700;
+		color: var(--text-heading);
+	}
+
+	.scope-summary {
+		font-size: 0.7rem;
+		font-weight: 600;
+		color: var(--text-muted);
+	}
+
+	.scope-pills {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+	}
+
+	.scope-pill {
+		display: inline-flex;
+		align-items: center;
+		padding: 0.36rem 0.72rem;
+		border-radius: 999px;
+		border: 1px solid var(--border-mid);
+		background: var(--btn-bg);
+		color: var(--text-secondary);
+		font-family: var(--font-sans);
+		font-size: 0.75rem;
+		font-weight: 600;
+		cursor: pointer;
+		transition: all 130ms ease;
+	}
+
+	.scope-pill:hover:not(:disabled) {
+		border-color: var(--cyber-sky);
+		color: var(--text-heading);
+	}
+
+	.scope-pill.active {
+		color: #ffffff;
+		border-color: transparent;
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+		box-shadow: 0 2px 10px rgba(37, 99, 235, 0.25);
+	}
+
+	.scope-pill:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.scope-hint {
+		margin: 0;
+		font-size: 0.76rem;
+		color: var(--status-warn);
+	}
+
+	.mode-grid {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 0.6rem;
+	}
+
+	.mode-card {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		text-align: left;
+		gap: 0.32rem;
+		padding: 0.78rem 0.85rem;
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+		color: var(--text-primary);
+		cursor: pointer;
+		transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+	}
+
+	.mode-card:hover:not(:disabled) {
+		border-color: var(--cyber-sky);
+		background: var(--bg-hover);
+	}
+
+	.mode-card.mode-active {
+		border-color: var(--cyber-cyan);
+		background: var(--bg-dropzone-active);
+		box-shadow: var(--shadow-glow);
+	}
+
+	.mode-card:disabled {
+		opacity: 0.42;
+		cursor: not-allowed;
+	}
+
+	.mode-top {
+		width: 100%;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.4rem;
+	}
+
+	.mode-count {
+		font-size: 0.69rem;
+		color: var(--text-muted);
+	}
+
+	.mode-title {
+		font-size: 0.84rem;
+		font-weight: 700;
+		color: var(--text-heading);
+	}
+
+	.mode-sub {
+		font-size: 0.74rem;
+		color: var(--text-secondary);
+		line-height: 1.4;
+	}
+
+	.execute-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.75rem;
+		padding-top: 0.75rem;
+		border-top: 1px solid var(--border-subtle);
+	}
+
+	.merge-options {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem 1.1rem;
+	}
+
+	.opt-check {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.77rem;
+		font-weight: 500;
+		color: var(--text-secondary);
+		cursor: pointer;
+		user-select: none;
+	}
+
+	.opt-check code {
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		color: var(--cyber-sky);
+	}
+
+	.cyber-checkbox {
+		width: 15px;
+		height: 15px;
+		accent-color: var(--cyber-cyan);
+		cursor: pointer;
+		flex-shrink: 0;
+	}
+
+	.merge-cta {
+		padding: 0.62rem 1.15rem;
+		font-size: 0.82rem;
+	}
+
+	.error-banner {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.6rem 0.8rem;
+		border-radius: var(--radius-sm);
+		background: var(--btn-danger-bg);
+		border: 1px solid var(--btn-danger-border);
+		color: var(--status-danger);
+		font-size: 0.78rem;
+	}
+
+	.warn-banner {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.5rem 0.95rem;
+		background: var(--notice-bg);
+		border-bottom: 1px solid var(--notice-border);
+		color: var(--notice-text);
+		font-size: 0.72rem;
+	}
+
+	.preview-meta-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.55rem;
+		padding: 0.62rem 0.95rem;
+		background: var(--bg-subheader);
+		border-bottom: 1px solid var(--border-subtle);
+	}
+
+	.preview-path {
+		font-size: 0.72rem;
+		color: var(--text-secondary);
+		word-break: break-all;
+	}
+
+	.meta-sep {
+		margin: 0 0.3rem;
+		color: var(--text-muted);
+	}
+
+	.preview-btn-group {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+	}
+
+	.subtab-group,
+	.vault-filter-tabs {
+		display: inline-flex;
+		padding: 2px;
+		border-radius: 6px;
+		border: 1px solid var(--border-dim);
+		background: var(--bg-input);
+		gap: 2px;
+	}
+
+	.subtab,
+	.vtab {
+		padding: 0.24rem 0.58rem;
+		border-radius: 4px;
+		border: none;
+		background: transparent;
+		color: var(--text-secondary);
+		font-family: var(--font-sans);
+		font-size: 0.71rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.subtab.active,
+	.vtab.active {
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+		color: #ffffff;
+	}
+
+	.merged-stage {
+		background: var(--bg-input);
+		border-bottom-left-radius: var(--radius-lg);
+		border-bottom-right-radius: var(--radius-lg);
+		overflow: hidden;
+	}
+
+	.merged-iframe {
+		display: block;
+		width: 100%;
+		height: 390px;
+		border: none;
+		background: var(--bg-input);
+	}
+
+	.code-dump {
+		margin: 0;
+		padding: 0.9rem 1rem;
+		max-height: 390px;
+		overflow: auto;
+		font-size: 0.74rem;
+		line-height: 1.55;
+		color: var(--text-primary);
+		white-space: pre-wrap;
+		word-break: break-word;
+	}
+
+	.vault-body {
+		padding: 0.95rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.75rem;
+	}
+
+	.vault-controls {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.55rem;
+	}
+
+	.search-wrap {
+		position: relative;
+		flex: 1 1 240px;
+		display: flex;
+		align-items: center;
+	}
+
+	.search-icon {
+		position: absolute;
+		left: 0.65rem;
+		color: var(--text-muted);
+		pointer-events: none;
+		display: inline-flex;
+	}
+
+	.search-input {
+		padding-left: 2rem;
+		font-size: 0.76rem;
+	}
+
+	.vault-bulk {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.45rem;
+	}
+
+	.select-all {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		font-size: 0.7rem;
+		font-weight: 700;
+		color: var(--text-secondary);
+		cursor: pointer;
+	}
+
+	.vault-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+		max-height: 390px;
+		overflow-y: auto;
+	}
+
+	.vault-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 0.75rem;
+		padding: 0.55rem 0.75rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+		transition: border-color 140ms ease, background-color 140ms ease;
+	}
+
+	.vault-row:hover,
+	.vault-row-active,
+	.vault-row-checked {
+		border-color: var(--cyber-cyan);
+	}
+
+	.vault-row-checked {
+		background: var(--bg-hover);
+	}
+
+	.vault-main {
+		display: flex;
+		align-items: center;
+		gap: 0.55rem;
+		min-width: 0;
+		flex: 1 1 280px;
+		cursor: pointer;
+	}
+
+	.ext-pill {
+		flex-shrink: 0;
+		padding: 0.2rem 0.45rem;
+		border-radius: 6px;
+		font-size: 0.66rem;
+		font-weight: 700;
+		border: 1px solid var(--border-dim);
+	}
+
+	.ext-pill.ext-csv {
+		background: var(--csv-bg);
+		border-color: var(--csv-border);
+		color: var(--csv-accent);
+	}
+
+	.ext-pill.ext-json {
+		background: var(--json-bg);
+		border-color: var(--json-border);
+		color: var(--json-accent);
+	}
+
+	.cat-pill {
+		flex-shrink: 0;
+		padding: 0.16rem 0.42rem;
+		border-radius: 5px;
+		font-size: 0.62rem;
+		font-weight: 700;
+	}
+
+	.cat-pill.cat-merged {
+		background: var(--badge-cyan-bg);
+		border: 1px solid var(--badge-cyan-border);
+		color: var(--badge-cyan-text);
+	}
+
+	.cat-pill.cat-new {
+		background: var(--csv-bg);
+		border: 1px solid var(--csv-border);
+		color: var(--csv-accent);
+	}
+
+	.vault-info {
+		min-width: 0;
+		flex: 1;
+	}
+
+	.vault-name {
+		font-size: 0.78rem;
+		font-weight: 600;
+		color: var(--text-primary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.vault-meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem;
+		font-size: 0.66rem;
+		color: var(--text-muted);
+	}
+
+	.vault-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+
+	.empty-vault {
+		padding: 1.1rem;
+		text-align: center;
+		border-radius: var(--radius-sm);
+		border: 1px dashed var(--border-dim);
+		background: var(--bg-subpanel);
+		color: var(--text-muted);
+		font-size: 0.75rem;
+	}
+
+	@media (max-width: 720px) {
+		.mode-grid {
+			grid-template-columns: 1fr;
+		}
+		.locked-state {
+			flex-direction: column;
+		}
+		.merge-cta {
+			width: 100%;
+		}
+	}
+</style>
