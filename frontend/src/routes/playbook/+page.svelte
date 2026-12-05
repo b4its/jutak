@@ -537,6 +537,29 @@
 		}
 	}
 
+	function loadPlaybookExamplePreset() {
+		seedDomain = 'contoh-slot123.xyz';
+		categoryClaim = 'judol';
+		foundAt = formatIsoWithWibOffset();
+		clusterText = 'slot123-login.com\nslot123-rtp.net\nslot123-vip.org';
+		toolsText = 'curl, crt.sh, urlscan.io';
+		aiUsedText = DEFAULT_AI_USED_STRING;
+		contactEmail = 'ketua@example.com';
+		actTicketRefId = 'HS-2291-XYZ';
+
+		const nextMap: Record<string, { enabled: boolean; page: number }> = {};
+		const nextNotes: Record<string, string> = {};
+		let pageIdx = 2;
+		for (const item of HACKATHON_303_ITEMS) {
+			nextMap[item.code] = { enabled: true, page: pageIdx++ };
+			nextNotes[item.code] = item.evidenceChecklist;
+		}
+		selectedClaimMap = nextMap;
+		customEvidenceNotes = nextNotes;
+		claimsEditorMode = 'builder';
+		notify('info', 'CONTOH PLAYBOOK 303 DIMUAT', 'Memuat 10 item lengkap dengan contoh aturan cap 20 poin klaster.');
+	}
+
 	function downloadUniqueCandidates(format: 'csv' | 'json') {
 		const list = filteredCandidates;
 		if (list.length === 0) return;
@@ -736,7 +759,7 @@ curl ${DEFAULT_NETRA_BASE_URL}/chat/completions \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${DEFAULT_NETRA_MODEL}","messages":[{"role":"user","content":"halo"}]}'`}</pre>
 				<div class="snippet-foot">
-					<span class="hint-text">Jangan pernah menempel key asli ke PDF, screenshot, chat publik, atau repo.</span>
+					<span class="hint-text">Taruh file konteks <code>AGENTS.md</code>, <code>CLAUDE.md</code>, dan <code>CONTEXT.md</code> di folder kerja agar agent AI paham aturan lomba. Jangan pernah menempel API key ke PDF/screenshot/repo.</span>
 					<button
 						type="button"
 						class="cyber-btn btn-xs"
@@ -1007,23 +1030,28 @@ curl ${DEFAULT_NETRA_BASE_URL}/chat/completions \\
 					<CyberIcon name="file-code" size={15} />
 					<span>Langkah 4: Builder &amp; Validator claims.json</span>
 				</div>
-				<div class="mode-pills">
-					<button
-						type="button"
-						class="pill-btn"
-						class:active={claimsEditorMode === 'builder'}
-						onclick={() => switchClaimsMode('builder')}
-					>
-						Visual Form
+				<div class="row-gap">
+					<button type="button" class="mini-btn" onclick={loadPlaybookExamplePreset}>
+						Contoh 10 Item
 					</button>
-					<button
-						type="button"
-						class="pill-btn"
-						class:active={claimsEditorMode === 'raw'}
-						onclick={() => switchClaimsMode('raw')}
-					>
-						Raw JSON
-					</button>
+					<div class="mode-pills">
+						<button
+							type="button"
+							class="pill-btn"
+							class:active={claimsEditorMode === 'builder'}
+							onclick={() => switchClaimsMode('builder')}
+						>
+							Visual Form
+						</button>
+						<button
+							type="button"
+							class="pill-btn"
+							class:active={claimsEditorMode === 'raw'}
+							onclick={() => switchClaimsMode('raw')}
+						>
+							Raw JSON
+						</button>
+					</div>
 				</div>
 			</header>
 
@@ -1124,6 +1152,12 @@ curl ${DEFAULT_NETRA_BASE_URL}/chat/completions \\
 											/>
 										{/if}
 									</div>
+									<input
+										type="text"
+										class="cyber-input note-inp mono"
+										placeholder={`Teks bukti PDF Hal. ${st.page}: ${spec.evidenceChecklist}`}
+										bind:value={customEvidenceNotes[spec.code]}
+									/>
 								{/if}
 							</div>
 						{/each}
@@ -1188,6 +1222,21 @@ curl ${DEFAULT_NETRA_BASE_URL}/chat/completions \\
 						<span class="tile-val display-font val-ok">{claimsReport.effectiveClusterPoints}</span>
 					</div>
 				</div>
+
+				<div class="hint-text mono">
+					Aturan Satu Paket Pembayaran (Hal. 14): bila item PAY_BANK/QRIS/VA dihitung paket terbaik saja -> estimasi {claimsReport.paymentBestOnlyPoints} poin mentah (cap klaster tetap maks 20 poin).
+				</div>
+
+				{#if claimsReport.warnings.length > 0}
+					<div class="ignored-box box-warn" role="status">
+						<strong>Catatan Aturan ({claimsReport.warnings.length}):</strong>
+						<ul>
+							{#each claimsReport.warnings as w (w)}
+								<li>{w}</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
 
 				{#if claimsReport.blockingErrors.length > 0}
 					<div class="ignored-box box-err" role="alert">
@@ -1869,6 +1918,12 @@ curl ${DEFAULT_NETRA_BASE_URL}/chat/completions \\
 		width: 118px;
 		padding: 0.16rem 0.35rem;
 		font-size: 0.7rem;
+	}
+
+	.note-inp {
+		grid-column: 1 / -1;
+		padding: 0.24rem 0.5rem;
+		font-size: 0.69rem;
 	}
 
 	.action-footer {
