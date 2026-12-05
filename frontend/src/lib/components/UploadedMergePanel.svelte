@@ -96,6 +96,8 @@
 	let lastDesiredFormat: FormatKind | null = null;
 	let includeSource = $state(false);
 	let deduplicate = $state(false);
+	let deduplicateByLink = $state(false);
+	let deduplicateDomainFarm = $state(false);
 	let customOutputName = $state('');
 
 	let customPreview: MediaPreviewItem | null = $state(null);
@@ -241,7 +243,8 @@
 				skippedCount: currentMerge.skipped_count,
 				skippedFiles: currentMerge.skipped_files,
 				durationMs: currentMerge.duration_ms,
-				isMergedOutput: true
+				isMergedOutput: true,
+				linkAudit: currentMerge.link_audit
 			};
 			return;
 		}
@@ -378,6 +381,8 @@
 			output_name: customOutputName.trim() || undefined,
 			include_source: includeSource,
 			deduplicate,
+			deduplicate_by_link: deduplicateByLink,
+			deduplicate_domain_farm: deduplicateDomainFarm,
 			skip_invalid: true,
 			pretty_json: true
 		});
@@ -736,6 +741,14 @@
 							<label class="opt-check">
 								<input type="checkbox" class="cyber-checkbox" bind:checked={deduplicate} />
 								<span>Deduplicate identical records</span>
+							</label>
+							<label class="opt-check" title="Buang link duplikat berdasar bentuk_catat (hapus http/https, www., lowercase domain, query, fragment, trailing slash; path peka huruf besar-kecil)">
+								<input type="checkbox" class="cyber-checkbox" bind:checked={deduplicateByLink} />
+								<span>Deduplicate by link (<code>bentuk_catat</code>)</span>
+							</label>
+							<label class="opt-check" title="Aturan Domain Farm PDF Hackathon 303: subdomain dari domain terdaftar yang sama (mis. a.slot123.xyz & b.slot123.xyz) dihitung satu kali">
+								<input type="checkbox" class="cyber-checkbox" bind:checked={deduplicateDomainFarm} />
+								<span>Deduplicate Domain Farm (apex)</span>
 							</label>
 							<label class="opt-check">
 								<input type="checkbox" class="cyber-checkbox" bind:checked={includeSource} />

@@ -1,15 +1,20 @@
 <script lang="ts">
 	import { getContext, onDestroy, tick, untrack } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import LinkAuditPanel from '#lib/components/LinkAuditPanel.svelte';
 	import PreviewPaginationBar from '#lib/components/PreviewPaginationBar.svelte';
 	import PreviewProgressBar from '#lib/components/PreviewProgressBar.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import {
+		auditDatasetLinks,
 		fetchMediaFilePreviewWithProgress,
+		findCanonicalClaimInDataset,
 		formatBytes,
 		getMediaDownloadUrl,
 		parsePreviewDataset,
 		renderParsedPreviewSrcDoc,
+		type DatasetLinkAudit,
+		type MergeLinkAudit,
 		type PreviewLoadProgress
 	} from '#lib/utils/attackHelpers.ts';
 
@@ -27,6 +32,7 @@
 		skippedFiles?: string[];
 		durationMs?: number;
 		isMergedOutput: boolean;
+		linkAudit?: MergeLinkAudit;
 	}
 
 	type PreviewTab = 'render' | 'raw';
@@ -90,6 +96,9 @@
 	let pageSize = $state(250);
 	let currentPage = $state(0);
 	let rawVisibleChars = $state(RAW_DOM_SLICE_CHARS);
+	let linkAuditExpanded = $state(false);
+	let linkAuditColumn = $state('auto');
+	let linkRespectRejected = $state(false);
 
 	let hasFullOverride = $derived(fullPreviewOverride?.relativePath === item.relativePath);
 	let activeContent = $derived(hasFullOverride ? fullPreviewOverride!.content : item.content);
@@ -116,6 +125,49 @@
 	let visibleRawContent = $derived(
 		isRawClipped ? activeContent.slice(0, rawVisibleChars) : activeContent
 	);
+	let datasetLinkAudit = $derived.by((): DatasetLinkAudit | null => {
+		const shouldCompute = linkAuditExpanded || activeContent.length <= 2 * 1024 * 1024;
+		if (shouldCompute && !parsedDataset.empty && !parsedDataset.parseError) {
+			return auditDatasetLinks(parsedDataset, {
+				column: linkAuditColumn,
+				respectRejectedStatus: linkRespectRejected
+			});
+		}
+		if (item.linkAudit) {
+			return {
+				detectedLinkColumns: ['link'],
+				selectedColumn: 'auto',
+				totalRows: item.recordCount ?? item.linkAudit.checked_records,
+				checkedRows: item.linkAudit.checked_records,
+				emptyRows: 0,
+				uniqueCanonicalCount: item.linkAudit.unique_links,
+				duplicateRowCount: item.linkAudit.duplicate_rows_found,
+				duplicateGroupCount: item.linkAudit.sample_duplicates.length,
+				invalidRuleCount: item.linkAudit.invalid_rule_rows,
+				missingSchemeCount: item.linkAudit.missing_scheme_rows,
+				mismatchBentukCatatCount: 0,
+				rejectedStatusSkippedCount: 0,
+				respectRejectedStatus: false,
+				duplicateGroups: item.linkAudit.sample_duplicates.map((s) => ({
+					canonical: s.canonical,
+					totalCount: s.total_occurrences,
+					firstRow: s.first_row,
+					firstLine: s.first_row + 1,
+					firstRaw: s.raw_examples[0] ?? s.canonical,
+					duplicateRows: s.duplicate_rows.map((r) => ({
+						row: r,
+						line: r + 1,
+						raw: s.raw_examples[1] ?? s.raw_examples[0] ?? s.canonical,
+						sourceField: 'link'
+					})),
+					truncatedDuplicatesCount: Math.max(0, s.total_occurrences - 1 - s.duplicate_rows.length)
+				})),
+				invalidSamples: [],
+				mismatchSamples: []
+			};
+		}
+		return null;
+	});
 	let downloadUrl = $derived(getMediaDownloadUrl(item.relativePath, item.filename));
 
 	let isRenaming = $state(false);
@@ -524,6 +576,14 @@
 					<span>Open in Editor</span>
 				</button>
 			{/if}
+			<a
+				href={`/playbook?media=${encodeURIComponent(item.relativePath)}`}
+				class="cyber-btn btn-compact"
+				title="Ekstrak link & domain unik non-duplikat ke Playbook Hackathon 303"
+			>
+				<CyberIcon name="shield" size={13} />
+				<span>Playbook 303 -&gt;</span>
+			</a>
 		</div>
 	</div>
 
@@ -681,6 +741,23 @@
 				></iframe>
 			{/if}
 		</div>
+
+		{#if !parsedDataset.empty && !parsedDataset.parseError && (datasetLinkAudit || activeContent.length > 0)}
+			<div class="preview-link-audit-wrap">
+				<LinkAuditPanel
+					audit={datasetLinkAudit}
+					isBusy={loadingFullPreview}
+					bind:expanded={linkAuditExpanded}
+					bind:selectedColumn={linkAuditColumn}
+					bind:respectRejectedStatus={linkRespectRejected}
+					onCheckCandidate={(candidate, col, rej) =>
+						findCanonicalClaimInDataset(parsedDataset, candidate, {
+							column: col,
+							respectRejectedStatus: rej
+						})}
+				/>
+			</div>
+		{/if}
 	{/if}
 </section>
 
@@ -833,6 +910,12 @@
 		padding: 1.5rem 1rem;
 		font-size: 0.78rem;
 		color: var(--text-muted);
+	}
+
+	.preview-link-audit-wrap {
+		padding: 0.7rem 0.95rem 0.95rem;
+		border-top: 1px solid var(--border-subtle);
+		background: var(--bg-panel);
 	}
 
 	.merged-stage {

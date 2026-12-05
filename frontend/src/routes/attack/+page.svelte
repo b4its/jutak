@@ -4,6 +4,7 @@
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import FileDropzone from '#lib/components/FileDropzone.svelte';
 	import FilePreviewStage from '#lib/components/FilePreviewStage.svelte';
+	import LinkAuditPanel from '#lib/components/LinkAuditPanel.svelte';
 	import MediaOutputPreview, {
 		type MediaPreviewItem
 	} from '#lib/components/MediaOutputPreview.svelte';
@@ -33,6 +34,7 @@
 		uploadTextEditorPayload,
 		type AttackSessionMode,
 		type AttachedFileItem,
+		type CanonicalClaimMatch,
 		type DroppedFileEntry,
 		type EditorAnalysisSnapshot,
 		type FormatKind,
@@ -75,6 +77,7 @@
 	let mediaSessions: SessionInventoryInfo[] = $state([]);
 	let desiredMergeFormat: FormatKind = $state('json');
 	let autoMergeEnabled = $state(true);
+	let autoMergeDedupByLink = $state(false);
 	let autoMergeScope: Exclude<MergeScope, 'all'> = $state('ip');
 	let autoMergeOutputName = $state('');
 
@@ -85,7 +88,21 @@
 	let asideRenameInputEl: HTMLInputElement | null = $state(null);
 
 	// Session A: Text Editor state (metrics/validation populated off-main-thread by editor Web Worker)
-	let editorRef: { flush: () => string } | null = $state(null);
+	let editorRef: {
+		flush: () => string;
+		jumpToLine: (lineNum: number) => void;
+		reauditLinks: (column: string, respectRejected: boolean) => Promise<void>;
+		checkCandidateLink: (
+			candidate: string,
+			column: string,
+			respectRejected: boolean
+		) => Promise<CanonicalClaimMatch>;
+		deduplicateByLink: () => Promise<void>;
+	} | null = $state(null);
+	let linkAuditExpanded = $state(false);
+	let linkAuditColumn = $state('auto');
+	let linkRespectRejected = $state(false);
+	let isDeduplicatingLinks = $state(false);
 	let editorContent = $state(EDITOR_PRESETS[0].content);
 	let editorFormatSelector: FormatSelector = $state('auto');
 	let editorLoadedFilename: string | null = $state(null);
@@ -148,7 +165,8 @@
 			skippedCount: lastMergeResult.skipped_count,
 			skippedFiles: lastMergeResult.skipped_files,
 			durationMs: lastMergeResult.duration_ms,
-			isMergedOutput: true
+			isMergedOutput: true,
+			linkAudit: lastMergeResult.link_audit
 		};
 	});
 
@@ -587,9 +605,20 @@
 			output_name: autoMergeOutputName.trim() || undefined,
 			include_source: false,
 			deduplicate: false,
+			deduplicate_by_link: autoMergeDedupByLink,
 			skip_invalid: true,
 			pretty_json: true
 		});
+	}
+
+	async function handleRunEditorLinkDedup() {
+		if (!editorRef || isDeduplicatingLinks) return;
+		isDeduplicatingLinks = true;
+		try {
+			await editorRef.deduplicateByLink();
+		} finally {
+			isDeduplicatingLinks = false;
+		}
 	}
 
 	async function handleSubmitTextEditor() {
@@ -889,6 +918,7 @@
 			client_ip: clientIp,
 			include_source: false,
 			deduplicate: false,
+			deduplicate_by_link: autoMergeDedupByLink,
 			skip_invalid: true,
 			pretty_json: true
 		});
@@ -1165,6 +1195,23 @@
 					onSnapshotChange={(snap) => (editorSnapshot = snap)}
 				/>
 
+				<LinkAuditPanel
+					audit={editorSnapshot.linkAudit ?? null}
+					isBusy={editorSnapshot.isProcessing}
+					bind:expanded={linkAuditExpanded}
+					bind:selectedColumn={linkAuditColumn}
+					bind:respectRejectedStatus={linkRespectRejected}
+					canDeduplicate={true}
+					isDeduplicating={isDeduplicatingLinks}
+					onReaudit={(col, rej) => void editorRef?.reauditLinks(col, rej)}
+					onDeduplicate={handleRunEditorLinkDedup}
+					onJumpToLine={(line) => editorRef?.jumpToLine(line)}
+					onCheckCandidate={(candidate, col, rej) =>
+						editorRef
+							? editorRef.checkCandidateLink(candidate, col, rej)
+							: { found: false, canonical: '' }}
+				/>
+
 				{#if lastMergePreviewItem}
 					<div id="inline-merged-preview">
 						<MediaOutputPreview
@@ -1436,6 +1483,10 @@
 										/>
 										<span class="am-ext mono">.{desiredMergeFormat}</span>
 									</div>
+								</label>
+								<label class="auto-merge-check">
+									<input type="checkbox" class="cyber-checkbox" bind:checked={autoMergeDedupByLink} />
+									<span>Deduplicate link (bentuk_catat)</span>
 								</label>
 							{/if}
 						</div>
@@ -1723,6 +1774,10 @@
 										/>
 										<span class="am-ext mono">.{desiredMergeFormat}</span>
 									</div>
+								</label>
+								<label class="auto-merge-check">
+									<input type="checkbox" class="cyber-checkbox" bind:checked={autoMergeDedupByLink} />
+									<span>Deduplicate link saat auto-merge (bentuk_catat)</span>
 								</label>
 							{/if}
 						</div>

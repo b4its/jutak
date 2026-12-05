@@ -16,7 +16,9 @@
 		generateHashedFilename,
 		getSnippetsForFormat,
 		hasNonWhitespace,
+		type CanonicalClaimMatch,
 		type DataAnalysis,
+		type DatasetLinkAudit,
 		type EditorAnalysisSnapshot,
 		type EditorMode,
 		type FormatInfo,
@@ -119,6 +121,9 @@
 		maxLineLength: 0
 	});
 	let workerSha256 = $state('calculating...');
+	let workerLinkAudit = $state<DatasetLinkAudit | null>(null);
+	let activeLinkColumn = 'auto';
+	let activeRespectRejected = false;
 	let previewSrcDoc = $state('');
 	let totalPreviewRows = $state(0);
 	let isProcessing = $state(false);
@@ -449,13 +454,68 @@
 		navigateToLineWindow(clampedLineIdx);
 	}
 
+	export function jumpToLine(lineNum: number) {
+		const target = Math.max(1, Math.min(Math.floor(lineNum), Math.max(1, totalBufferLines)));
+		if (windowMode === 'line-window') {
+			navigateToLineWindow(target - 1);
+		} else {
+			const approxOffset = lineOffsets[Math.min(target - 1, lineOffsets.length - 1)] ?? 0;
+			if (windowMode === 'char-window') {
+				navigateToCharWindow(approxOffset);
+			} else if (sourceEl) {
+				sourceEl.scrollTop = Math.max(0, (target - 1) * LINE_HEIGHT_PX);
+				scrollTopPx = sourceEl.scrollTop;
+				sourceEl.focus();
+				sourceEl.setSelectionRange(approxOffset, approxOffset);
+				scheduleCursorUpdate();
+			}
+		}
+	}
+
+	export async function reauditLinks(column: string, respectRejected: boolean) {
+		activeLinkColumn = column;
+		activeRespectRejected = respectRejected;
+		const full = flush();
+		const res = await workerClient.auditLinks({
+			content: full,
+			formatSelector,
+			linkColumn: column,
+			respectRejectedStatus: respectRejected
+		});
+		if (!res.stale && res.ok && res.linkAudit) {
+			workerLinkAudit = res.linkAudit;
+			emitSnapshot();
+		}
+	}
+
+	export async function checkCandidateLink(
+		candidate: string,
+		column: string,
+		respectRejected: boolean
+	): Promise<CanonicalClaimMatch> {
+		const full = flush();
+		const res = await workerClient.checkCandidateLink({
+			content: full,
+			formatSelector,
+			candidate,
+			linkColumn: column,
+			respectRejectedStatus: respectRejected
+		});
+		return res.match;
+	}
+
+	export async function deduplicateByLink() {
+		await runTransformOp('dedup-links');
+	}
+
 	function emitSnapshot() {
 		onSnapshotChange?.({
 			formatInfo: workerFormatInfo,
 			analysis: workerAnalysis,
 			metrics: workerMetrics,
 			sha256: workerSha256,
-			isProcessing
+			isProcessing,
+			linkAudit: workerLinkAudit ?? undefined
 		});
 	}
 
@@ -482,7 +542,9 @@
 			renderPreview,
 			rowOffset,
 			pageSize,
-			computeHash: true
+			computeHash: true,
+			linkColumn: activeLinkColumn,
+			respectRejectedStatus: activeRespectRejected
 		});
 
 		if (outcome.stale) return;
@@ -495,6 +557,7 @@
 		workerAnalysis = outcome.analysis;
 		workerMetrics = outcome.metrics;
 		workerSha256 = outcome.sha256;
+		workerLinkAudit = outcome.linkAudit;
 		totalPreviewRows = outcome.totalPreviewRows;
 		if (outcome.previewSrcDoc !== null) {
 			previewSrcDoc = outcome.previewSrcDoc;
@@ -786,7 +849,7 @@
 		emitLog('FORMAT', `Format mode set to ${next.toUpperCase()}`);
 	}
 
-	async function runTransformOp(op: 'beautify' | 'minify' | 'convert') {
+	async function runTransformOp(op: 'beautify' | 'minify' | 'convert' | 'dedup-links') {
 		const full = flush();
 		if (!hasNonWhitespace(full) || isTransforming) return;
 		isTransforming = true;
@@ -795,12 +858,16 @@
 				? 'Formatting buffer in background worker...'
 				: op === 'minify'
 					? 'Compacting buffer in background worker...'
-					: `Converting to ${formatInfo.kind === 'json' ? 'CSV' : 'JSON'} in background worker...`;
+					: op === 'dedup-links'
+						? 'Removing duplicate canonical links (bentuk_catat) in background worker...'
+						: `Converting to ${formatInfo.kind === 'json' ? 'CSV' : 'JSON'} in background worker...`;
 		try {
 			const res = await workerClient.transformBuffer({
 				op,
 				content: full,
-				kind: formatInfo.kind
+				kind: formatInfo.kind,
+				linkColumn: activeLinkColumn,
+				respectRejectedStatus: activeRespectRejected
 			});
 			if (op === 'convert') {
 				if (!res.ok) {
@@ -812,6 +879,17 @@
 				formatSelector = res.targetKind;
 				emitLog('FORMAT', res.note);
 				notify('success', `CONVERTED TO ${res.targetKind.toUpperCase()}`, res.note);
+			} else if (op === 'dedup-links') {
+				if (!res.ok) {
+					notify('warning', 'DEDUP LINK SKIPPED', res.note);
+					emitLog('WARN', res.note);
+					return;
+				}
+				if (res.content !== full) {
+					value = res.content;
+				}
+				emitLog('LINK_DEDUP', res.note);
+				notify('success', 'LINK DEDUPLICATION', res.note);
 			} else {
 				value = res.content;
 				emitLog('FORMAT', res.note);
