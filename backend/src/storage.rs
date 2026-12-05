@@ -1,15 +1,16 @@
 use axum::extract::multipart::Field;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 
 const STREAM_WRITE_BUF_BYTES: usize = 64 * 1024;
 static LAST_FILENAME_TS_NANOS: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +45,7 @@ pub struct MediaStorage {
     pub root_dir: PathBuf,
     pub io_semaphore: Arc<Semaphore>,
     dir_cache: Arc<RwLock<HashSet<PathBuf>>>,
+    ip_session_counters: Arc<Mutex<HashMap<String, u64>>>,
     collision_seq: Arc<AtomicU64>,
     pub total_uploaded_files: Arc<AtomicU64>,
     pub total_uploaded_bytes: Arc<AtomicU64>,
@@ -55,6 +57,8 @@ pub struct StoredFileMeta {
     pub original_name: String,
     pub stored_path: String,
     pub relative_path: String,
+    pub client_ip: String,
+    pub session: String,
     pub file_type: String,
     pub bytes: u64,
     pub sha256: String,
@@ -64,6 +68,9 @@ pub struct StoredFileMeta {
 pub struct MediaEntryInfo {
     pub relative_path: String,
     pub filename: String,
+    pub client_ip: String,
+    pub session: String,
+    pub session_number: u64,
     pub file_type: String,
     pub category: String,
     pub size: u64,
@@ -72,6 +79,17 @@ pub struct MediaEntryInfo {
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct MediaInventorySummary {
+    pub csv_count: usize,
+    pub json_count: usize,
+    pub merged_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInventoryInfo {
+    pub client_ip: String,
+    pub session: String,
+    pub session_number: u64,
     pub csv_count: usize,
     pub json_count: usize,
     pub merged_count: usize,
@@ -89,11 +107,175 @@ impl MediaStorage {
             root_dir: canonical,
             io_semaphore: Arc::new(Semaphore::new(max_concurrent_io.max(8))),
             dir_cache: Arc::new(RwLock::new(cache)),
+            ip_session_counters: Arc::new(Mutex::new(HashMap::new())),
             collision_seq: Arc::new(AtomicU64::new(1)),
             total_uploaded_files: Arc::new(AtomicU64::new(0)),
             total_uploaded_bytes: Arc::new(AtomicU64::new(0)),
             active_uploads: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn normalize_ip_dir(ip: IpAddr) -> String {
+        match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    v4.to_string()
+                } else if v6.is_loopback() {
+                    "127.0.0.1".to_string()
+                } else {
+                    v6.to_string().replace(':', "_")
+                }
+            }
+        }
+    }
+
+    pub fn sanitize_ip_dir(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            return Self::normalize_ip_dir(ip);
+        }
+        let cleaned: String = trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let bounded: String = cleaned.trim_matches('.').trim_matches('_').chars().take(64).collect();
+        if bounded.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            bounded
+        }
+    }
+
+    pub fn parse_sesi_number(raw: &str) -> Option<u64> {
+        let rest = raw.trim().strip_prefix("sesi")?;
+        if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.parse::<u64>().ok().filter(|n| *n >= 1)
+    }
+
+    pub fn parse_structured_rel_path(
+        rel: &str,
+    ) -> Option<(String, String, u64, String, String)> {
+        let mut parts = rel.split('/');
+        let ip = parts.next()?;
+        let session = parts.next()?;
+        let cat_dir = parts.next()?;
+        let filename = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let session_num = Self::parse_sesi_number(session)?;
+        if ip.is_empty() || ip == "." || ip == ".." || ip.contains('\\') {
+            return None;
+        }
+        if cat_dir != "csv" && cat_dir != "json" && cat_dir != "merged" {
+            return None;
+        }
+        if filename.is_empty() || filename == "." || filename == ".." {
+            return None;
+        }
+        Some((
+            ip.to_string(),
+            session.to_string(),
+            session_num,
+            cat_dir.to_string(),
+            filename.to_string(),
+        ))
+    }
+
+    async fn scan_max_sesi_on_disk(&self, safe_ip: &str) -> u64 {
+        let ip_dir = self.root_dir.join(safe_ip);
+        let mut rd = match fs::read_dir(&ip_dir).await {
+            Ok(rd) => rd,
+            Err(_) => return 0,
+        };
+        let mut max_num = 0u64;
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(num) = Self::parse_sesi_number(&name)
+                && num > max_num
+            {
+                max_num = num;
+            }
+        }
+        max_num
+    }
+
+    pub async fn peek_next_session(&self, raw_ip: &str) -> (String, u64) {
+        let safe_ip = Self::sanitize_ip_dir(raw_ip);
+        let disk_max = self.scan_max_sesi_on_disk(&safe_ip).await;
+        let guard = self.ip_session_counters.lock().await;
+        let cached = guard.get(&safe_ip).copied().unwrap_or(0);
+        let next = cached.max(disk_max).saturating_add(1);
+        (format!("sesi{next}"), next)
+    }
+
+    pub async fn latest_existing_session(&self, raw_ip: &str) -> Option<(String, u64)> {
+        let safe_ip = Self::sanitize_ip_dir(raw_ip);
+        let max_num = self.scan_max_sesi_on_disk(&safe_ip).await;
+        if max_num == 0 {
+            None
+        } else {
+            Some((format!("sesi{max_num}"), max_num))
+        }
+    }
+
+    pub async fn allocate_next_session(&self, raw_ip: &str) -> (String, u64) {
+        let safe_ip = Self::sanitize_ip_dir(raw_ip);
+        let disk_max = self.scan_max_sesi_on_disk(&safe_ip).await;
+        let mut guard = self.ip_session_counters.lock().await;
+        let cached = guard.get(&safe_ip).copied().unwrap_or(0);
+        let next = cached.max(disk_max).saturating_add(1);
+        guard.insert(safe_ip, next);
+        (format!("sesi{next}"), next)
+    }
+
+    pub async fn resolve_or_allocate_session(
+        &self,
+        raw_ip: &str,
+        requested: Option<&str>,
+    ) -> (String, u64, bool) {
+        let safe_ip = Self::sanitize_ip_dir(raw_ip);
+        if let Some(req) = requested
+            && let Some(num) = Self::parse_sesi_number(req)
+        {
+            let disk_max = self.scan_max_sesi_on_disk(&safe_ip).await;
+            let mut guard = self.ip_session_counters.lock().await;
+            let cached = guard.get(&safe_ip).copied().unwrap_or(0);
+            guard.insert(safe_ip, cached.max(disk_max).max(num));
+            return (format!("sesi{num}"), num, false);
+        }
+
+        let (sesi, num) = self.allocate_next_session(&safe_ip).await;
+        (sesi, num, true)
+    }
+
+    pub async fn rollback_unused_session(&self, raw_ip: &str, session_num: u64) {
+        let safe_ip = Self::sanitize_ip_dir(raw_ip);
+        let sesi_dir = self.root_dir.join(&safe_ip).join(format!("sesi{session_num}"));
+        if fs::try_exists(&sesi_dir).await.unwrap_or(false) {
+            return;
+        }
+        let mut guard = self.ip_session_counters.lock().await;
+        if let Some(current) = guard.get_mut(&safe_ip)
+            && *current == session_num
+        {
+            *current = session_num.saturating_sub(1);
+        }
     }
 
     /// Generates a collision-resistant SHA-256 filename from a given UNIX nanosecond
@@ -112,6 +294,7 @@ impl MediaStorage {
         Self::hash_filename_from_parts(timestamp_nanos, ext)
     }
 
+    #[cfg(test)]
     pub fn sanitize_session(raw: &str) -> String {
         let cleaned: String = raw
             .trim()
@@ -288,13 +471,20 @@ impl MediaStorage {
 
     pub async fn stream_field_to_disk(
         &self,
-        _session: &str,
+        client_ip: &str,
+        session: &str,
         raw_filename: &str,
         field: &mut Field<'_>,
     ) -> Result<StoredFileMeta, String> {
+        let safe_ip = Self::sanitize_ip_dir(client_ip);
+        let safe_sesi = if Self::parse_sesi_number(session).is_some() {
+            session.trim().to_string()
+        } else {
+            "sesi1".to_string()
+        };
         let safe_rel = Self::sanitize_relative_path(raw_filename);
         let file_type = Self::classify_type_dir(raw_filename, &safe_rel)?;
-        let type_dir = self.root_dir.join(&file_type);
+        let type_dir = self.root_dir.join(&safe_ip).join(&safe_sesi).join(&file_type);
         let hashed_filename = Self::generate_hashed_filename(&file_type);
         let candidate_path = type_dir.join(&hashed_filename);
 
@@ -311,7 +501,7 @@ impl MediaStorage {
 
         self.active_uploads.fetch_add(1, Ordering::Relaxed);
         let write_result = self
-            .write_streaming(&candidate_path, raw_filename, &file_type, field)
+            .write_streaming(&candidate_path, raw_filename, &safe_ip, &safe_sesi, &file_type, field)
             .await;
         self.active_uploads.fetch_sub(1, Ordering::Relaxed);
 
@@ -328,6 +518,8 @@ impl MediaStorage {
         &self,
         candidate_path: &Path,
         raw_filename: &str,
+        client_ip: &str,
+        session: &str,
         file_type: &str,
         field: &mut Field<'_>,
     ) -> Result<StoredFileMeta, String> {
@@ -351,12 +543,26 @@ impl MediaStorage {
         match second_chunk {
             None => {
                 return self
-                    .write_single_buffer_blocking(candidate_path, raw_filename, file_type, Vec::new())
+                    .write_single_buffer_blocking(
+                        candidate_path,
+                        raw_filename,
+                        client_ip,
+                        session,
+                        file_type,
+                        Vec::new(),
+                    )
                     .await;
             }
             Some((first, None)) => {
                 return self
-                    .write_single_buffer_blocking(candidate_path, raw_filename, file_type, first)
+                    .write_single_buffer_blocking(
+                        candidate_path,
+                        raw_filename,
+                        client_ip,
+                        session,
+                        file_type,
+                        first,
+                    )
                     .await;
             }
             Some((first, Some(second))) => {
@@ -411,6 +617,8 @@ impl MediaStorage {
                     original_name: raw_filename.to_string(),
                     stored_path: final_path.to_string_lossy().to_string(),
                     relative_path: relative,
+                    client_ip: client_ip.to_string(),
+                    session: session.to_string(),
                     file_type: file_type.to_string(),
                     bytes: total_bytes,
                     sha256: hex::encode(hasher.finalize()),
@@ -423,6 +631,8 @@ impl MediaStorage {
         &self,
         candidate_path: &Path,
         raw_filename: &str,
+        client_ip: &str,
+        session: &str,
         file_type: &str,
         bytes: B,
     ) -> Result<StoredFileMeta, String> {
@@ -430,6 +640,8 @@ impl MediaStorage {
         let root_dir = self.root_dir.clone();
         let collision_seq = Arc::clone(&self.collision_seq);
         let original_name = raw_filename.to_string();
+        let owned_ip = client_ip.to_string();
+        let owned_session = session.to_string();
         let owned_type = file_type.to_string();
 
         tokio::task::spawn_blocking(move || {
@@ -454,6 +666,8 @@ impl MediaStorage {
                 original_name,
                 stored_path: final_path.to_string_lossy().to_string(),
                 relative_path: relative,
+                client_ip: owned_ip,
+                session: owned_session,
                 file_type: owned_type,
                 bytes: slice.len() as u64,
                 sha256: hex::encode(hasher.finalize()),
@@ -463,19 +677,15 @@ impl MediaStorage {
         .map_err(|e| format!("Worker join error: {e}"))?
     }
 
-    fn build_entry_info(relative_path: String, meta: &std::fs::Metadata) -> MediaEntryInfo {
-        let filename = relative_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&relative_path)
-            .to_string();
+    fn build_entry_info(relative_path: String, meta: &std::fs::Metadata) -> Option<MediaEntryInfo> {
+        let (client_ip, session, session_number, cat_dir, filename) =
+            Self::parse_structured_rel_path(&relative_path)?;
         let file_type = Path::new(&filename)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
-            .filter(|s| s == "csv" || s == "json")
-            .unwrap_or_else(|| "unknown".to_string());
-        let category = if relative_path.starts_with("merged/") {
+            .filter(|s| s == "csv" || s == "json")?;
+        let category = if cat_dir == "merged" {
             "merged".to_string()
         } else {
             "source".to_string()
@@ -487,14 +697,17 @@ impl MediaStorage {
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
 
-        MediaEntryInfo {
+        Some(MediaEntryInfo {
             relative_path,
             filename,
+            client_ip,
+            session,
+            session_number,
             file_type,
             category,
             size: meta.len(),
             modified_ms,
-        }
+        })
     }
 
     /// Streams directory traversal lazily and stops once `offset + limit` items are collected,
@@ -502,21 +715,12 @@ impl MediaStorage {
     #[cfg(test)]
     pub async fn list_media_paginated(
         &self,
-        session_filter: Option<&str>,
+        type_filter: Option<&str>,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<MediaEntryInfo>, bool), std::io::Error> {
-        let start_dir = match session_filter {
-            Some(s) if !s.trim().is_empty() => self.root_dir.join(Self::sanitize_session(s)),
-            _ => self.root_dir.clone(),
-        };
-
-        if !fs::try_exists(&start_dir).await.unwrap_or(false) {
-            return Ok((Vec::new(), false));
-        }
-
         let mut results = Vec::with_capacity(limit.min(200));
-        let mut stack = vec![start_dir];
+        let mut stack = vec![self.root_dir.clone()];
         let mut seen = 0usize;
         let mut has_more = false;
 
@@ -532,6 +736,19 @@ impl MediaStorage {
                 if ft.is_dir() {
                     stack.push(path);
                 } else if ft.is_file() {
+                    let meta = entry.metadata().await?;
+                    let rel = path
+                        .strip_prefix(&self.root_dir)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+                    let Some(info) = Self::build_entry_info(rel, &meta) else {
+                        continue;
+                    };
+                    if let Some(ft_filter) = type_filter.map(str::trim).filter(|s| !s.is_empty())
+                        && info.file_type != ft_filter
+                    {
+                        continue;
+                    }
                     if seen < offset {
                         seen += 1;
                         continue;
@@ -540,12 +757,7 @@ impl MediaStorage {
                         has_more = true;
                         break;
                     }
-                    let meta = entry.metadata().await?;
-                    let rel = path
-                        .strip_prefix(&self.root_dir)
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
-                    results.push(Self::build_entry_info(rel, &meta));
+                    results.push(info);
                     seen += 1;
                 }
             }
@@ -558,24 +770,55 @@ impl MediaStorage {
         Ok((results, has_more))
     }
 
-    /// Collects up to `MAX_SCAN_ENTRIES` media entries, builds inventory counts,
+    /// Collects up to `MAX_SCAN_ENTRIES` media entries, builds inventory and per-session counts,
     /// sorts newest-first, and returns the requested slice.
     pub async fn list_media_with_summary(
         &self,
-        dir_filter: Option<&str>,
+        ip_filter: Option<&str>,
+        session_filter: Option<&str>,
+        type_filter: Option<&str>,
         offset: usize,
         limit: usize,
-    ) -> Result<(Vec<MediaEntryInfo>, bool, usize, MediaInventorySummary), std::io::Error> {
+    ) -> Result<
+        (
+            Vec<MediaEntryInfo>,
+            bool,
+            usize,
+            MediaInventorySummary,
+            Vec<SessionInventoryInfo>,
+        ),
+        std::io::Error,
+    > {
         const MAX_SCAN_ENTRIES: usize = 10_000;
 
         let mut summary = MediaInventorySummary::default();
+        let mut session_map: BTreeMap<(String, u64), SessionInventoryInfo> = BTreeMap::new();
         let mut all_matching: Vec<(u128, MediaEntryInfo)> = Vec::new();
-        let normalized_filter = dir_filter
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(Self::sanitize_session);
 
-        let mut stack = vec![self.root_dir.clone()];
+        let normalized_ip = ip_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(Self::sanitize_ip_dir);
+        let normalized_session = session_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(|s| s.to_string());
+        let normalized_type = type_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(|s| s.to_ascii_lowercase());
+
+        let start_dir = match (&normalized_ip, &normalized_session) {
+            (Some(ip), Some(sesi)) => self.root_dir.join(ip).join(sesi),
+            (Some(ip), None) => self.root_dir.join(ip),
+            _ => self.root_dir.clone(),
+        };
+
+        if !fs::try_exists(&start_dir).await.unwrap_or(false) {
+            return Ok((Vec::new(), false, 0, summary, Vec::new()));
+        }
+
+        let mut stack = vec![start_dir];
         let mut scanned = 0usize;
 
         while let Some(dir) = stack.pop() {
@@ -595,39 +838,56 @@ impl MediaStorage {
                         .strip_prefix(&self.root_dir)
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                         .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
-                    if !rel.starts_with("csv/")
-                        && !rel.starts_with("json/")
-                        && !rel.starts_with("merged/")
+                    let Some(info) = Self::build_entry_info(rel, &meta) else {
+                        continue;
+                    };
+
+                    if let Some(ref ip_f) = normalized_ip
+                        && &info.client_ip != ip_f
                     {
                         continue;
                     }
-                    let info = Self::build_entry_info(rel, &meta);
-                    if info.file_type != "csv" && info.file_type != "json" {
+                    if let Some(ref sesi_f) = normalized_session
+                        && &info.session != sesi_f
+                    {
                         continue;
                     }
 
                     summary.total_bytes = summary.total_bytes.saturating_add(info.size);
+                    let sess_entry = session_map
+                        .entry((info.client_ip.clone(), info.session_number))
+                        .or_insert_with(|| SessionInventoryInfo {
+                            client_ip: info.client_ip.clone(),
+                            session: info.session.clone(),
+                            session_number: info.session_number,
+                            csv_count: 0,
+                            json_count: 0,
+                            merged_count: 0,
+                            total_bytes: 0,
+                        });
+                    sess_entry.total_bytes = sess_entry.total_bytes.saturating_add(info.size);
+
                     if info.category == "merged" {
                         summary.merged_count += 1;
+                        sess_entry.merged_count += 1;
                     } else if info.file_type == "csv" {
                         summary.csv_count += 1;
+                        sess_entry.csv_count += 1;
                     } else if info.file_type == "json" {
                         summary.json_count += 1;
+                        sess_entry.json_count += 1;
                     }
 
-                    let matches_filter = match normalized_filter.as_deref() {
+                    let matches_type = match normalized_type.as_deref() {
                         Some("csv") => info.category == "source" && info.file_type == "csv",
                         Some("json") => info.category == "source" && info.file_type == "json",
                         Some("merged") => info.category == "merged",
                         Some("source") => info.category == "source",
-                        Some(other) => {
-                            info.relative_path.starts_with(&format!("{other}/"))
-                                || info.relative_path == other
-                        }
+                        Some(other) => info.file_type == other,
                         None => true,
                     };
 
-                    if matches_filter && all_matching.len() < MAX_SCAN_ENTRIES {
+                    if matches_type && all_matching.len() < MAX_SCAN_ENTRIES {
                         let modified_ns = meta
                             .modified()
                             .ok()
@@ -645,10 +905,19 @@ impl MediaStorage {
             }
         }
 
-        // Deterministic newest-first display order with nanosecond precision
+        // Newest sessions and newest uploads first
         all_matching.sort_by(|a, b| {
-            b.0.cmp(&a.0)
+            b.1.session_number
+                .cmp(&a.1.session_number)
+                .then_with(|| b.0.cmp(&a.0))
                 .then_with(|| a.1.relative_path.cmp(&b.1.relative_path))
+        });
+
+        let mut sessions: Vec<SessionInventoryInfo> = session_map.into_values().collect();
+        sessions.sort_by(|a, b| {
+            b.session_number
+                .cmp(&a.session_number)
+                .then_with(|| a.client_ip.cmp(&b.client_ip))
         });
 
         let total_matching = all_matching.len();
@@ -660,45 +929,91 @@ impl MediaStorage {
             .map(|(_, info)| info.clone())
             .collect();
 
-        Ok((slice, has_more, total_matching, summary))
+        Ok((slice, has_more, total_matching, summary, sessions))
     }
 
-    /// Collects uploaded source files from `media/csv/` and/or `media/json/` (never `media/merged/`),
-    /// ordered chronologically oldest-first so merged output follows upload order.
+    /// Collects uploaded source files from `media/<ip>/<sesiN>/csv/` and/or `json/`
+    /// (never `merged/`), ordered chronologically (`session_number ASC`, then `modified_ns ASC`).
     pub async fn list_source_files_for_merge(
         &self,
+        ip_filter: Option<&str>,
+        session_filter: Option<&str>,
         include_csv: bool,
         include_json: bool,
     ) -> Result<Vec<String>, std::io::Error> {
-        let mut entries_with_time: Vec<(u128, String)> = Vec::new();
-        let mut dirs = Vec::new();
-        if include_csv {
-            dirs.push(("csv", "csv"));
-        }
-        if include_json {
-            dirs.push(("json", "json"));
+        let normalized_ip = ip_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(Self::sanitize_ip_dir);
+        let normalized_session = session_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(|s| s.to_string());
+
+        let start_dir = match (&normalized_ip, &normalized_session) {
+            (Some(ip), Some(sesi)) => self.root_dir.join(ip).join(sesi),
+            (Some(ip), None) => self.root_dir.join(ip),
+            _ => self.root_dir.clone(),
+        };
+
+        if !fs::try_exists(&start_dir).await.unwrap_or(false) {
+            return Ok(Vec::new());
         }
 
-        for (dir_name, expected_ext) in dirs {
-            let dir_path = self.root_dir.join(dir_name);
-            if !fs::try_exists(&dir_path).await.unwrap_or(false) {
-                continue;
-            }
-            let mut rd = fs::read_dir(&dir_path).await?;
+        let mut entries_with_order: Vec<(u64, u128, String)> = Vec::new();
+        let mut stack = vec![start_dir];
+
+        while let Some(dir) = stack.pop() {
+            let mut rd = match fs::read_dir(&dir).await {
+                Ok(rd) => rd,
+                Err(_) => continue,
+            };
+
             while let Some(entry) = rd.next_entry().await? {
                 let ft = entry.file_type().await?;
+                let path = entry.path();
+                if ft.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
                 if !ft.is_file() {
                     continue;
                 }
-                let path = entry.path();
-                let ext = path
+
+                let rel = path
+                    .strip_prefix(&self.root_dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+
+                let Some((ip, sesi, sesi_num, cat_dir, filename)) =
+                    Self::parse_structured_rel_path(&rel)
+                else {
+                    continue;
+                };
+
+                if let Some(ref ip_f) = normalized_ip
+                    && &ip != ip_f
+                {
+                    continue;
+                }
+                if let Some(ref sesi_f) = normalized_session
+                    && &sesi != sesi_f
+                {
+                    continue;
+                }
+
+                let ext = Path::new(&filename)
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|s| s.to_ascii_lowercase())
                     .unwrap_or_default();
-                if ext != expected_ext {
+
+                let keep = (include_csv && cat_dir == "csv" && ext == "csv")
+                    || (include_json && cat_dir == "json" && ext == "json");
+                if !keep {
                     continue;
                 }
+
                 let meta = entry.metadata().await?;
                 let modified_ns = meta
                     .modified()
@@ -706,24 +1021,24 @@ impl MediaStorage {
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                let rel = path
-                    .strip_prefix(&self.root_dir)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
-                entries_with_time.push((modified_ns, rel));
+                entries_with_order.push((sesi_num, modified_ns, rel));
             }
         }
 
-        entries_with_time.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        Ok(entries_with_time.into_iter().map(|(_, rel)| rel).collect())
+        entries_with_order.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        Ok(entries_with_order.into_iter().map(|(_, _, rel)| rel).collect())
     }
 
-    /// Validates a relative path strictly inside `root_dir` and inside one of `allowed_prefixes`
-    /// (e.g. `["csv/", "json/"]` or `["csv/", "json/", "merged/"]`).
+    /// Validates a relative path strictly inside `root_dir` (`<ip>/<sesiN>/<cat_dir>/<filename>`)
+    /// where `cat_dir` is in `allowed_categories` (e.g. `["csv", "json"]` or `["csv", "json", "merged"]`).
     pub async fn resolve_safe_media_path(
         &self,
         raw_rel: &str,
-        allowed_prefixes: &[&str],
+        allowed_categories: &[&str],
     ) -> Result<(String, PathBuf), String> {
         let normalized = raw_rel.trim().replace('\\', "/");
         if normalized.is_empty()
@@ -734,15 +1049,20 @@ impl MediaStorage {
             return Err(format!("Invalid media path: {raw_rel}"));
         }
 
-        if !allowed_prefixes.iter().any(|p| normalized.starts_with(p)) {
+        let Some((_, _, _, cat_dir, filename)) = Self::parse_structured_rel_path(&normalized) else {
             return Err(format!(
-                "Path \"{normalized}\" is outside allowed folders ({})",
-                allowed_prefixes.join(", ")
+                "Path \"{normalized}\" must match <client_ip>/<sesiN>/<csv|json|merged>/<filename>"
+            ));
+        };
+
+        if !allowed_categories.contains(&cat_dir.as_str()) {
+            return Err(format!(
+                "Path \"{normalized}\" is outside allowed categories ({})",
+                allowed_categories.join(", ")
             ));
         }
 
-        let rel_path = Path::new(&normalized);
-        let ext = rel_path
+        let ext = Path::new(&filename)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
@@ -751,7 +1071,7 @@ impl MediaStorage {
             return Err(format!("Unsupported file extension in \"{normalized}\""));
         }
 
-        let joined = self.root_dir.join(rel_path);
+        let joined = self.root_dir.join(&normalized);
         let canonical = fs::canonicalize(&joined)
             .await
             .map_err(|_| format!("Uploaded file not found: {normalized}"))?;
@@ -771,9 +1091,17 @@ impl MediaStorage {
 
     pub async fn save_merged_bytes(
         &self,
+        client_ip: &str,
+        session: &str,
         ext: &str,
         bytes: Vec<u8>,
     ) -> Result<StoredFileMeta, String> {
+        let safe_ip = Self::sanitize_ip_dir(client_ip);
+        let safe_sesi = if Self::parse_sesi_number(session).is_some() {
+            session.trim().to_string()
+        } else {
+            "sesi1".to_string()
+        };
         let normalized_ext = if ext.eq_ignore_ascii_case("csv") {
             "csv"
         } else if ext.eq_ignore_ascii_case("json") {
@@ -782,7 +1110,7 @@ impl MediaStorage {
             return Err(format!("Unsupported merged output format: {ext}"));
         };
 
-        let merged_dir = self.root_dir.join("merged");
+        let merged_dir = self.root_dir.join(&safe_ip).join(&safe_sesi).join("merged");
         self.ensure_dir_cached(&merged_dir)
             .await
             .map_err(|e| format!("Failed creating merged directory: {e}"))?;
@@ -798,6 +1126,8 @@ impl MediaStorage {
         self.write_single_buffer_blocking(
             &candidate_path,
             &hashed_filename,
+            &safe_ip,
+            &safe_sesi,
             normalized_ext,
             bytes,
         )
@@ -813,7 +1143,7 @@ impl MediaStorage {
 
         for raw in raw_paths {
             match self
-                .resolve_safe_media_path(raw, &["csv/", "json/", "merged/"])
+                .resolve_safe_media_path(raw, &["csv", "json", "merged"])
                 .await
             {
                 Ok((rel, canonical)) => match fs::remove_file(&canonical).await {
@@ -937,37 +1267,88 @@ mod tests {
                 .as_nanos()
         ));
         let storage = MediaStorage::new(base.clone(), 8).await.unwrap();
-        let saved = storage.save_merged_bytes("csv", b"a,b\n1,2\n".to_vec()).await.unwrap();
-        assert!(saved.relative_path.starts_with("merged/"));
+        let saved = storage
+            .save_merged_bytes("127.0.0.1", "sesi1", "csv", b"a,b\n1,2\n".to_vec())
+            .await
+            .unwrap();
+        assert!(saved.relative_path.starts_with("127.0.0.1/sesi1/merged/"));
         assert!(storage.root_dir.join(&saved.relative_path).is_file());
 
-        // Allowed when "merged/" is included
+        // Allowed when "merged" is included
         assert!(
             storage
-                .resolve_safe_media_path(&saved.relative_path, &["csv/", "json/", "merged/"])
+                .resolve_safe_media_path(&saved.relative_path, &["csv", "json", "merged"])
                 .await
                 .is_ok()
         );
-        // Blocked when only source dirs are allowed
+        // Blocked when only source categories are allowed
         assert!(
             storage
-                .resolve_safe_media_path(&saved.relative_path, &["csv/", "json/"])
+                .resolve_safe_media_path(&saved.relative_path, &["csv", "json"])
                 .await
                 .is_err()
         );
         // Traversal and invalid prefixes always blocked
         assert!(
             storage
-                .resolve_safe_media_path("../Cargo.toml", &["csv/", "json/", "merged/"])
+                .resolve_safe_media_path("../Cargo.toml", &["csv", "json", "merged"])
                 .await
                 .is_err()
         );
         assert!(
             storage
-                .resolve_safe_media_path("/etc/passwd", &["csv/", "json/", "merged/"])
+                .resolve_safe_media_path("/etc/passwd", &["csv", "json", "merged"])
                 .await
                 .is_err()
         );
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn ip_and_incremental_sesi_allocation_and_recovery() {
+        let base = std::env::temp_dir().join(format!(
+            "jutak-sesi-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = MediaStorage::new(base.clone(), 8).await.unwrap();
+
+        assert_eq!(MediaStorage::parse_sesi_number("sesi1"), Some(1));
+        assert_eq!(MediaStorage::parse_sesi_number("sesi42"), Some(42));
+        assert_eq!(MediaStorage::parse_sesi_number("sesi0"), None);
+        assert_eq!(MediaStorage::parse_sesi_number("sesi01"), None);
+        assert_eq!(MediaStorage::parse_sesi_number("session-1"), None);
+
+        let (s1, n1) = storage.allocate_next_session("10.0.0.5").await;
+        assert_eq!((s1.as_str(), n1), ("sesi1", 1));
+        // Unused session rollback keeps sesi1 available when nothing was written to disk
+        storage.rollback_unused_session("10.0.0.5", 1).await;
+        let (s1_again, n1_again) = storage.allocate_next_session("10.0.0.5").await;
+        assert_eq!((s1_again.as_str(), n1_again), ("sesi1", 1));
+
+        // Persist sesi1 on disk, then sesi2 allocates next
+        let _ = storage
+            .save_merged_bytes("10.0.0.5", "sesi1", "json", b"[]".to_vec())
+            .await
+            .unwrap();
+        let (s2, n2) = storage.allocate_next_session("10.0.0.5").await;
+        assert_eq!((s2.as_str(), n2), ("sesi2", 2));
+        let _ = storage
+            .save_merged_bytes("10.0.0.5", "sesi2", "csv", b"a,b\n1,2\n".to_vec())
+            .await
+            .unwrap();
+
+        // Different IP starts independently at sesi1
+        let (other_s1, other_n1) = storage.allocate_next_session("192.168.1.9").await;
+        assert_eq!((other_s1.as_str(), other_n1), ("sesi1", 1));
+
+        // New MediaStorage instance recovers max session from disk (next -> sesi3)
+        let restarted = MediaStorage::new(base.clone(), 8).await.unwrap();
+        let (peek_s3, peek_n3) = restarted.peek_next_session("10.0.0.5").await;
+        assert_eq!((peek_s3.as_str(), peek_n3), ("sesi3", 3));
 
         let _ = tokio::fs::remove_dir_all(&base).await;
     }

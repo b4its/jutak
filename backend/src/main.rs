@@ -4,15 +4,18 @@ mod storage;
 use crate::merge::{
     MAX_PREVIEW_BYTES, MergeMode, MergeOptions, merge_files_blocking, truncate_utf8_preview,
 };
-use crate::storage::{MediaEntryInfo, MediaStorage, StoredFileMeta};
+use crate::storage::{MediaEntryInfo, MediaStorage, SessionInventoryInfo, StoredFileMeta};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Multipart, Query, State};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -43,6 +46,44 @@ fn resolve_default_media_dir() -> PathBuf {
     cwd.join("media")
 }
 
+struct ClientIp(String);
+
+impl<S> FromRequestParts<S> for ClientIp
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let from_xff = parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .and_then(|s| s.parse::<IpAddr>().ok());
+
+        let from_real_ip = parts
+            .headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .and_then(|s| s.parse::<IpAddr>().ok());
+
+        let from_socket = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+
+        let ip = from_xff
+            .or(from_real_ip)
+            .or(from_socket)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        Ok(Self(MediaStorage::normalize_ip_dir(ip)))
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     storage: MediaStorage,
@@ -61,9 +102,19 @@ struct HealthResponse {
 }
 
 #[derive(Serialize)]
+struct UploadSessionResponse {
+    ok: bool,
+    client_ip: String,
+    session: String,
+    session_number: u64,
+}
+
+#[derive(Serialize)]
 struct UploadBatchResponse {
     ok: bool,
+    client_ip: String,
     session: String,
+    session_number: u64,
     target_dir: String,
     type_dirs: Vec<String>,
     uploaded_count: usize,
@@ -83,6 +134,7 @@ struct UploadQuery {
 
 #[derive(Deserialize)]
 struct MediaListQuery {
+    ip: Option<String>,
     #[serde(rename = "type")]
     file_type: Option<String>,
     session: Option<String>,
@@ -94,6 +146,10 @@ struct MediaListQuery {
 struct MediaListResponse {
     ok: bool,
     media_dir: String,
+    client_ip: String,
+    next_session: String,
+    next_session_number: u64,
+    sessions: Vec<SessionInventoryInfo>,
     count: usize,
     has_more: bool,
     total_matching: usize,
@@ -112,6 +168,9 @@ const fn default_true() -> bool {
 struct MergeRequest {
     mode: String,
     paths: Option<Vec<String>>,
+    scope: Option<String>,
+    session: Option<String>,
+    client_ip: Option<String>,
     #[serde(default)]
     include_source: bool,
     #[serde(default)]
@@ -126,6 +185,8 @@ struct MergeRequest {
 struct MergeResponse {
     ok: bool,
     mode: String,
+    client_ip: String,
+    session: String,
     output_format: String,
     stored_file: StoredFileMeta,
     source_file_count: usize,
@@ -236,10 +297,13 @@ async fn main() {
 
     info!("Listening on http://{bind_addr}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("Server failed unexpectedly");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("Server failed unexpectedly");
 }
 
 fn build_router(state: AppState) -> Router {
@@ -250,6 +314,7 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/upload/session", post(allocate_upload_session_handler))
         .route("/api/upload", post(upload_handler))
         .route("/api/media", get(media_list_handler))
         .route(
@@ -301,18 +366,34 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
+async fn allocate_upload_session_handler(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+) -> Json<UploadSessionResponse> {
+    let (session, session_number) = state.storage.allocate_next_session(&client_ip).await;
+    Json(UploadSessionResponse {
+        ok: true,
+        client_ip,
+        session,
+        session_number,
+    })
+}
+
 async fn upload_handler(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Query(query): Query<UploadQuery>,
     mut multipart: Multipart,
 ) -> Result<Json<UploadBatchResponse>, (StatusCode, Json<ApiError>)> {
     let started = Instant::now();
-    let mut session = query
+    let mut requested_session = query
         .session
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(MediaStorage::sanitize_session)
-        .unwrap_or_else(|| String::from("default-session"));
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let mut allocated_session: Option<(String, u64, bool)> = None;
+
     let mut uploaded_count: usize = 0;
     let mut failed_count: usize = 0;
     let mut total_bytes: u64 = 0;
@@ -333,13 +414,26 @@ async fn upload_handler(
         let field_name = field.name().unwrap_or("").to_string();
 
         if field_name == "session" {
-            if let Ok(val) = field.text().await
-                && !val.trim().is_empty()
-            {
-                session = MediaStorage::sanitize_session(&val);
+            if let Ok(val) = field.text().await {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && allocated_session.is_none() {
+                    requested_session = Some(trimmed.to_string());
+                }
             }
             continue;
         }
+
+        let (session_name, _session_num, _) = match allocated_session {
+            Some(ref resolved) => resolved.clone(),
+            None => {
+                let resolved = state
+                    .storage
+                    .resolve_or_allocate_session(&client_ip, requested_session.as_deref())
+                    .await;
+                allocated_session = Some(resolved.clone());
+                resolved
+            }
+        };
 
         let filename = field
             .file_name()
@@ -349,7 +443,7 @@ async fn upload_handler(
 
         match state
             .storage
-            .stream_field_to_disk(&session, &filename, &mut field)
+            .stream_field_to_disk(&client_ip, &session_name, &filename, &mut field)
             .await
         {
             Ok(meta) => {
@@ -372,6 +466,23 @@ async fn upload_handler(
         }
     }
 
+    let (session, session_number, _) = match allocated_session {
+        Some(resolved) => resolved,
+        None => {
+            state
+                .storage
+                .resolve_or_allocate_session(&client_ip, requested_session.as_deref())
+                .await
+        }
+    };
+
+    if uploaded_count == 0 {
+        state
+            .storage
+            .rollback_unused_session(&client_ip, session_number)
+            .await;
+    }
+
     let elapsed_ms = started.elapsed().as_millis();
     let elapsed_secs = started.elapsed().as_secs_f64().max(0.0001);
     let throughput_mb_s = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs;
@@ -390,20 +501,18 @@ async fn upload_handler(
         ));
     }
 
+    let session_dir = state.storage.root_dir.join(&client_ip).join(&session);
     let target_dir = if type_dirs.len() == 1 {
-        state
-            .storage
-            .root_dir
-            .join(&type_dirs[0])
-            .to_string_lossy()
-            .to_string()
+        session_dir.join(&type_dirs[0]).to_string_lossy().to_string()
     } else {
-        state.storage.root_dir.to_string_lossy().to_string()
+        session_dir.to_string_lossy().to_string()
     };
 
     Ok(Json(UploadBatchResponse {
         ok: failed_count == 0,
+        client_ip,
         session,
+        session_number,
         target_dir,
         type_dirs,
         uploaded_count,
@@ -419,15 +528,31 @@ async fn upload_handler(
 
 async fn media_list_handler(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Query(query): Query<MediaListQuery>,
 ) -> Result<Json<MediaListResponse>, (StatusCode, Json<ApiError>)> {
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let dir_filter = query.file_type.as_deref().or(query.session.as_deref());
+    let ip_filter_owned = query.ip.as_deref().and_then(|raw| {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("all") {
+            None
+        } else if t.eq_ignore_ascii_case("mine") {
+            Some(client_ip.clone())
+        } else {
+            Some(t.to_string())
+        }
+    });
 
-    let (entries, has_more, total_matching, summary) = state
+    let (entries, has_more, total_matching, summary, sessions) = state
         .storage
-        .list_media_with_summary(dir_filter, offset, limit)
+        .list_media_with_summary(
+            ip_filter_owned.as_deref(),
+            query.session.as_deref(),
+            query.file_type.as_deref(),
+            offset,
+            limit,
+        )
         .await
         .map_err(|e| {
             (
@@ -439,9 +564,15 @@ async fn media_list_handler(
             )
         })?;
 
+    let (next_session, next_session_number) = state.storage.peek_next_session(&client_ip).await;
+
     Ok(Json(MediaListResponse {
         ok: true,
         media_dir: state.storage.root_dir.to_string_lossy().to_string(),
+        client_ip,
+        next_session,
+        next_session_number,
+        sessions,
         count: entries.len(),
         has_more,
         total_matching,
@@ -465,10 +596,31 @@ fn err_response(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json
 
 async fn merge_handler(
     State(state): State<AppState>,
+    ClientIp(detected_ip): ClientIp,
     Json(req): Json<MergeRequest>,
 ) -> Result<Json<MergeResponse>, (StatusCode, Json<ApiError>)> {
     let started = Instant::now();
     let mode = MergeMode::parse(&req.mode).map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+    let target_ip = req
+        .client_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(MediaStorage::sanitize_ip_dir)
+        .unwrap_or(detected_ip);
+    let scope = req
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("ip")
+        .to_ascii_lowercase();
+
+    let requested_session = req
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| MediaStorage::parse_sesi_number(s).is_some())
+        .map(|s| s.to_string());
 
     let resolved_files: Vec<(String, PathBuf)> = match req.paths {
         Some(explicit_paths) => {
@@ -483,7 +635,7 @@ async fn merge_handler(
             for raw in explicit_paths {
                 let (rel, canonical) = state
                     .storage
-                    .resolve_safe_media_path(&raw, &["csv/", "json/"])
+                    .resolve_safe_media_path(&raw, &["csv", "json"])
                     .await
                     .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
                 if seen.insert(rel.clone()) {
@@ -493,9 +645,28 @@ async fn merge_handler(
             out
         }
         None => {
+            let (ip_filter, sesi_filter): (Option<&str>, Option<String>) = match scope.as_str() {
+                "all" => (None, None),
+                "session" => {
+                    let sesi = match requested_session.clone() {
+                        Some(s) => s,
+                        None => state
+                            .storage
+                            .latest_existing_session(&target_ip)
+                            .await
+                            .map(|(s, _)| s)
+                            .unwrap_or_else(|| "sesi1".to_string()),
+                    };
+                    (Some(target_ip.as_str()), Some(sesi))
+                }
+                _ => (Some(target_ip.as_str()), None),
+            };
+
             let source_rels = state
                 .storage
                 .list_source_files_for_merge(
+                    ip_filter,
+                    sesi_filter.as_deref(),
                     mode.allows_csv_sources(),
                     mode.allows_json_sources(),
                 )
@@ -543,6 +714,23 @@ async fn merge_handler(
         ));
     }
 
+    // Store merged file inside <target_ip>/<target_session>/merged/
+    let target_session = if let Some(sesi) = requested_session {
+        sesi
+    } else if let Some((_, sesi)) = resolved_files
+        .iter()
+        .filter_map(|(rel, _)| MediaStorage::parse_structured_rel_path(rel))
+        .filter(|(ip, _, _, _, _)| ip == &target_ip)
+        .max_by_key(|(_, _, num, _, _)| *num)
+        .map(|(ip, sesi, _, _, _)| (ip, sesi))
+    {
+        sesi
+    } else if let Some((latest, _)) = state.storage.latest_existing_session(&target_ip).await {
+        latest
+    } else {
+        "sesi1".to_string()
+    };
+
     let options = MergeOptions {
         include_source: req.include_source,
         deduplicate: req.deduplicate,
@@ -564,7 +752,7 @@ async fn merge_handler(
 
     let stored_file = state
         .storage
-        .save_merged_bytes(mode.output_ext(), merge_payload.bytes)
+        .save_merged_bytes(&target_ip, &target_session, mode.output_ext(), merge_payload.bytes)
         .await
         .map_err(|e| {
             err_response(
@@ -576,6 +764,8 @@ async fn merge_handler(
     let duration_ms = started.elapsed().as_millis();
     info!(
         mode = mode.as_str(),
+        client_ip = %target_ip,
+        session = %target_session,
         output = %stored_file.relative_path,
         merged_files = merge_payload.merged_file_count,
         records = merge_payload.record_count,
@@ -587,6 +777,8 @@ async fn merge_handler(
     Ok(Json(MergeResponse {
         ok: true,
         mode: mode.as_str().to_string(),
+        client_ip: target_ip,
+        session: target_session,
         output_format: merge_payload.output_format,
         stored_file,
         source_file_count: merge_payload.source_file_count,
@@ -609,7 +801,7 @@ async fn media_file_handler(
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
     let (rel, canonical) = state
         .storage
-        .resolve_safe_media_path(&query.path, &["csv/", "json/", "merged/"])
+        .resolve_safe_media_path(&query.path, &["csv", "json", "merged"])
         .await
         .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
 
@@ -807,9 +999,9 @@ mod tests {
         }
 
         assert_eq!(storage.total_uploaded_files.load(Ordering::Relaxed), 400);
-        assert!(temp_media.join("json").is_dir());
-        assert!(temp_media.join("csv").is_dir());
-        assert!(!temp_media.join("txt").exists());
+        assert!(temp_media.join("127.0.0.1/sesi1").is_dir());
+        assert!(temp_media.join("127.0.0.1/sesi8").is_dir());
+        assert!(!temp_media.join("127.0.0.1/sesi9").exists());
 
         let (listed_json, has_more_json) = storage
             .list_media_paginated(Some("json"), 0, 50)
@@ -817,11 +1009,15 @@ mod tests {
             .unwrap();
         assert_eq!(listed_json.len(), 50);
         assert!(has_more_json);
-        assert!(listed_json.iter().all(|e| e.relative_path.starts_with("json/")));
+        assert!(listed_json.iter().all(|e| {
+            e.client_ip == "127.0.0.1"
+                && e.session.starts_with("sesi")
+                && e.relative_path.contains("/json/")
+        }));
         assert!(
             listed_json
                 .iter()
-                .all(|e| !e.relative_path.starts_with("json/item-")),
+                .all(|e| !e.filename.starts_with("item-")),
             "Stored files should use timestamp+type SHA-256 filenames instead of original names"
         );
 
@@ -829,7 +1025,13 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&temp_media).await;
     }
 
-    async fn send_multipart(addr: std::net::SocketAddr, boundary: &str, files: &[(&str, &str)]) -> String {
+    async fn send_multipart_with_ip(
+        addr: std::net::SocketAddr,
+        boundary: &str,
+        forwarded_ip: Option<&str>,
+        session_query: Option<&str>,
+        files: &[(&str, &str)],
+    ) -> String {
         let mut body = Vec::new();
         for (fname, content) in files {
             body.extend_from_slice(
@@ -841,9 +1043,17 @@ mod tests {
         }
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
 
+        let path = match session_query {
+            Some(s) => format!("/api/upload?session={s}"),
+            None => "/api/upload".to_string(),
+        };
+        let ip_hdr = forwarded_ip
+            .map(|ip| format!("X-Forwarded-For: {ip}\r\n"))
+            .unwrap_or_default();
+
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let req = format!(
-            "POST /api/upload HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{ip_hdr}Content-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         stream.write_all(req.as_bytes()).await.unwrap();
@@ -853,6 +1063,10 @@ mod tests {
         let mut resp = String::new();
         stream.read_to_string(&mut resp).await.unwrap();
         resp
+    }
+
+    async fn send_multipart(addr: std::net::SocketAddr, boundary: &str, files: &[(&str, &str)]) -> String {
+        send_multipart_with_ip(addr, boundary, None, None, files).await
     }
 
     #[tokio::test]
@@ -876,7 +1090,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        // 1. All-invalid batch returns 415 Unsupported Media Type and creates no folders
+        // 1. All-invalid batch returns 415 Unsupported Media Type and creates no folders (and doesn't consume sesi1)
         let bad_resp = send_multipart(
             addr,
             "----BadOnlyBoundary",
@@ -888,11 +1102,9 @@ mod tests {
         )
         .await;
         assert!(bad_resp.contains("415 Unsupported Media Type"), "Expected 415, got: {bad_resp}");
-        assert!(!temp_media.join("html").exists());
-        assert!(!temp_media.join("md").exists());
-        assert!(!temp_media.join("yml").exists());
+        assert!(!temp_media.join("127.0.0.1/sesi1").exists());
 
-        // 2. Mixed batch saves CSV & JSON while rejecting invalid files cleanly
+        // 2. Mixed batch saves CSV & JSON under 127.0.0.1/sesi1/ while rejecting invalid files cleanly
         let mixed_resp = send_multipart(
             addr,
             "----MixedBoundary",
@@ -904,24 +1116,18 @@ mod tests {
         )
         .await;
         assert!(mixed_resp.contains("200 OK"), "Expected 200 partial response, got: {mixed_resp}");
+        assert!(mixed_resp.contains("\"client_ip\":\"127.0.0.1\""));
+        assert!(mixed_resp.contains("\"session\":\"sesi1\""));
         assert!(mixed_resp.contains("\"uploaded_count\":2"), "Expected 2 uploaded: {mixed_resp}");
         assert!(mixed_resp.contains("\"failed_count\":1"), "Expected 1 failed: {mixed_resp}");
         assert!(mixed_resp.contains("\"original_name\":\"good.json\""));
         assert!(mixed_resp.contains("\"original_name\":\"good.csv\""));
-        assert!(
-            !temp_media.join("json/good.json").exists(),
-            "Original filename should be replaced by hashed filename"
-        );
-        assert!(
-            !temp_media.join("csv/good.csv").exists(),
-            "Original filename should be replaced by hashed filename"
-        );
 
-        let json_entries: Vec<_> = std::fs::read_dir(temp_media.join("json"))
+        let json_entries: Vec<_> = std::fs::read_dir(temp_media.join("127.0.0.1/sesi1/json"))
             .unwrap()
             .filter_map(|e| e.ok())
             .collect();
-        let csv_entries: Vec<_> = std::fs::read_dir(temp_media.join("csv"))
+        let csv_entries: Vec<_> = std::fs::read_dir(temp_media.join("127.0.0.1/sesi1/csv"))
             .unwrap()
             .filter_map(|e| e.ok())
             .collect();
@@ -941,22 +1147,26 @@ mod tests {
                 && csv_stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
             "Unexpected csv hashed name: {csv_name}"
         );
-        assert!(!temp_media.join("pdf").exists());
+        assert!(!temp_media.join("127.0.0.1/sesi1/pdf").exists());
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&temp_media).await;
     }
 
-    async fn send_http_request(
+    async fn send_http_request_with_ip(
         addr: std::net::SocketAddr,
         method: &str,
         path: &str,
+        forwarded_ip: Option<&str>,
         json_body: Option<&str>,
     ) -> (u16, String, String) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let body = json_body.unwrap_or("");
+        let ip_hdr = forwarded_ip
+            .map(|ip| format!("X-Forwarded-For: {ip}\r\n"))
+            .unwrap_or_default();
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{ip_hdr}Connection: close\r\n"
         );
         if json_body.is_some() {
             req.push_str(&format!(
@@ -984,7 +1194,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_requires_uploaded_files_and_merges_uploaded_csv_and_json() {
+    async fn merge_requires_uploaded_files_and_tracks_ip_and_incremental_sessions() {
         let temp_media = std::env::temp_dir().join(format!(
             "jutak-merge-http-test-{}",
             std::time::SystemTime::now()
@@ -1004,90 +1214,139 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
+        let client_ip = Some("203.0.113.42");
+
         // 1. Before any upload, merge must reject with 400
-        let (status, _, err_body) =
-            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"csv"}"#)).await;
+        let (status, _, err_body) = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/merge",
+            client_ip,
+            Some(r#"{"mode":"csv"}"#),
+        )
+        .await;
         assert_eq!(status, 400, "Expected 400 before upload, got {status}: {err_body}");
 
-        // 2. Upload 2 CSVs and 2 JSONs
-        let upload_resp = send_multipart(
+        // 2. Allocate session -> sesi1 and upload 1 CSV + 1 JSON across two parallel requests sharing sesi1
+        let (sess_status, _, sess_body) =
+            send_http_request_with_ip(addr, "POST", "/api/upload/session", client_ip, None).await;
+        assert_eq!(sess_status, 200);
+        let sess_json: serde_json::Value = serde_json::from_str(&sess_body).unwrap();
+        assert_eq!(sess_json["client_ip"], "203.0.113.42");
+        assert_eq!(sess_json["session"], "sesi1");
+
+        let up1 = send_multipart_with_ip(
             addr,
-            "----MergeFlowBoundary",
+            "----MergeSesi1A",
+            client_ip,
+            Some("sesi1"),
+            &[("part1.csv", "id,name\n1,Alpha\n")],
+        )
+        .await;
+        assert!(up1.contains("200 OK"), "Upload 1 failed: {up1}");
+
+        let up2 = send_multipart_with_ip(
+            addr,
+            "----MergeSesi1B",
+            client_ip,
+            Some("sesi1"),
+            &[("obj.json", r#"{"id":10,"tag":"one"}"#)],
+        )
+        .await;
+        assert!(up2.contains("200 OK"), "Upload 2 failed: {up2}");
+
+        // 3. Second upload (without explicit session) auto-increments to sesi2
+        let up3 = send_multipart_with_ip(
+            addr,
+            "----MergeSesi2",
+            client_ip,
+            None,
             &[
-                ("part1.csv", "id,name\n1,Alpha\n"),
                 ("part2.csv", "name,id,tier\nBeta,2,pro\n"),
-                ("obj.json", r#"{"id":10,"tag":"one"}"#),
                 ("arr.json", r#"[{"id":11,"tag":"two"},{"id":12,"tag":"three"}]"#),
             ],
         )
         .await;
-        assert!(upload_resp.contains("200 OK"), "Upload failed: {upload_resp}");
+        assert!(up3.contains("200 OK"));
+        assert!(up3.contains("\"session\":\"sesi2\""));
+        assert!(temp_media.join("203.0.113.42/sesi1/csv").is_dir());
+        assert!(temp_media.join("203.0.113.42/sesi1/json").is_dir());
+        assert!(temp_media.join("203.0.113.42/sesi2/csv").is_dir());
+        assert!(temp_media.join("203.0.113.42/sesi2/json").is_dir());
 
-        // 3. Verify /api/media summary counts
-        let (list_status, _, list_body) = send_http_request(addr, "GET", "/api/media", None).await;
+        // 4. Verify /api/media summary counts & next_session=sesi3
+        let (list_status, _, list_body) =
+            send_http_request_with_ip(addr, "GET", "/api/media?ip=mine", client_ip, None).await;
         assert_eq!(list_status, 200);
         let list_json: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(list_json["client_ip"], "203.0.113.42");
+        assert_eq!(list_json["next_session"], "sesi3");
         assert_eq!(list_json["csv_count"], 2);
         assert_eq!(list_json["json_count"], 2);
         assert_eq!(list_json["merged_count"], 0);
+        assert_eq!(list_json["sessions"].as_array().unwrap().len(), 2);
 
-        // 4. Merge uploaded CSVs into 1 unified CSV
-        let (csv_status, _, csv_body) =
-            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"csv"}"#)).await;
-        assert_eq!(csv_status, 200, "CSV merge failed: {csv_body}");
-        let csv_merge: serde_json::Value = serde_json::from_str(&csv_body).unwrap();
-        assert_eq!(csv_merge["output_format"], "csv");
-        assert_eq!(csv_merge["merged_file_count"], 2);
-        assert_eq!(csv_merge["record_count"], 2);
-        let merged_csv_rel = csv_merge["stored_file"]["relative_path"].as_str().unwrap().to_string();
-        assert!(merged_csv_rel.starts_with("merged/"));
-        assert!(temp_media.join(&merged_csv_rel).is_file());
-
-        // 5. Merging CSVs again must NOT recursively include media/merged/*.csv
-        let (csv2_status, _, csv2_body) =
-            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"csv"}"#)).await;
-        assert_eq!(csv2_status, 200);
-        let csv2_merge: serde_json::Value = serde_json::from_str(&csv2_body).unwrap();
-        assert_eq!(csv2_merge["merged_file_count"], 2);
-        assert_eq!(csv2_merge["record_count"], 2);
-
-        // 6. Merge uploaded JSONs into 1 unified JSON
-        let (json_status, _, json_body) =
-            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"json"}"#)).await;
-        assert_eq!(json_status, 200, "JSON merge failed: {json_body}");
-        let json_merge: serde_json::Value = serde_json::from_str(&json_body).unwrap();
-        assert_eq!(json_merge["output_format"], "json");
-        assert_eq!(json_merge["merged_file_count"], 2);
-        assert_eq!(json_merge["record_count"], 3);
-
-        // 7. Cross-format unify all (CSV + JSON -> 1 JSON)
-        let (all_status, _, all_body) =
-            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"all_to_json"}"#)).await;
-        assert_eq!(all_status, 200, "Unified merge failed: {all_body}");
-        let all_merge: serde_json::Value = serde_json::from_str(&all_body).unwrap();
-        assert_eq!(all_merge["merged_file_count"], 4);
-        assert_eq!(all_merge["record_count"], 5);
-
-        // 8. Reject explicit merge referencing merged/ or traversal
-        let bad_merge_body = format!(r#"{{"mode":"csv","paths":["{merged_csv_rel}"]}}"#);
-        let (bad_status, _, _) =
-            send_http_request(addr, "POST", "/api/merge", Some(&bad_merge_body)).await;
-        assert_eq!(bad_status, 400);
-
-        let (trav_status, _, _) = send_http_request(
+        // 5. Merge all uploaded CSV + JSON -> 1 unified CSV saved into 203.0.113.42/sesi2/merged/
+        let (all_csv_status, _, all_csv_body) = send_http_request_with_ip(
             addr,
             "POST",
             "/api/merge",
+            client_ip,
+            Some(r#"{"mode":"all_to_csv","scope":"ip","session":"sesi2"}"#),
+        )
+        .await;
+        assert_eq!(all_csv_status, 200, "Unified CSV merge failed: {all_csv_body}");
+        let csv_merge: serde_json::Value = serde_json::from_str(&all_csv_body).unwrap();
+        assert_eq!(csv_merge["output_format"], "csv");
+        assert_eq!(csv_merge["merged_file_count"], 4);
+        assert_eq!(csv_merge["record_count"], 5);
+        let merged_csv_rel = csv_merge["stored_file"]["relative_path"].as_str().unwrap().to_string();
+        assert!(merged_csv_rel.starts_with("203.0.113.42/sesi2/merged/"));
+        assert!(temp_media.join(&merged_csv_rel).is_file());
+
+        // 6. Merging again must NOT recursively include merged/ output
+        let (all_json_status, _, all_json_body) = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/merge",
+            client_ip,
+            Some(r#"{"mode":"all_to_json","scope":"ip","session":"sesi2"}"#),
+        )
+        .await;
+        assert_eq!(all_json_status, 200, "Unified JSON merge failed: {all_json_body}");
+        let json_merge: serde_json::Value = serde_json::from_str(&all_json_body).unwrap();
+        assert_eq!(json_merge["output_format"], "json");
+        assert_eq!(json_merge["merged_file_count"], 4);
+        assert_eq!(json_merge["record_count"], 5);
+
+        // 7. Reject explicit merge referencing merged/ or traversal
+        let bad_merge_body = format!(r#"{{"mode":"csv","paths":["{merged_csv_rel}"]}}"#);
+        let (bad_status, _, _) = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/merge",
+            client_ip,
+            Some(&bad_merge_body),
+        )
+        .await;
+        assert_eq!(bad_status, 400);
+
+        let (trav_status, _, _) = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/merge",
+            client_ip,
             Some(r#"{"mode":"csv","paths":["../secret.csv"]}"#),
         )
         .await;
         assert_eq!(trav_status, 400);
 
-        // 9. Download and preview merged file
-        let (dl_status, dl_head, dl_body) = send_http_request(
+        // 8. Download and preview merged file
+        let (dl_status, dl_head, dl_body) = send_http_request_with_ip(
             addr,
             "GET",
             &format!("/api/media/file?path={merged_csv_rel}&download=1"),
+            client_ip,
             None,
         )
         .await;
@@ -1095,24 +1354,27 @@ mod tests {
         assert!(dl_head.to_ascii_lowercase().contains("content-disposition: attachment"));
         assert!(dl_body.contains("Alpha"));
         assert!(dl_body.contains("Beta"));
+        assert!(dl_body.contains("three"));
 
-        let (prev_status, _, prev_body) = send_http_request(
+        let (prev_status, _, prev_body) = send_http_request_with_ip(
             addr,
             "GET",
             &format!("/api/media/file?path={merged_csv_rel}"),
+            client_ip,
             None,
         )
         .await;
         assert_eq!(prev_status, 200);
         let prev_json: serde_json::Value = serde_json::from_str(&prev_body).unwrap();
         assert_eq!(prev_json["ok"], true);
-        assert!(prev_json["content"].as_str().unwrap().contains("id,name,tier"));
+        assert!(prev_json["content"].as_str().unwrap().contains("id,name,tag,tier"));
 
-        // 10. Delete merged file cleanly
-        let (del_status, _, del_body) = send_http_request(
+        // 9. Delete merged file cleanly
+        let (del_status, _, del_body) = send_http_request_with_ip(
             addr,
             "DELETE",
             &format!("/api/media/file?path={merged_csv_rel}"),
+            client_ip,
             None,
         )
         .await;
