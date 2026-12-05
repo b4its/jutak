@@ -2,9 +2,9 @@
 	import { getContext, tick, untrack } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import MediaOutputPreview, { type MediaPreviewItem } from '#lib/components/MediaOutputPreview.svelte';
+	import PreviewProgressBar from '#lib/components/PreviewProgressBar.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import {
-		fetchMediaFilePreview,
 		formatBytes,
 		getMediaDownloadUrl,
 		type FormatKind,
@@ -101,7 +101,6 @@
 	let customPreview: MediaPreviewItem | null = $state(null);
 	let previewExpanded = $state(true);
 	let previewAnchorEl: HTMLDivElement | null = $state(null);
-	let loadingPreviewPath: string | null = $state(null);
 	let lastHandledMergeSeq = -1;
 	let trackedMergePath: string | null = null;
 	let didAutoLoadExistingMerge = false;
@@ -385,30 +384,24 @@
 	}
 
 	async function loadPreviewEntry(entry: MediaEntryInfo, scrollIntoView = true) {
-		if (loadingPreviewPath) return;
-		loadingPreviewPath = entry.relative_path;
-		try {
-			const res = await fetchMediaFilePreview(entry.relative_path);
-			previewExpanded = true;
+		const targetType = entry.file_type === 'csv' ? 'csv' : 'json';
+		const displayName = sessionOriginalNames[entry.relative_path] || entry.filename;
+		previewExpanded = true;
+		if (customPreview?.relativePath !== entry.relative_path) {
 			customPreview = {
-				relativePath: res.relative_path,
-				filename: sessionOriginalNames[res.relative_path] || res.filename,
-				fileType: res.file_type,
-				size: res.size,
-				content: res.content,
-				truncated: res.truncated,
+				relativePath: entry.relative_path,
+				filename: displayName,
+				fileType: targetType,
+				size: entry.size,
+				content: '',
+				truncated: entry.size > 0,
 				isMergedOutput: entry.category === 'merged'
 			};
-			onLog?.('FILE', `Previewing uploaded media/${res.relative_path}`);
-			if (scrollIntoView) {
-				await tick();
-				previewAnchorEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-			}
-		} catch (err) {
-			const msg = err instanceof Error ? err.message : 'Unable to preview file';
-			notify('error', 'PREVIEW FAILED', msg);
-		} finally {
-			loadingPreviewPath = null;
+			onLog?.('FILE', `Previewing uploaded media/${entry.relative_path}`);
+		}
+		if (scrollIntoView) {
+			await tick();
+			previewAnchorEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 		}
 	}
 
@@ -785,6 +778,15 @@
 					</button>
 				</div>
 
+				{#if isMerging}
+					<PreviewProgressBar
+						mode="loading"
+						indeterminate={true}
+						title={`Merging ${modeTargetCount} uploaded file(s) -> 1 .${selectedMode === 'csv' || selectedMode === 'all_to_csv' ? 'CSV' : 'JSON'}...`}
+						detail="Combining all records and aligning schemas on Rust backend"
+					/>
+				{/if}
+
 				{#if mergeError}
 					<div class="error-banner" role="alert">
 						<CyberIcon name="alert" size={15} />
@@ -1037,11 +1039,10 @@
 											type="button"
 											class="cyber-btn btn-compact"
 											class:cyber-btn-primary={isActivePreview}
-											disabled={loadingPreviewPath === entry.relative_path}
 											onclick={() => handlePreviewEntry(entry)}
 										>
 											<CyberIcon name="eye" size={13} />
-											<span>{loadingPreviewPath === entry.relative_path ? 'Loading...' : 'Preview'}</span>
+											<span>{isActivePreview ? 'Viewing' : 'Preview'}</span>
 										</button>
 										<button
 											type="button"
