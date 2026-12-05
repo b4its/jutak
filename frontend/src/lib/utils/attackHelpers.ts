@@ -263,6 +263,21 @@ export interface SnippetButton {
 	placeholder: string;
 }
 
+export interface TextBufferMetrics {
+	lineCount: number;
+	wordCount: number;
+	byteCount: number;
+	maxLineLength: number;
+}
+
+export interface EditorAnalysisSnapshot {
+	formatInfo: FormatInfo;
+	analysis: DataAnalysis;
+	metrics: TextBufferMetrics;
+	sha256: string;
+	isProcessing: boolean;
+}
+
 export const ALLOWED_DATA_EXTENSIONS = new Set(['csv', 'json']);
 
 export const FORMAT_META: Record<FormatKind, { label: string; ext: 'json' | 'csv'; mime: string }> = {
@@ -1310,63 +1325,312 @@ export function stripUtf8Bom(raw: string): string {
 	return raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
 }
 
-export function parseCsvRows(csvText: string): string[][] {
-	const normalized = stripUtf8Bom(csvText).replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-	if (!normalized) return [];
+export function computeTextMetrics(text: string): TextBufferMetrics {
+	const len = text.length;
+	if (len === 0) {
+		return { lineCount: 1, wordCount: 0, byteCount: 0, maxLineLength: 0 };
+	}
 
-	const firstLine = normalized.split('\n')[0] ?? '';
-	const tabCount = (firstLine.match(/\t/g) ?? []).length;
-	const commaCount = (firstLine.match(/,/g) ?? []).length;
-	const semiCount = (firstLine.match(/;/g) ?? []).length;
-	const delimiter =
+	let newlines = 0;
+	let words = 0;
+	let bytes = 0;
+	let inWord = false;
+	let currentLineLen = 0;
+	let maxLineLen = 0;
+
+	for (let i = 0; i < len; i++) {
+		const c = text.charCodeAt(i);
+		if (c === 10) {
+			newlines++;
+			if (currentLineLen > maxLineLen) maxLineLen = currentLineLen;
+			currentLineLen = 0;
+		} else if (c !== 13) {
+			currentLineLen++;
+		}
+
+		const isWs = c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12;
+		if (isWs) {
+			inWord = false;
+		} else if (!inWord) {
+			inWord = true;
+			words++;
+		}
+
+		if (c < 0x80) {
+			bytes += 1;
+		} else if (c < 0x800) {
+			bytes += 2;
+		} else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+			const next = text.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				i++;
+				currentLineLen++;
+				continue;
+			}
+			bytes += 3;
+		} else {
+			bytes += 3;
+		}
+	}
+
+	if (currentLineLen > maxLineLen) maxLineLen = currentLineLen;
+	return {
+		lineCount: newlines + 1,
+		wordCount: words,
+		byteCount: bytes,
+		maxLineLength: maxLineLen
+	};
+}
+
+export function computeCursorLineCol(text: string, pos: number): { line: number; col: number } {
+	const clamped = Math.max(0, Math.min(pos, text.length));
+	const lastNl = clamped > 0 ? text.lastIndexOf('\n', clamped - 1) : -1;
+	const col = clamped - lastNl;
+
+	let line = 1;
+	let searchFrom = 0;
+	while (searchFrom < clamped) {
+		const nl = text.indexOf('\n', searchFrom);
+		if (nl === -1 || nl >= clamped) break;
+		line++;
+		searchFrom = nl + 1;
+	}
+
+	return { line, col };
+}
+
+export function hasNonWhitespace(text: string): boolean {
+	const len = text.length;
+	for (let i = 0; i < len; i++) {
+		const c = text.charCodeAt(i);
+		if (c !== 32 && c !== 9 && c !== 10 && c !== 13 && c !== 11 && c !== 12 && c !== 0xfeff) {
+			if (c <= 127 || !/\s/.test(text[i])) return true;
+		}
+	}
+	return false;
+}
+
+export interface LineIndexInfo {
+	offsets: Int32Array;
+	maxLineLength: number;
+}
+
+export function buildLineStartOffsets(text: string): LineIndexInfo {
+	const len = text.length;
+	let cap = Math.min(Math.max(256, Math.ceil(len / 48)), 131_072);
+	let buf = new Int32Array(cap);
+	let count = 0;
+	let pos = 0;
+	let maxLineLength = 0;
+
+	buf[count++] = 0;
+	while (true) {
+		const nl = text.indexOf('\n', pos);
+		if (nl === -1) break;
+		const lineLen = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - pos - 1 : nl - pos;
+		if (lineLen > maxLineLength) maxLineLength = lineLen;
+		const nextStart = nl + 1;
+		if (count >= cap) {
+			const grown = new Int32Array(cap * 2);
+			grown.set(buf);
+			buf = grown;
+			cap *= 2;
+		}
+		buf[count++] = nextStart;
+		pos = nextStart;
+	}
+
+	const tailLen = len - pos;
+	if (tailLen > maxLineLength) maxLineLength = tailLen;
+
+	return {
+		offsets: buf.subarray(0, count),
+		maxLineLength
+	};
+}
+
+export function findLineIndexForOffset(offsets: Int32Array, offset: number): number {
+	let lo = 0;
+	let hi = offsets.length - 1;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >> 1;
+		if (offsets[mid] <= offset) {
+			lo = mid;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	return lo;
+}
+
+function trimCsvCellRange(source: string, start: number, end: number): string {
+	while (start < end) {
+		const c = source.charCodeAt(start);
+		if (c === 32 || c === 9 || c === 13 || c === 10 || c === 11 || c === 12) {
+			start++;
+		} else if (c > 127 && /\s/.test(source[start])) {
+			start++;
+		} else {
+			break;
+		}
+	}
+	while (end > start) {
+		const c = source.charCodeAt(end - 1);
+		if (c === 32 || c === 9 || c === 13 || c === 10 || c === 11 || c === 12) {
+			end--;
+		} else if (c > 127 && /\s/.test(source[end - 1])) {
+			end--;
+		} else {
+			break;
+		}
+	}
+	return start < end ? source.slice(start, end) : '';
+}
+
+export function parseCsvRows(csvText: string): string[][] {
+	const stripped = stripUtf8Bom(csvText);
+	let startBound = 0;
+	let endBound = stripped.length;
+	while (startBound < endBound && stripped.charCodeAt(startBound) <= 32) startBound++;
+	while (endBound > startBound && stripped.charCodeAt(endBound - 1) <= 32) endBound--;
+	if (startBound >= endBound) return [];
+
+	const nlPos = stripped.indexOf('\n', startBound);
+	const crPos = stripped.indexOf('\r', startBound);
+	let headerEnd = endBound;
+	if (nlPos !== -1 && nlPos < headerEnd) headerEnd = nlPos;
+	if (crPos !== -1 && crPos < headerEnd) headerEnd = crPos;
+
+	let tabCount = 0;
+	let commaCount = 0;
+	let semiCount = 0;
+	for (let k = startBound; k < headerEnd; k++) {
+		const c = stripped.charCodeAt(k);
+		if (c === 9) tabCount++;
+		else if (c === 44) commaCount++;
+		else if (c === 59) semiCount++;
+	}
+	const delimCode =
 		tabCount > commaCount && tabCount >= 1
-			? '\t'
+			? 9
 			: semiCount > commaCount && commaCount === 0
-				? ';'
-				: ',';
+				? 59
+				: 44;
 
 	const rows: string[][] = [];
 	let currentRow: string[] = [];
 	let currentCell = '';
+	let hasCellPrefix = false;
 	let inQuotes = false;
+	let i = startBound;
 
-	for (let i = 0; i < normalized.length; i++) {
-		const ch = normalized[i];
-		const next = normalized[i + 1];
+	const pushCell = (rawSlice: string) => {
+		currentRow.push(rawSlice);
+	};
 
-		if (inQuotes) {
-			if (ch === '"' && next === '"') {
-				currentCell += '"';
-				i++;
-			} else if (ch === '"') {
-				inQuotes = false;
+	const flushRow = () => {
+		for (let r = 0; r < currentRow.length; r++) {
+			if (currentRow[r].length > 0) {
+				rows.push(currentRow);
+				break;
+			}
+		}
+		currentRow = [];
+	};
+
+	const advanceAfterSeparator = (sepIndex: number) => {
+		if (sepIndex >= endBound) {
+			flushRow();
+			i = endBound;
+		} else if (stripped.charCodeAt(sepIndex) === delimCode) {
+			i = sepIndex + 1;
+		} else {
+			flushRow();
+			if (
+				stripped.charCodeAt(sepIndex) === 13 &&
+				sepIndex + 1 < endBound &&
+				stripped.charCodeAt(sepIndex + 1) === 10
+			) {
+				i = sepIndex + 2;
 			} else {
-				currentCell += ch;
+				i = sepIndex + 1;
+			}
+		}
+	};
+
+	while (i < endBound) {
+		if (inQuotes) {
+			const q = stripped.indexOf('"', i);
+			if (q === -1 || q >= endBound) {
+				const tail = stripped.slice(i, endBound);
+				currentCell += tail.includes('\r') ? tail.replace(/\r\n?/g, '\n') : tail;
+				hasCellPrefix = true;
+				i = endBound;
+				break;
+			}
+			const seg = stripped.slice(i, q);
+			currentCell += seg.includes('\r') ? seg.replace(/\r\n?/g, '\n') : seg;
+			hasCellPrefix = true;
+			if (q + 1 < endBound && stripped.charCodeAt(q + 1) === 34) {
+				currentCell += '"';
+				i = q + 2;
+			} else {
+				inQuotes = false;
+				i = q + 1;
 			}
 			continue;
 		}
 
-		if (ch === '"') {
+		const ch = stripped.charCodeAt(i);
+		if (ch === 34) {
 			inQuotes = true;
-		} else if (ch === delimiter) {
-			currentRow.push(currentCell.trim());
+			i++;
+		} else if (ch === delimCode) {
+			pushCell(hasCellPrefix ? currentCell.trim() : '');
 			currentCell = '';
-		} else if (ch === '\n') {
-			currentRow.push(currentCell.trim());
-			rows.push(currentRow);
-			currentRow = [];
+			hasCellPrefix = false;
+			i++;
+		} else if (ch === 10 || ch === 13) {
+			pushCell(hasCellPrefix ? currentCell.trim() : '');
+			flushRow();
 			currentCell = '';
+			hasCellPrefix = false;
+			if (ch === 13 && i + 1 < endBound && stripped.charCodeAt(i + 1) === 10) {
+				i += 2;
+			} else {
+				i++;
+			}
 		} else {
-			currentCell += ch;
+			let end = i + 1;
+			while (end < endBound) {
+				const c = stripped.charCodeAt(end);
+				if (c === delimCode || c === 10 || c === 13 || c === 34) break;
+				end++;
+			}
+			if (end < endBound && stripped.charCodeAt(end) === 34) {
+				currentCell += stripped.slice(i, end);
+				hasCellPrefix = true;
+				i = end;
+			} else if (hasCellPrefix) {
+				currentCell += stripped.slice(i, end);
+				pushCell(currentCell.trim());
+				currentCell = '';
+				hasCellPrefix = false;
+				advanceAfterSeparator(end);
+			} else {
+				pushCell(trimCsvCellRange(stripped, i, end));
+				advanceAfterSeparator(end);
+			}
 		}
 	}
 
-	if (currentCell.length > 0 || currentRow.length > 0) {
-		currentRow.push(currentCell.trim());
-		rows.push(currentRow);
+	if (hasCellPrefix || currentCell.length > 0 || currentRow.length > 0) {
+		pushCell(hasCellPrefix ? currentCell.trim() : '');
+		flushRow();
 	}
 
-	return rows.filter((row) => row.some((cell) => cell.length > 0));
+	return rows;
 }
 
 function isHtmlOrXmlMarkup(trimmed: string): boolean {
@@ -1375,18 +1639,43 @@ function isHtmlOrXmlMarkup(trimmed: string): boolean {
 	);
 }
 
+function extractHeadNonEmptyLines(content: string, maxLines = 8, maxScanChars = 32_768): string[] {
+	const lines: string[] = [];
+	const limit = Math.min(content.length, maxScanChars);
+	let start = 0;
+
+	while (start < limit && lines.length < maxLines) {
+		const nl = content.indexOf('\n', start);
+		const end = nl === -1 || nl > limit ? limit : nl;
+		const line = content.slice(start, end).trim();
+		if (line) {
+			lines.push(line);
+		}
+		if (nl === -1 || nl >= limit) break;
+		start = nl + 1;
+	}
+
+	return lines;
+}
+
+function firstNonEmptyHeadChar(content: string): string {
+	for (let i = 0; i < content.length; i++) {
+		const c = content.charCodeAt(i);
+		if (c !== 32 && c !== 9 && c !== 10 && c !== 13 && c !== 0xfeff) {
+			return content[i];
+		}
+	}
+	return '';
+}
+
 function isLikelyCsv(content: string): boolean {
-	const lines = content
-		.trim()
-		.split(/\r?\n/)
-		.map((l) => l.trim())
-		.filter(Boolean);
+	const lines = extractHeadNonEmptyLines(stripUtf8Bom(content), 8);
 	if (lines.length === 0) return false;
 	if (lines[0].startsWith('{') || lines[0].startsWith('[') || isHtmlOrXmlMarkup(lines[0])) {
 		return false;
 	}
 
-	const rows = parseCsvRows(lines.slice(0, 8).join('\n'));
+	const rows = parseCsvRows(lines.join('\n'));
 	if (rows.length === 0) return false;
 	const colCount = rows[0].length;
 	if (colCount >= 2) {
@@ -1396,13 +1685,12 @@ function isLikelyCsv(content: string): boolean {
 }
 
 export function detectContentFormat(content: string, preferredHint?: string): FormatInfo {
-	const trimmed = stripUtf8Bom(content).trim();
-
 	if (preferredHint === 'json' || preferredHint === 'csv') {
 		return { kind: preferredHint, ...FORMAT_META[preferredHint] };
 	}
 
-	if (!trimmed) {
+	const firstChar = firstNonEmptyHeadChar(content);
+	if (!firstChar) {
 		return {
 			kind: 'json',
 			label: 'JSON (EMPTY)',
@@ -1411,66 +1699,107 @@ export function detectContentFormat(content: string, preferredHint?: string): Fo
 		};
 	}
 
-	if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+	if (firstChar === '{' || firstChar === '[') {
 		return { kind: 'json', ...FORMAT_META.json };
 	}
 
-	if (isLikelyCsv(trimmed)) {
+	const headLines = extractHeadNonEmptyLines(stripUtf8Bom(content), 8);
+	if (headLines.length > 0 && isLikelyCsv(headLines.join('\n'))) {
 		return { kind: 'csv', ...FORMAT_META.csv };
 	}
 
-	if (/[,;\t]/.test(trimmed.split('\n')[0] ?? '') && !trimmed.startsWith('<')) {
+	if (headLines.length > 0 && /[,;\t]/.test(headLines[0]) && !headLines[0].startsWith('<')) {
 		return { kind: 'csv', ...FORMAT_META.csv };
 	}
 
 	return { kind: 'json', ...FORMAT_META.json };
 }
 
-export function analyzeCsvJsonContent(
+export function analyzeEditorBuffer(
 	content: string,
 	preferredHint: FormatSelector = 'auto'
-): DataAnalysis {
+): {
+	formatInfo: FormatInfo;
+	analysis: DataAnalysis;
+	dataset: ParsedPreviewDataset;
+	metrics: TextBufferMetrics;
+} {
 	const clean = stripUtf8Bom(content);
-	const trimmed = clean.trim();
-	const lineCount = clean === '' ? 0 : clean.split('\n').length;
-	const fmt = detectContentFormat(trimmed, preferredHint);
+	const metrics = computeTextMetrics(clean);
+	const lineCount = clean === '' ? 0 : metrics.lineCount;
+	const fmt = detectContentFormat(clean, preferredHint);
+	const firstNonWs = clean.length === 0 ? 0 : clean.search(/\S/);
+	const trimmedHead = firstNonWs === -1 ? '' : clean.slice(firstNonWs, firstNonWs + 512);
+	const rawSnippet =
+		content.length > MAX_PREVIEW_ERROR_SNIPPET
+			? `${content.slice(0, MAX_PREVIEW_ERROR_SNIPPET)}\n... (truncated raw preview)`
+			: content;
 
-	if (!trimmed) {
+	if (!trimmedHead) {
 		return {
-			valid: false,
-			formatKind: fmt.kind,
-			formatLabel: 'EMPTY BUFFER',
-			recordCount: 0,
-			fieldCount: 0,
-			fields: [],
-			lineCount: 0,
-			isBinaryLikely: false,
-			error: 'Buffer is empty. Enter valid JSON or CSV data.'
+			formatInfo: fmt,
+			analysis: {
+				valid: false,
+				formatKind: fmt.kind,
+				formatLabel: 'EMPTY BUFFER',
+				recordCount: 0,
+				fieldCount: 0,
+				fields: [],
+				lineCount: 0,
+				isBinaryLikely: false,
+				error: 'Buffer is empty. Enter valid JSON or CSV data.'
+			},
+			dataset: {
+				empty: true,
+				unsupportedMarkup: false,
+				formatKind: fmt.kind,
+				loadedRows: 0,
+				loadedCols: 0,
+				recoveredFromTruncated: false,
+				rawSnippet: ''
+			},
+			metrics
 		};
 	}
 
-	if (isHtmlOrXmlMarkup(trimmed)) {
+	if (isHtmlOrXmlMarkup(trimmedHead)) {
 		return {
-			valid: false,
-			formatKind: fmt.kind,
-			formatLabel: 'UNSUPPORTED FORMAT',
-			recordCount: 0,
-			fieldCount: 0,
-			fields: [],
-			lineCount,
-			isBinaryLikely: false,
-			error: 'Only CSV and JSON formats are allowed. HTML/XML markup is rejected.'
+			formatInfo: fmt,
+			analysis: {
+				valid: false,
+				formatKind: fmt.kind,
+				formatLabel: 'UNSUPPORTED FORMAT',
+				recordCount: 0,
+				fieldCount: 0,
+				fields: [],
+				lineCount,
+				isBinaryLikely: false,
+				error: 'Only CSV and JSON formats are allowed. HTML/XML markup is rejected.'
+			},
+			dataset: {
+				empty: false,
+				unsupportedMarkup: true,
+				formatKind: fmt.kind,
+				loadedRows: 0,
+				loadedCols: 0,
+				recoveredFromTruncated: false,
+				rawSnippet
+			},
+			metrics
 		};
 	}
 
 	const checkJson =
 		preferredHint === 'json' ||
-		(preferredHint === 'auto' && (trimmed.startsWith('{') || trimmed.startsWith('[')));
+		(preferredHint === 'auto' && (trimmedHead.startsWith('{') || trimmedHead.startsWith('[')));
 
 	if (checkJson) {
 		try {
-			const parsed = JSON.parse(trimmed) as unknown;
+			const parsed = JSON.parse(clean) as unknown;
 			if (Array.isArray(parsed)) {
+				const isObjArray =
+					parsed.length > 0 &&
+					parsed.every((item) => item && typeof item === 'object' && !Array.isArray(item));
 				const fieldSet = new Set<string>();
 				for (const item of parsed.slice(0, 10)) {
 					if (item && typeof item === 'object' && !Array.isArray(item)) {
@@ -1479,116 +1808,250 @@ export function analyzeCsvJsonContent(
 						}
 					}
 				}
-				const fields = Array.from(fieldSet).slice(0, 12);
+				const colInfo = isObjArray
+					? collectJsonArrayColumns(parsed as Record<string, unknown>[])
+					: { cols: [], totalCols: fieldSet.size };
 				return {
-					valid: true,
-					formatKind: 'json',
-					formatLabel: 'VALID JSON',
-					recordCount: parsed.length,
-					fieldCount: fieldSet.size,
-					fields,
-					lineCount,
-					isBinaryLikely: false
+					formatInfo: fmt,
+					analysis: {
+						valid: true,
+						formatKind: 'json',
+						formatLabel: 'VALID JSON',
+						recordCount: parsed.length,
+						fieldCount: fieldSet.size,
+						fields: Array.from(fieldSet).slice(0, 12),
+						lineCount,
+						isBinaryLikely: false
+					},
+					dataset: {
+						empty: false,
+						unsupportedMarkup: false,
+						formatKind: 'json',
+						loadedRows: parsed.length,
+						loadedCols: colInfo.totalCols,
+						recoveredFromTruncated: false,
+						rawSnippet,
+						jsonParsed: parsed,
+						jsonIsObjArray: isObjArray,
+						jsonCols: colInfo.cols,
+						jsonTotalCols: colInfo.totalCols
+					},
+					metrics
 				};
 			}
 
 			if (parsed && typeof parsed === 'object') {
 				const keys = Object.keys(parsed);
 				return {
-					valid: true,
-					formatKind: 'json',
-					formatLabel: 'VALID JSON',
-					recordCount: 1,
-					fieldCount: keys.length,
-					fields: keys.slice(0, 12),
-					lineCount,
-					isBinaryLikely: false
+					formatInfo: fmt,
+					analysis: {
+						valid: true,
+						formatKind: 'json',
+						formatLabel: 'VALID JSON',
+						recordCount: 1,
+						fieldCount: keys.length,
+						fields: keys.slice(0, 12),
+						lineCount,
+						isBinaryLikely: false
+					},
+					dataset: {
+						empty: false,
+						unsupportedMarkup: false,
+						formatKind: 'json',
+						loadedRows: 1,
+						loadedCols: keys.length,
+						recoveredFromTruncated: false,
+						rawSnippet,
+						jsonParsed: parsed,
+						jsonIsObjArray: false,
+						jsonCols: keys,
+						jsonTotalCols: keys.length
+					},
+					metrics
 				};
 			}
 
+			const rootErr = 'JSON root must be an object {...} or array [...].';
 			return {
-				valid: false,
-				formatKind: 'json',
-				formatLabel: 'INVALID JSON',
-				recordCount: 0,
-				fieldCount: 0,
-				fields: [],
-				lineCount,
-				isBinaryLikely: false,
-				error: 'JSON root must be an object {...} or array [...].'
+				formatInfo: fmt,
+				analysis: {
+					valid: false,
+					formatKind: 'json',
+					formatLabel: 'INVALID JSON',
+					recordCount: 0,
+					fieldCount: 0,
+					fields: [],
+					lineCount,
+					isBinaryLikely: false,
+					error: rootErr
+				},
+				dataset: {
+					empty: false,
+					unsupportedMarkup: false,
+					formatKind: 'json',
+					loadedRows: 0,
+					loadedCols: 0,
+					recoveredFromTruncated: false,
+					parseError: rootErr,
+					rawSnippet
+				},
+				metrics
 			};
 		} catch (err) {
 			const reason = err instanceof Error ? err.message : 'Syntax error';
+			const errMsg = `Invalid JSON syntax: ${reason}`;
 			return {
-				valid: false,
-				formatKind: 'json',
-				formatLabel: 'INVALID JSON',
-				recordCount: 0,
-				fieldCount: 0,
-				fields: [],
-				lineCount,
-				isBinaryLikely: false,
-				error: `Invalid JSON syntax: ${reason}`
+				formatInfo: fmt,
+				analysis: {
+					valid: false,
+					formatKind: 'json',
+					formatLabel: 'INVALID JSON',
+					recordCount: 0,
+					fieldCount: 0,
+					fields: [],
+					lineCount,
+					isBinaryLikely: false,
+					error: errMsg
+				},
+				dataset: {
+					empty: false,
+					unsupportedMarkup: false,
+					formatKind: 'json',
+					loadedRows: 0,
+					loadedCols: 0,
+					recoveredFromTruncated: false,
+					parseError: reason,
+					rawSnippet
+				},
+				metrics
 			};
 		}
 	}
 
-	if (
-		preferredHint === 'csv' ||
-		(preferredHint === 'auto' && isLikelyCsv(trimmed))
-	) {
-		if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+	if (preferredHint === 'csv' || (preferredHint === 'auto' && isLikelyCsv(clean))) {
+		if (trimmedHead.startsWith('{') || trimmedHead.startsWith('[')) {
+			const errMsg = 'Content looks like JSON braces rather than CSV rows.';
 			return {
-				valid: false,
-				formatKind: 'csv',
-				formatLabel: 'INVALID CSV',
-				recordCount: 0,
-				fieldCount: 0,
-				fields: [],
-				lineCount,
-				isBinaryLikely: false,
-				error: 'Content looks like JSON braces rather than CSV rows.'
+				formatInfo: fmt,
+				analysis: {
+					valid: false,
+					formatKind: 'csv',
+					formatLabel: 'INVALID CSV',
+					recordCount: 0,
+					fieldCount: 0,
+					fields: [],
+					lineCount,
+					isBinaryLikely: false,
+					error: errMsg
+				},
+				dataset: {
+					empty: false,
+					unsupportedMarkup: false,
+					formatKind: 'csv',
+					loadedRows: 0,
+					loadedCols: 0,
+					recoveredFromTruncated: false,
+					parseError: errMsg,
+					rawSnippet
+				},
+				metrics
 			};
 		}
-		const rows = parseCsvRows(trimmed);
+
+		const rows = parseCsvRows(clean);
 		const headers = rows[0] ?? [];
-		const hasDelimiter = /[,;\t]/.test(trimmed.split('\n')[0] ?? '');
+		const headLine = extractHeadNonEmptyLines(clean, 1)[0] ?? '';
+		const hasDelimiter = /[,;\t]/.test(headLine);
 		if (rows.length === 0 || (rows.length === 1 && !hasDelimiter) || headers.length === 0) {
+			const errMsg = 'CSV requires comma/semicolon/tab delimited header columns.';
 			return {
-				valid: false,
-				formatKind: 'csv',
-				formatLabel: 'INVALID CSV',
-				recordCount: 0,
-				fieldCount: 0,
-				fields: [],
-				lineCount,
-				isBinaryLikely: false,
-				error: 'CSV requires comma/semicolon/tab delimited header columns.'
+				formatInfo: fmt,
+				analysis: {
+					valid: false,
+					formatKind: 'csv',
+					formatLabel: 'INVALID CSV',
+					recordCount: 0,
+					fieldCount: 0,
+					fields: [],
+					lineCount,
+					isBinaryLikely: false,
+					error: errMsg
+				},
+				dataset: {
+					empty: false,
+					unsupportedMarkup: false,
+					formatKind: 'csv',
+					loadedRows: 0,
+					loadedCols: 0,
+					recoveredFromTruncated: false,
+					parseError: errMsg,
+					rawSnippet
+				},
+				metrics
 			};
 		}
+
+		const bodyRows = rows.slice(1);
 		return {
-			valid: true,
-			formatKind: 'csv',
-			formatLabel: 'VALID CSV',
-			recordCount: Math.max(0, rows.length - 1),
-			fieldCount: headers.length,
-			fields: headers.slice(0, 12),
-			lineCount,
-			isBinaryLikely: false
+			formatInfo: fmt,
+			analysis: {
+				valid: true,
+				formatKind: 'csv',
+				formatLabel: 'VALID CSV',
+				recordCount: bodyRows.length,
+				fieldCount: headers.length,
+				fields: headers.slice(0, 12),
+				lineCount,
+				isBinaryLikely: false
+			},
+			dataset: {
+				empty: false,
+				unsupportedMarkup: false,
+				formatKind: 'csv',
+				loadedRows: bodyRows.length,
+				loadedCols: headers.length,
+				recoveredFromTruncated: false,
+				rawSnippet,
+				csvHeaders: headers,
+				csvRows: bodyRows
+			},
+			metrics
 		};
 	}
 
+	const unsupportedErr = 'Only valid CSV or JSON data is allowed.';
 	return {
-		valid: false,
-		formatKind: fmt.kind,
-		formatLabel: 'UNSUPPORTED FORMAT',
-		recordCount: 0,
-		fieldCount: 0,
-		fields: [],
-		lineCount,
-		isBinaryLikely: false,
-		error: 'Only valid CSV or JSON data is allowed.'
+		formatInfo: fmt,
+		analysis: {
+			valid: false,
+			formatKind: fmt.kind,
+			formatLabel: 'UNSUPPORTED FORMAT',
+			recordCount: 0,
+			fieldCount: 0,
+			fields: [],
+			lineCount,
+			isBinaryLikely: false,
+			error: unsupportedErr
+		},
+		dataset: {
+			empty: false,
+			unsupportedMarkup: false,
+			formatKind: fmt.kind,
+			loadedRows: 0,
+			loadedCols: 0,
+			recoveredFromTruncated: false,
+			parseError: unsupportedErr,
+			rawSnippet
+		},
+		metrics
 	};
+}
+
+export function analyzeCsvJsonContent(
+	content: string,
+	preferredHint: FormatSelector = 'auto'
+): DataAnalysis {
+	return analyzeEditorBuffer(content, preferredHint).analysis;
 }
 
 export function formatContentByKind(
@@ -2490,6 +2953,18 @@ export function renderParsedPreviewSrcDoc(
 		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-header"><span class="preview-pill err-pill">UNSUPPORTED FORMAT</span><span class="meta-text err-text">Only CSV (.csv) and JSON (.json) are allowed</span></div><pre class="code-fallback">${escapeHtml(dataset.rawSnippet)}</pre></body></html>`;
 	}
 
+	if (dataset.parseError !== undefined) {
+		const isCsvErr = dataset.formatKind === 'csv';
+		const pillClass = dataset.recoveredFromTruncated ? 'csv-pill' : 'err-pill';
+		const pillLabel = dataset.recoveredFromTruncated
+			? 'TRUNCATED PREVIEW'
+			: isCsvErr
+				? 'INVALID CSV'
+				: 'INVALID JSON';
+		const msgClass = dataset.recoveredFromTruncated ? 'meta-text' : 'meta-text err-text';
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-header"><span class="preview-pill ${pillClass}">${pillLabel}</span><span class="${msgClass}">${escapeHtml(dataset.parseError)}</span></div><pre class="code-fallback">${escapeHtml(dataset.rawSnippet)}</pre></body></html>`;
+	}
+
 	if (dataset.formatKind === 'csv') {
 		const bodyHtml = renderCsvTableFromParsed(
 			dataset.csvHeaders ?? [],
@@ -2498,13 +2973,6 @@ export function renderParsedPreviewSrcDoc(
 			options
 		);
 		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${bodyHtml}</body></html>`;
-	}
-
-	if (dataset.parseError !== undefined) {
-		const pillClass = dataset.recoveredFromTruncated ? 'csv-pill' : 'err-pill';
-		const pillLabel = dataset.recoveredFromTruncated ? 'TRUNCATED PREVIEW' : 'INVALID JSON';
-		const msgClass = dataset.recoveredFromTruncated ? 'meta-text' : 'meta-text err-text';
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-header"><span class="preview-pill ${pillClass}">${pillLabel}</span><span class="${msgClass}">${escapeHtml(dataset.parseError)}</span></div><pre class="code-fallback">${escapeHtml(dataset.rawSnippet)}</pre></body></html>`;
 	}
 
 	const jsonHtml = renderJsonPayloadHtml(
