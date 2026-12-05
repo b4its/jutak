@@ -898,7 +898,7 @@ async fn media_file_handler(
     let max_bytes = query
         .max_bytes
         .unwrap_or(MAX_PREVIEW_BYTES)
-        .clamp(1024, 2 * 1024 * 1024);
+        .clamp(1024, 16 * 1024 * 1024);
 
     let file = tokio::fs::File::open(&canonical).await.map_err(|e| {
         err_response(
@@ -1538,6 +1538,29 @@ mod tests {
         assert_eq!(prev_json["ok"], true);
         assert_eq!(prev_json["filename"], "rekap-gabungan-imphnen.csv");
         assert!(prev_json["content"].as_str().unwrap().contains("id,name,tag,tier"));
+
+        // Large file (>2 MB) respects max_bytes up to 16 MB for full preview expansion
+        let big_rows: String = (0..120_000)
+            .map(|idx| format!("{idx},row-{idx},ok\n"))
+            .collect();
+        let big_csv = format!("id,name,status\n{big_rows}");
+        assert!(big_csv.len() > 2 * 1024 * 1024);
+        let saved_big = storage
+            .save_merged_bytes("203.0.113.42", "sesi2", "csv", Some("large-full-preview"), big_csv.into_bytes())
+            .await
+            .unwrap();
+        let (big_prev_status, _, big_prev_body) = send_http_request_with_ip(
+            addr,
+            "GET",
+            &format!("/api/media/file?path={}&max_bytes=16777216", saved_big.relative_path),
+            client_ip,
+            None,
+        )
+        .await;
+        assert_eq!(big_prev_status, 200);
+        let big_prev_json: serde_json::Value = serde_json::from_str(&big_prev_body).unwrap();
+        assert_eq!(big_prev_json["truncated"], false);
+        assert!(big_prev_json["content"].as_str().unwrap().contains("row-119999"));
 
         // 9. Delete renamed merged file cleanly
         let (del_status, _, del_body) = send_http_request_with_ip(
