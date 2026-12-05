@@ -34,10 +34,14 @@
 		onLoadToEditor
 	}: Props = $props();
 
+	type QueueFilter = 'all' | 'csv' | 'json' | 'saved' | 'pending';
+
 	let fileInputEl: HTMLInputElement | null = $state(null);
+	let folderInputEl: HTMLInputElement | null = $state(null);
 	let isDragging = $state(false);
 	let dragDepth = $state(0);
 	let searchQuery = $state('');
+	let queueFilter: QueueFilter = $state('all');
 	let listLimit = $state(LIST_PAGE_SIZE);
 	let checkedIds = $state<Record<string, boolean>>({});
 	let lastCheckedIndex = $state<number | null>(null);
@@ -45,15 +49,25 @@
 
 	let totalBytes = $derived(files.reduce((sum, item) => sum + item.size, 0));
 	let analyzingCount = $derived(files.filter((f) => f.status === 'analyzing').length);
+	let savedCount = $derived(files.filter((f) => Boolean(f.uploadedToMedia)).length);
+	let pendingCount = $derived(files.length - savedCount);
+	let csvCount = $derived(files.filter((f) => f.extension === 'CSV').length);
+	let jsonCount = $derived(files.filter((f) => f.extension === 'JSON').length);
 	let filteredFiles = $derived.by(() => {
 		const q = searchQuery.trim().toLowerCase();
-		if (!q) return files;
-		return files.filter(
-			(item) =>
+		return files.filter((item) => {
+			if (queueFilter === 'csv' && item.extension !== 'CSV') return false;
+			if (queueFilter === 'json' && item.extension !== 'JSON') return false;
+			if (queueFilter === 'saved' && !item.uploadedToMedia) return false;
+			if (queueFilter === 'pending' && item.uploadedToMedia) return false;
+			if (!q) return true;
+			return (
 				item.name.toLowerCase().includes(q) ||
+				(item.relativePath ?? '').toLowerCase().includes(q) ||
 				item.extension.toLowerCase().includes(q) ||
 				item.analysis.formatLabel.toLowerCase().includes(q)
-		);
+			);
+		});
 	});
 	let visibleFilteredFiles = $derived(filteredFiles.slice(0, listLimit));
 	let checkedList = $derived(files.filter((f) => checkedIds[f.id]).map((f) => f.id));
@@ -141,6 +155,21 @@
 
 	function triggerFilePicker() {
 		fileInputEl?.click();
+	}
+
+	function triggerFolderPicker(event: MouseEvent) {
+		event.stopPropagation();
+		folderInputEl?.click();
+	}
+
+	function handleClearSavedOnly() {
+		const savedIds = files.filter((f) => f.uploadedToMedia).map((f) => f.id);
+		if (savedIds.length === 0) return;
+		if (onRemoveFiles) {
+			onRemoveFiles(savedIds);
+		} else {
+			for (const id of savedIds) onRemoveFile(id);
+		}
 	}
 
 	function handleFileChange(event: Event) {
@@ -232,6 +261,15 @@
 			aria-label="Upload CSV or JSON files"
 			onchange={handleFileChange}
 		/>
+		<input
+			bind:this={folderInputEl}
+			type="file"
+			multiple
+			class="sr-only"
+			aria-label="Upload a folder of CSV or JSON files"
+			{...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+			onchange={handleFileChange}
+		/>
 
 		<div
 			role="button"
@@ -255,7 +293,7 @@
 					{#if isDragging}
 						Release to queue CSV &amp; JSON files
 					{:else}
-						Drop CSV or JSON datasets here, or <span class="highlight">browse files</span>
+						Drop CSV or JSON datasets or folders here, or <span class="highlight">browse</span>
 					{/if}
 				</p>
 				<div class="drop-pills">
@@ -264,39 +302,114 @@
 				</div>
 			</div>
 
-			<div class="drop-cta">
+			<div class="drop-cta-row">
 				<span class="cyber-btn cyber-btn-primary">
 					<CyberIcon name="plus" size={14} />
 					<span>Select Files</span>
 				</span>
+				<button
+					type="button"
+					class="cyber-btn drop-folder-btn"
+					onclick={triggerFolderPicker}
+					title="Select an entire folder containing CSV or JSON files"
+				>
+					<CyberIcon name="folder" size={14} />
+					<span>Select Folder</span>
+				</button>
 			</div>
 		</div>
 
 		{#if files.length > 0}
 			<div class="queue-header mono">
 				<span>
-					UPLOADED LIST ({files.length})
+					QUEUE ({files.length})
+					{#if savedCount > 0}
+						· {savedCount} UPLOADED
+					{/if}
 					{#if analyzingCount > 0}
 						· ANALYZING {analyzingCount}...
 					{/if}
 				</span>
-				<span>TOTAL: {formatBytes(totalBytes)}</span>
+				<div class="queue-right">
+					{#if savedCount > 0}
+						<button
+							type="button"
+							class="link-clear-saved mono"
+							onclick={handleClearSavedOnly}
+							title="Remove already-uploaded items from the local queue"
+						>
+							Clear uploaded ({savedCount})
+						</button>
+					{/if}
+					<span>TOTAL: {formatBytes(totalBytes)}</span>
+				</div>
 			</div>
 
-			{#if files.length > 4}
-				<div class="queue-filter">
-					<span class="filter-icon" aria-hidden="true">
-						<CyberIcon name="search" size={13} />
-					</span>
-					<input
-						type="search"
-						class="cyber-input filter-input"
-						bind:value={searchQuery}
-						placeholder={`Filter ${files.length} uploaded files by name or format...`}
-						aria-label="Filter uploaded files"
-					/>
+			<div class="queue-controls-row">
+				<div class="q-filter-pills" role="group" aria-label="Filter queue by type or status">
+					<button
+						type="button"
+						class="q-pill"
+						class:active={queueFilter === 'all'}
+						onclick={() => (queueFilter = 'all')}
+					>
+						All ({files.length})
+					</button>
+					{#if csvCount > 0}
+						<button
+							type="button"
+							class="q-pill"
+							class:active={queueFilter === 'csv'}
+							onclick={() => (queueFilter = 'csv')}
+						>
+							CSV ({csvCount})
+						</button>
+					{/if}
+					{#if jsonCount > 0}
+						<button
+							type="button"
+							class="q-pill"
+							class:active={queueFilter === 'json'}
+							onclick={() => (queueFilter = 'json')}
+						>
+							JSON ({jsonCount})
+						</button>
+					{/if}
+					{#if savedCount > 0}
+						<button
+							type="button"
+							class="q-pill"
+							class:active={queueFilter === 'pending'}
+							onclick={() => (queueFilter = 'pending')}
+						>
+							Pending ({pendingCount})
+						</button>
+						<button
+							type="button"
+							class="q-pill"
+							class:active={queueFilter === 'saved'}
+							onclick={() => (queueFilter = 'saved')}
+						>
+							Saved ({savedCount})
+						</button>
+					{/if}
 				</div>
-			{/if}
+
+				{#if files.length > 3}
+					<div class="queue-filter">
+						<span class="filter-icon" aria-hidden="true">
+							<CyberIcon name="search" size={13} />
+						</span>
+						<input
+							type="search"
+							class="cyber-input filter-input"
+							bind:value={searchQuery}
+							placeholder={`Filter ${files.length} files...`}
+							aria-label="Filter uploaded files"
+						/>
+					</div>
+				{/if}
+			</div>
 
 			<div class="bulk-bar">
 				<label class="select-all-label mono">
@@ -360,6 +473,14 @@
 							>
 								{item.extension}
 							</span>
+							{#if item.uploadedToMedia}
+								<span
+									class="saved-pill mono"
+									title={item.storedRelativePath ? `Uploaded to media/${item.storedRelativePath}` : 'Uploaded to media/'}
+								>
+									SAVED
+								</span>
+							{/if}
 							<div class="file-info">
 								<div class="file-name mono" title={item.relativePath || item.name}>{item.name}</div>
 								<div class="file-meta mono">
@@ -409,19 +530,19 @@
 									class="cyber-btn btn-compact"
 									disabled={loadingFileId === item.id}
 									onclick={() => onLoadToEditor(item, 'replace')}
-									title="Load file contents into the editor (replaces current editor content)"
+									title="Load file contents into Text Editor (replaces current editor content)"
 								>
 									<CyberIcon name="file-code" size={13} />
-									<span>{loadingFileId === item.id ? 'READING...' : 'LOAD -> EDITOR'}</span>
+									<span>{loadingFileId === item.id ? 'Reading...' : 'Edit'}</span>
 								</button>
 								<button
 									type="button"
 									class="cyber-btn cyber-btn-ghost btn-compact"
 									disabled={loadingFileId === item.id}
 									onclick={() => onLoadToEditor(item, 'append')}
-									title="Append file contents to the end of the editor"
+									title="Append file contents to the end of Text Editor"
 								>
-									<span>+ APPEND</span>
+									<span>+ Append</span>
 								</button>
 							{/if}
 							<button
@@ -564,24 +685,94 @@
 		gap: 0.4rem;
 	}
 
-	.drop-cta {
+	.drop-cta-row {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+	}
+
+	.drop-cta-row > span {
 		pointer-events: none;
+	}
+
+	.drop-folder-btn {
+		position: relative;
+		z-index: 2;
 	}
 
 	.queue-header {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.4rem;
 		font-size: 0.7rem;
 		letter-spacing: 0.06em;
 		color: var(--text-secondary);
 		padding: 0 0.15rem;
 	}
 
+	.queue-right {
+		display: flex;
+		align-items: center;
+		gap: 0.65rem;
+	}
+
+	.link-clear-saved {
+		background: transparent;
+		border: none;
+		padding: 0;
+		color: var(--cyber-sky);
+		font-size: 0.69rem;
+		font-weight: 600;
+		text-decoration: underline;
+		cursor: pointer;
+	}
+
+	.queue-controls-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+	}
+
+	.q-filter-pills {
+		display: inline-flex;
+		flex-wrap: wrap;
+		gap: 0.28rem;
+	}
+
+	.q-pill {
+		padding: 0.22rem 0.54rem;
+		border-radius: 999px;
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+		color: var(--text-secondary);
+		font-size: 0.69rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.q-pill:hover {
+		border-color: var(--cyber-sky);
+		color: var(--text-heading);
+	}
+
+	.q-pill.active {
+		color: #ffffff;
+		border-color: transparent;
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+	}
+
 	.queue-filter {
 		position: relative;
 		display: flex;
 		align-items: center;
+		flex: 1 1 190px;
+		max-width: 300px;
 	}
 
 	.filter-icon {
@@ -745,6 +936,17 @@
 		background: var(--json-bg);
 		border-color: var(--json-border);
 		color: var(--json-accent);
+	}
+
+	.saved-pill {
+		flex-shrink: 0;
+		padding: 0.16rem 0.42rem;
+		border-radius: 5px;
+		font-size: 0.62rem;
+		font-weight: 700;
+		background: var(--csv-bg);
+		border: 1px solid var(--csv-border);
+		color: var(--csv-accent);
 	}
 
 	.meta-err {

@@ -28,6 +28,7 @@
 
 	let viewScope: 'all' | 'single' = $state('all');
 	let previewDark = $state(true);
+	let tallStage = $state(false);
 	let visibleLimit = $state(PAGE_SIZE);
 	let cardTabs = $state<Record<string, CardTab>>({});
 	let lastSyncedTheme: 'dark' | 'light' | null = null;
@@ -103,7 +104,11 @@
 
 {#snippet previewCard(item: AttachedFileItem, index: number)}
 	{@const activeTab = getCardTab(item)}
-	<article class="preview-card" class:preview-card-single={viewScope === 'single'}>
+	<article
+		class="preview-card"
+		class:preview-card-single={viewScope === 'single'}
+		class:preview-card-tall={tallStage}
+	>
 		<header class="card-head">
 			<div class="card-identity">
 				<span class="index-badge mono">#{String(index + 1).padStart(2, '0')}</span>
@@ -232,6 +237,15 @@
 					<span>Focus</span>
 				</button>
 			</div>
+
+			<button
+				type="button"
+				class="cyber-btn cyber-btn-ghost btn-compact"
+				onclick={() => (tallStage = !tallStage)}
+				title="Toggle compact or tall preview stage height"
+			>
+				{tallStage ? 'Compact Height' : 'Tall Height'}
+			</button>
 
 			<button
 				type="button"
@@ -545,8 +559,13 @@
 		background: var(--bg-input);
 	}
 
-	.preview-card-single .markup-frame {
-		height: 450px;
+	.preview-card-single .markup-frame,
+	.preview-card-tall .markup-frame {
+		height: 460px;
+	}
+
+	.preview-card-single.preview-card-tall .markup-frame {
+		height: 580px;
 	}
 
 	.code-dump {
@@ -561,7 +580,8 @@
 		word-break: break-word;
 	}
 
-	.preview-card-single .code-dump {
+	.preview-card-single .code-dump,
+	.preview-card-tall .code-dump {
 		max-height: 480px;
 	}
 

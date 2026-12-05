@@ -8,11 +8,13 @@
 		SOURCE_PLACEHOLDER,
 		analyzeCsvJsonContent,
 		buildPreviewSrcDoc,
+		convertContentBetweenFormats,
 		detectContentFormat,
 		formatBytes,
 		formatContentByKind,
 		generateHashedFilename,
 		getSnippetsForFormat,
+		minifyContentByKind,
 		type EditorMode,
 		type FormatSelector
 	} from '#lib/utils/attackHelpers.ts';
@@ -23,6 +25,7 @@
 		theme?: 'dark' | 'light';
 		formatSelector?: FormatSelector;
 		onLog?: (category: string, message: string) => void;
+		onSubmitToMedia?: () => void;
 	}
 
 	let {
@@ -30,7 +33,8 @@
 		activeFilename = null,
 		theme = 'dark',
 		formatSelector = $bindable<FormatSelector>('auto'),
-		onLog
+		onLog,
+		onSubmitToMedia
 	}: Props = $props();
 
 	let mode: EditorMode = $state('split');
@@ -55,12 +59,13 @@
 	let previewSrcDoc = $derived(buildPreviewSrcDoc(value, previewDark, formatSelector));
 	let activeSnippets = $derived(getSnippetsForFormat(formatInfo.kind));
 
+	const MAX_GUTTER_LINES = 3000;
 	let lineCount = $derived(value === '' ? 1 : value.split('\n').length);
-	let charCount = $derived(value.length);
 	let byteCount = $derived(new TextEncoder().encode(value).length);
 	let wordCount = $derived(value.trim() ? value.trim().split(/\s+/).length : 0);
 
-	let lineNumbers = $derived(Array.from({ length: lineCount }, (_, idx) => idx + 1));
+	let renderedGutterCount = $derived(Math.min(lineCount, MAX_GUTTER_LINES));
+	let lineNumbers = $derived(Array.from({ length: renderedGutterCount }, (_, idx) => idx + 1));
 
 	const toastCtx = getContext<{
 		push: (input: { level?: ToastLevel; title: string; message: string; durationMs?: number }) => void;
@@ -100,6 +105,22 @@
 
 	async function handleSourceKeyDown(event: KeyboardEvent) {
 		if (!sourceEl) return;
+
+		if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+			event.preventDefault();
+			onSubmitToMedia?.();
+			return;
+		}
+		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+			event.preventDefault();
+			if (value.trim()) await handleDownload();
+			return;
+		}
+		if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'f') {
+			event.preventDefault();
+			handleBeautify();
+			return;
+		}
 
 		if (event.key === 'Tab') {
 			event.preventDefault();
@@ -175,6 +196,28 @@
 		value = formatted;
 		emitLog('FORMAT', note);
 		notify(note.toLowerCase().includes('error') ? 'warning' : 'info', 'FORMAT BUFFER', note);
+	}
+
+	function handleMinify() {
+		if (!value.trim()) return;
+		const { formatted, note } = minifyContentByKind(value, formatInfo.kind);
+		value = formatted;
+		emitLog('FORMAT', note);
+		notify(note.toLowerCase().includes('error') ? 'warning' : 'info', 'COMPACT BUFFER', note);
+	}
+
+	function handleConvertFormat() {
+		if (!value.trim()) return;
+		const res = convertContentBetweenFormats(value, formatInfo.kind);
+		if (!res.ok) {
+			notify('warning', 'CONVERSION SKIPPED', res.note);
+			emitLog('WARN', res.note);
+			return;
+		}
+		value = res.converted;
+		formatSelector = res.targetKind;
+		emitLog('FORMAT', res.note);
+		notify('success', `CONVERTED TO ${res.targetKind.toUpperCase()}`, res.note);
 	}
 
 	async function handleCopy() {
@@ -319,8 +362,22 @@
 				{/each}
 			</div>
 
-			<button type="button" class="cyber-btn btn-xs" onclick={handleBeautify} disabled={!value.trim()} title="Format / normalize active CSV or JSON buffer">
+			<button type="button" class="cyber-btn btn-xs" onclick={handleBeautify} disabled={!value.trim()} title="Format / beautify buffer (Ctrl+Shift+F)">
 				Format
+			</button>
+			<button type="button" class="cyber-btn cyber-btn-ghost btn-xs" onclick={handleMinify} disabled={!value.trim()} title="Minify JSON or compact CSV">
+				<CyberIcon name="minimize" size={12} />
+				<span>Minify</span>
+			</button>
+			<button
+				type="button"
+				class="cyber-btn cyber-btn-ghost btn-xs"
+				onclick={handleConvertFormat}
+				disabled={!value.trim() || !dataStats.valid}
+				title={formatInfo.kind === 'json' ? 'Convert JSON records to CSV table' : 'Convert CSV rows to JSON array'}
+			>
+				<CyberIcon name="swap" size={12} />
+				<span>To {formatInfo.kind === 'json' ? 'CSV' : 'JSON'}</span>
 			</button>
 		</div>
 	</div>
