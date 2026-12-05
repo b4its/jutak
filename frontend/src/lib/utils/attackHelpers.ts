@@ -1,4 +1,4 @@
-export type AttackSessionMode = 'editor' | 'uploader';
+export type AttackSessionMode = 'editor' | 'uploader' | 'merge';
 
 export type EditorMode = 'source' | 'split';
 
@@ -46,6 +46,8 @@ export interface AttachedFileItem {
 	previewText: string;
 	hexPreview: string;
 	analysis: AttachedFileAnalysis;
+	uploadedToMedia?: boolean;
+	storedRelativePath?: string;
 }
 
 export interface DroppedFileEntry {
@@ -99,6 +101,75 @@ export interface ParallelUploadProgress {
 	targetDir: string;
 	typeDirs: string[];
 	savedPaths: string[];
+	savedFiles: RustStoredFileMeta[];
+	errors: string[];
+}
+
+export interface MediaEntryInfo {
+	relative_path: string;
+	filename: string;
+	file_type: 'csv' | 'json' | string;
+	category: 'source' | 'merged' | string;
+	size: number;
+	modified_ms: number;
+}
+
+export interface MediaListResponse {
+	ok: boolean;
+	media_dir: string;
+	count: number;
+	has_more: boolean;
+	total_matching: number;
+	csv_count: number;
+	json_count: number;
+	merged_count: number;
+	total_bytes: number;
+	entries: MediaEntryInfo[];
+}
+
+export type MergeMode = 'csv' | 'json' | 'all_to_json' | 'all_to_csv';
+
+export interface MergeRequest {
+	mode: MergeMode;
+	paths?: string[];
+	include_source?: boolean;
+	deduplicate?: boolean;
+	skip_invalid?: boolean;
+	pretty_json?: boolean;
+}
+
+export interface MergeResponse {
+	ok: boolean;
+	mode: MergeMode | string;
+	output_format: 'csv' | 'json';
+	stored_file: RustStoredFileMeta;
+	source_file_count: number;
+	merged_file_count: number;
+	skipped_count: number;
+	source_files: string[];
+	skipped_files: string[];
+	record_count: number;
+	field_count: number;
+	fields: string[];
+	duration_ms: number;
+	preview_text: string;
+	preview_truncated: boolean;
+}
+
+export interface MediaFilePreviewResponse {
+	ok: boolean;
+	relative_path: string;
+	filename: string;
+	file_type: 'csv' | 'json';
+	size: number;
+	truncated: boolean;
+	content: string;
+}
+
+export interface DeleteMediaResponse {
+	ok: boolean;
+	deleted_count: number;
+	deleted: string[];
 	errors: string[];
 }
 
@@ -229,6 +300,8 @@ export async function inspectAndPrepareFile(file: File): Promise<{
 	previewText: string;
 	hexPreview: string;
 	analysis: AttachedFileAnalysis;
+	uploadedToMedia?: boolean;
+	storedRelativePath?: string;
 }> {
 	const maxFullHashBytes = 25 * 1024 * 1024;
 	const maxTextPreviewBytes = 512 * 1024;
@@ -501,6 +574,7 @@ export async function uploadFilesInParallel(
 	let stoppedUnreachable = false;
 	const typeSet = new Set<string>();
 	const savedPaths: string[] = [];
+	const savedFiles: RustStoredFileMeta[] = [];
 	const errors: string[] = [];
 
 	function emitProgress() {
@@ -518,6 +592,7 @@ export async function uploadFilesInParallel(
 			targetDir,
 			typeDirs: Array.from(typeSet).sort(),
 			savedPaths: [...savedPaths],
+			savedFiles: [...savedFiles],
 			errors: [...errors]
 		});
 	}
@@ -586,8 +661,11 @@ export async function uploadFilesInParallel(
 			}
 			for (const fmeta of payload.files ?? []) {
 				if (fmeta.file_type) typeSet.add(fmeta.file_type);
-				if (fmeta.relative_path && savedPaths.length < 12) {
+				if (fmeta.relative_path && savedPaths.length < 2000) {
 					savedPaths.push(fmeta.relative_path);
+				}
+				if (savedFiles.length < 2000) {
+					savedFiles.push(fmeta);
 				}
 			}
 			if (payload.target_dir) {
@@ -620,8 +698,98 @@ export async function uploadFilesInParallel(
 		targetDir,
 		typeDirs: Array.from(typeSet).sort(),
 		savedPaths,
+		savedFiles,
 		errors
 	};
+}
+
+async function extractApiErrorMessage(res: Response, fallback: string): Promise<string> {
+	const raw = await res.text().catch(() => '');
+	const trimmed = raw.trim();
+	if (trimmed.startsWith('{')) {
+		try {
+			const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
+			if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+			if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+		} catch {
+			// Fall back to raw text below
+		}
+	}
+	if (trimmed) return trimmed.slice(0, 220);
+	if (res.status === 502 || res.status === 503 || res.status === 504) {
+		return 'Rust backend server is offline or unreachable';
+	}
+	return res.statusText || fallback;
+}
+
+export async function fetchMediaList(options?: {
+	type?: 'csv' | 'json' | 'merged' | 'source';
+	offset?: number;
+	limit?: number;
+	signal?: AbortSignal;
+}): Promise<MediaListResponse> {
+	const params = new URLSearchParams();
+	if (options?.type) params.set('type', options.type);
+	if (options?.offset !== undefined) params.set('offset', String(options.offset));
+	if (options?.limit !== undefined) params.set('limit', String(options.limit));
+	const qs = params.toString();
+	const res = await fetch(qs ? `/api/media?${qs}` : '/api/media', {
+		signal: options?.signal
+	});
+	if (!res.ok) {
+		throw new Error(await extractApiErrorMessage(res, 'Failed fetching uploaded media list'));
+	}
+	return (await res.json()) as MediaListResponse;
+}
+
+export async function mergeUploadedMedia(
+	request: MergeRequest,
+	signal?: AbortSignal
+): Promise<MergeResponse> {
+	const res = await fetch('/api/merge', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(request),
+		signal
+	});
+	if (!res.ok) {
+		throw new Error(await extractApiErrorMessage(res, 'Failed merging uploaded files'));
+	}
+	return (await res.json()) as MergeResponse;
+}
+
+export async function fetchMediaFilePreview(
+	path: string,
+	maxBytes = 512 * 1024,
+	signal?: AbortSignal
+): Promise<MediaFilePreviewResponse> {
+	const params = new URLSearchParams({ path, max_bytes: String(maxBytes) });
+	const res = await fetch(`/api/media/file?${params.toString()}`, { signal });
+	if (!res.ok) {
+		throw new Error(await extractApiErrorMessage(res, 'Failed loading media file preview'));
+	}
+	return (await res.json()) as MediaFilePreviewResponse;
+}
+
+export function getMediaDownloadUrl(path: string): string {
+	const params = new URLSearchParams({ path, download: 'true' });
+	return `/api/media/file?${params.toString()}`;
+}
+
+export async function deleteMediaFiles(
+	paths: string[],
+	signal?: AbortSignal
+): Promise<DeleteMediaResponse> {
+	const res = await fetch('/api/media/delete', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ paths }),
+		signal
+	});
+	if (!res.ok) {
+		throw new Error(await extractApiErrorMessage(res, 'Failed deleting uploaded files'));
+	}
+	return (await res.json()) as DeleteMediaResponse;
 }
 
 let lastTimestampNs = 0n;
@@ -846,8 +1014,12 @@ export async function computeSha256(data: string | ArrayBuffer): Promise<string>
 	return sha256SyncFallback(bytes);
 }
 
+export function stripUtf8Bom(raw: string): string {
+	return raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
+}
+
 export function parseCsvRows(csvText: string): string[][] {
-	const normalized = csvText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+	const normalized = stripUtf8Bom(csvText).replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
 	if (!normalized) return [];
 
 	const firstLine = normalized.split('\n')[0] ?? '';
@@ -932,7 +1104,7 @@ function isLikelyCsv(content: string): boolean {
 }
 
 export function detectContentFormat(content: string, preferredHint?: string): FormatInfo {
-	const trimmed = content.trim();
+	const trimmed = stripUtf8Bom(content).trim();
 
 	if (preferredHint === 'json' || preferredHint === 'csv') {
 		return { kind: preferredHint, ...FORMAT_META[preferredHint] };
@@ -966,8 +1138,9 @@ export function analyzeCsvJsonContent(
 	content: string,
 	preferredHint: FormatSelector = 'auto'
 ): DataAnalysis {
-	const trimmed = content.trim();
-	const lineCount = content === '' ? 0 : content.split('\n').length;
+	const clean = stripUtf8Bom(content);
+	const trimmed = clean.trim();
+	const lineCount = clean === '' ? 0 : clean.split('\n').length;
 	const fmt = detectContentFormat(trimmed, preferredHint);
 
 	if (!trimmed) {
@@ -1130,13 +1303,14 @@ export function formatContentByKind(
 	content: string,
 	kind: FormatKind
 ): { formatted: string; note: string } {
-	if (!content.trim()) {
+	const clean = stripUtf8Bom(content);
+	if (!clean.trim()) {
 		return { formatted: content, note: 'Buffer empty' };
 	}
 
 	if (kind === 'json') {
 		try {
-			const parsed = JSON.parse(content);
+			const parsed = JSON.parse(clean);
 			return {
 				formatted: JSON.stringify(parsed, null, 2),
 				note: 'Formatted valid JSON (2-space indent)'
@@ -1147,7 +1321,7 @@ export function formatContentByKind(
 		}
 	}
 
-	const rows = parseCsvRows(content);
+	const rows = parseCsvRows(clean);
 	const normalized = rows
 		.map((row) =>
 			row
@@ -1159,6 +1333,161 @@ export function formatContentByKind(
 		formatted: normalized,
 		note: `Normalized ${rows.length} CSV row(s)`
 	};
+}
+
+export function minifyContentByKind(
+	content: string,
+	kind: FormatKind
+): { formatted: string; note: string } {
+	const clean = stripUtf8Bom(content);
+	if (!clean.trim()) {
+		return { formatted: content, note: 'Buffer empty' };
+	}
+
+	if (kind === 'json') {
+		try {
+			const parsed = JSON.parse(clean);
+			return {
+				formatted: JSON.stringify(parsed),
+				note: 'Minified JSON payload'
+			};
+		} catch (err) {
+			const reason = err instanceof Error ? err.message : 'Invalid JSON';
+			return { formatted: content, note: `JSON syntax error: ${reason}` };
+		}
+	}
+
+	const rows = parseCsvRows(clean);
+	const compacted = rows
+		.map((row) =>
+			row
+				.map((cell) => {
+					const trimmedCell = cell.trim();
+					return /[",\n;]/.test(trimmedCell)
+						? `"${trimmedCell.replaceAll('"', '""')}"`
+						: trimmedCell;
+				})
+				.join(',')
+		)
+		.join('\n');
+	return {
+		formatted: compacted,
+		note: `Compacted ${rows.length} CSV row(s)`
+	};
+}
+
+export function convertContentBetweenFormats(
+	content: string,
+	fromKind: FormatKind
+): { ok: boolean; converted: string; targetKind: FormatKind; note: string } {
+	const clean = stripUtf8Bom(content).trim();
+	if (!clean) {
+		return {
+			ok: false,
+			converted: content,
+			targetKind: fromKind,
+			note: 'Buffer empty'
+		};
+	}
+
+	if (fromKind === 'csv') {
+		const rows = parseCsvRows(clean);
+		if (rows.length === 0) {
+			return { ok: false, converted: content, targetKind: 'csv', note: 'No CSV rows to convert' };
+		}
+		const headers = rows[0];
+		const records = rows.slice(1).map((row) => {
+			const obj: Record<string, string> = {};
+			for (let i = 0; i < headers.length; i++) {
+				const key = headers[i] || `col_${i + 1}`;
+				obj[key] = row[i] ?? '';
+			}
+			return obj;
+		});
+		return {
+			ok: true,
+			converted: JSON.stringify(records, null, 2),
+			targetKind: 'json',
+			note: `Converted ${records.length} CSV row(s) to JSON`
+		};
+	}
+
+	try {
+		const parsed = JSON.parse(clean) as unknown;
+		const items = Array.isArray(parsed)
+			? parsed
+			: parsed && typeof parsed === 'object'
+				? [parsed]
+				: null;
+		if (!items) {
+			return {
+				ok: false,
+				converted: content,
+				targetKind: 'json',
+				note: 'JSON root must be an object or array to convert to CSV'
+			};
+		}
+
+		const headers: string[] = [];
+		const seenHeaders = new Set<string>();
+		const rowsData: Record<string, string>[] = [];
+
+		for (const item of items) {
+			const rowObj: Record<string, string> = {};
+			if (item && typeof item === 'object' && !Array.isArray(item)) {
+				for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+					if (!seenHeaders.has(k)) {
+						seenHeaders.add(k);
+						headers.push(k);
+					}
+					rowObj[k] =
+						v === null || v === undefined
+							? ''
+							: typeof v === 'object'
+								? JSON.stringify(v)
+								: String(v);
+				}
+			} else {
+				if (!seenHeaders.has('value')) {
+					seenHeaders.add('value');
+					headers.push('value');
+				}
+				rowObj.value = item === null || item === undefined ? '' : String(item);
+			}
+			rowsData.push(rowObj);
+		}
+
+		if (headers.length === 0) {
+			return {
+				ok: false,
+				converted: content,
+				targetKind: 'json',
+				note: 'No object keys found to convert to CSV columns'
+			};
+		}
+
+		const escapeCell = (val: string) =>
+			/[",\n;\r]/.test(val) ? `"${val.replaceAll('"', '""')}"` : val;
+
+		const lines = [
+			headers.map(escapeCell).join(','),
+			...rowsData.map((row) => headers.map((h) => escapeCell(row[h] ?? '')).join(','))
+		];
+		return {
+			ok: true,
+			converted: lines.join('\n'),
+			targetKind: 'csv',
+			note: `Converted ${rowsData.length} JSON record(s) to CSV (${headers.length} cols)`
+		};
+	} catch (err) {
+		const reason = err instanceof Error ? err.message : 'Invalid JSON';
+		return {
+			ok: false,
+			converted: content,
+			targetKind: 'json',
+			note: `JSON syntax error: ${reason}`
+		};
+	}
 }
 
 export function escapeHtml(raw: string): string {
@@ -1272,7 +1601,7 @@ function renderJsonArrayTable(items: Record<string, unknown>[]): string {
 
 function renderJsonPreviewHtml(raw: string): string {
 	try {
-		const parsed = JSON.parse(raw) as unknown;
+		const parsed = JSON.parse(stripUtf8Bom(raw)) as unknown;
 		const summaryText = Array.isArray(parsed)
 			? `ARRAY · ${parsed.length} record(s)`
 			: typeof parsed === 'object' && parsed !== null
@@ -1370,7 +1699,8 @@ export function buildPreviewSrcDoc(
 		.empty-msg, .muted { color: ${mutedFg}; font-family: 'JetBrains Mono', ui-monospace, monospace; }
 		.table-wrap {
 			width: 100%;
-			overflow-x: auto;
+			max-height: 360px;
+			overflow: auto;
 			border: 1px solid ${border};
 			border-radius: 10px;
 		}
@@ -1379,15 +1709,18 @@ export function buildPreviewSrcDoc(
 		th:last-child, td:last-child { border-right: none; }
 		tbody tr:last-child td { border-bottom: none; }
 		tbody tr:nth-child(even) td { background: ${zebra}; }
+		tbody tr:hover td { background: ${darkCanvas ? 'rgba(56, 189, 248, 0.08)' : '#eff6ff'}; }
 		th {
 			position: sticky;
 			top: 0;
+			z-index: 2;
 			background: ${surface};
 			color: ${themeFg};
 			font-family: 'JetBrains Mono', ui-monospace, monospace;
 			font-size: 11px;
 			font-weight: 700;
 			letter-spacing: 0.03em;
+			box-shadow: 0 1px 0 ${border};
 		}
 		.row-idx { color: ${mutedFg}; font-family: 'JetBrains Mono', ui-monospace, monospace; width: 38px; text-align: center; }
 		.mono-cell { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; }

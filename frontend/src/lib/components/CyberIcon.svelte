@@ -36,7 +36,12 @@
 		| 'info'
 		| 'alert'
 		| 'refresh'
-		| 'folder';
+		| 'folder'
+		| 'layers'
+		| 'database'
+		| 'lock'
+		| 'minimize'
+		| 'swap';
 
 	interface Props {
 		name: IconName;
@@ -190,5 +195,26 @@
 		<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
 	{:else if name === 'folder'}
 		<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+	{:else if name === 'layers'}
+		<polygon points="12 2 2 7 12 12 22 7 12 2" />
+		<polyline points="2 17 12 22 22 17" />
+		<polyline points="2 12 12 17 22 12" />
+	{:else if name === 'database'}
+		<ellipse cx="12" cy="5" rx="9" ry="3" />
+		<path d="M3 5v14a9 3 0 0 0 18 0V5" />
+		<path d="M3 12a9 3 0 0 0 18 0" />
+	{:else if name === 'lock'}
+		<rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+		<path d="M7 11V7a5 5 0 0 1 10 0v4" />
+	{:else if name === 'minimize'}
+		<polyline points="4 14 10 14 10 20" />
+		<polyline points="20 10 14 10 14 4" />
+		<line x1="14" y1="10" x2="21" y2="3" />
+		<line x1="3" y1="21" x2="10" y2="14" />
+	{:else if name === 'swap'}
+		<polyline points="17 1 21 5 17 9" />
+		<path d="M3 11V9a4 4 0 0 1 4-4h14" />
+		<polyline points="7 23 3 19 7 15" />
+		<path d="M21 13v2a4 4 0 0 1-4 4H3" />
 	{/if}
 </svg>
