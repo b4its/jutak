@@ -554,6 +554,24 @@
 		pushLog('SYS', 'Hasil serangan direset untuk IP ini.');
 	}
 
+	function clearQueue() {
+		if (isRunning || items.length === 0) return;
+		if (persistTimer) {
+			clearTimeout(persistTimer);
+			persistTimer = null;
+		}
+		items = [];
+		storedResults = {};
+		clearStoredAttackResults(clientIp);
+		filter = 'all';
+		searchTerm = '';
+		page = 1;
+		currentUrl = '';
+		runError = null;
+		pushLog('SYS', 'Attack queue dibersihkan.');
+		notify('info', 'QUEUE CLEARED', 'Attack queue dikosongkan. Klik SCAN TARGETS untuk memuat ulang.', 3000);
+	}
+
 	onMount(() => {
 		void loadSessions().then(() => loadTargets({ silent: true }));
 	});
@@ -871,6 +889,16 @@
 					<CyberIcon name="lock" size={11} />
 					ISOLATED {clientIp || '—'}
 				</span>
+				<button
+					type="button"
+					class="cyber-btn cyber-btn-danger clear-queue-btn"
+					onclick={clearQueue}
+					disabled={isRunning || counts.total === 0}
+					title="Bersihkan seluruh target dari Attack Queue"
+				>
+					<CyberIcon name="trash" size={13} />
+					<span>BERSIHKAN QUEUE</span>
+				</button>
 			</div>
 		</div>
 
@@ -1091,6 +1119,12 @@
 	.hero-badges,
 	.queue-header-right {
 		gap: 0.45rem;
+	}
+
+	.clear-queue-btn {
+		padding: 0.28rem 0.6rem;
+		font-size: 0.68rem;
+		min-height: 0;
 	}
 
 	.ip-badge,
