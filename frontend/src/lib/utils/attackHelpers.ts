@@ -69,14 +69,25 @@ export interface RustStoredFileMeta {
 	original_name: string;
 	stored_path: string;
 	relative_path: string;
+	client_ip: string;
+	session: string;
 	file_type: string;
 	bytes: number;
 	sha256: string;
 }
 
+export interface RustUploadSessionResponse {
+	ok: boolean;
+	client_ip: string;
+	session: string;
+	session_number: number;
+}
+
 export interface RustUploadBatchResponse {
 	ok: boolean;
+	client_ip: string;
 	session: string;
+	session_number: number;
 	target_dir: string;
 	type_dirs?: string[];
 	uploaded_count: number;
@@ -90,6 +101,9 @@ export interface RustUploadBatchResponse {
 }
 
 export interface ParallelUploadProgress {
+	clientIp: string;
+	session: string;
+	sessionNumber: number;
 	uploadedFiles: number;
 	failedFiles: number;
 	uploadedBytes: number;
@@ -108,15 +122,32 @@ export interface ParallelUploadProgress {
 export interface MediaEntryInfo {
 	relative_path: string;
 	filename: string;
+	client_ip: string;
+	session: string;
+	session_number: number;
 	file_type: 'csv' | 'json' | string;
 	category: 'source' | 'merged' | string;
 	size: number;
 	modified_ms: number;
 }
 
+export interface SessionInventoryInfo {
+	client_ip: string;
+	session: string;
+	session_number: number;
+	csv_count: number;
+	json_count: number;
+	merged_count: number;
+	total_bytes: number;
+}
+
 export interface MediaListResponse {
 	ok: boolean;
 	media_dir: string;
+	client_ip: string;
+	next_session: string;
+	next_session_number: number;
+	sessions: SessionInventoryInfo[];
 	count: number;
 	has_more: boolean;
 	total_matching: number;
@@ -128,10 +159,14 @@ export interface MediaListResponse {
 }
 
 export type MergeMode = 'csv' | 'json' | 'all_to_json' | 'all_to_csv';
+export type MergeScope = 'ip' | 'session' | 'all';
 
 export interface MergeRequest {
 	mode: MergeMode;
 	paths?: string[];
+	scope?: MergeScope;
+	session?: string;
+	client_ip?: string;
 	include_source?: boolean;
 	deduplicate?: boolean;
 	skip_invalid?: boolean;
@@ -141,6 +176,8 @@ export interface MergeRequest {
 export interface MergeResponse {
 	ok: boolean;
 	mode: MergeMode | string;
+	client_ip: string;
+	session: string;
 	output_format: 'csv' | 'json';
 	stored_file: RustStoredFileMeta;
 	source_file_count: number;
@@ -550,9 +587,22 @@ function formatBatchHttpError(
 	return `Batch #${batchIndex + 1} (HTTP ${status}): ${detail.slice(0, 140)}`;
 }
 
+export async function allocateUploadSession(
+	signal?: AbortSignal
+): Promise<RustUploadSessionResponse> {
+	const res = await fetch('/api/upload/session', {
+		method: 'POST',
+		signal
+	});
+	if (!res.ok) {
+		throw new Error(await extractApiErrorMessage(res, 'Failed allocating incremental upload session'));
+	}
+	return (await res.json()) as RustUploadSessionResponse;
+}
+
 export async function uploadFilesInParallel(
 	items: AttachedFileItem[],
-	session: string,
+	session?: string,
 	options?: {
 		concurrency?: number;
 		signal?: AbortSignal;
@@ -564,6 +614,17 @@ export async function uploadFilesInParallel(
 	const totalBytes = items.reduce((acc, f) => acc + f.size, 0);
 	const concurrency = Math.max(1, Math.min(options?.concurrency ?? 6, batches.length || 1));
 	const startedAt = performance.now();
+
+	let resolvedClientIp = '';
+	let resolvedSession = session && /^sesi[1-9][0-9]*$/.test(session) ? session : '';
+	let resolvedSessionNumber = resolvedSession ? Number(resolvedSession.slice(4)) : 0;
+
+	if (!resolvedSession && items.length > 0) {
+		const allocated = await allocateUploadSession(options?.signal);
+		resolvedClientIp = allocated.client_ip;
+		resolvedSession = allocated.session;
+		resolvedSessionNumber = allocated.session_number;
+	}
 
 	let cursor = 0;
 	let uploadedFiles = 0;
@@ -581,6 +642,9 @@ export async function uploadFilesInParallel(
 		const elapsedSecs = Math.max((performance.now() - startedAt) / 1000, 0.001);
 		const throughputMbS = Math.round(((uploadedBytes / (1024 * 1024)) / elapsedSecs) * 100) / 100;
 		options?.onProgress?.({
+			clientIp: resolvedClientIp,
+			session: resolvedSession,
+			sessionNumber: resolvedSessionNumber,
 			uploadedFiles,
 			failedFiles,
 			uploadedBytes,
@@ -605,17 +669,23 @@ export async function uploadFilesInParallel(
 			const batchIndex = cursor++;
 			const batch = batches[batchIndex];
 			const formData = new FormData();
-			formData.append('session', session);
+			if (resolvedSession) {
+				formData.append('session', resolvedSession);
+			}
 
 			for (const item of batch) {
 				const sendName = item.relativePath || item.name;
 				formData.append('files', item.file, sendName);
 			}
 
-			const query = new URLSearchParams({ session });
+			const query = new URLSearchParams();
+			if (resolvedSession) {
+				query.set('session', resolvedSession);
+			}
+			const qs = query.toString();
 			let res: Response;
 			try {
-				res = await fetch(`/api/upload?${query.toString()}`, {
+				res = await fetch(qs ? `/api/upload?${qs}` : '/api/upload', {
 					method: 'POST',
 					body: formData,
 					signal: options?.signal
@@ -653,6 +723,9 @@ export async function uploadFilesInParallel(
 			}
 
 			const payload = (await res.json()) as RustUploadBatchResponse;
+			if (payload.client_ip) resolvedClientIp = payload.client_ip;
+			if (payload.session) resolvedSession = payload.session;
+			if (payload.session_number) resolvedSessionNumber = payload.session_number;
 			uploadedFiles += payload.uploaded_count;
 			failedFiles += payload.failed_count;
 			uploadedBytes += payload.total_bytes;
@@ -687,6 +760,9 @@ export async function uploadFilesInParallel(
 
 	const elapsedSecs = Math.max((performance.now() - startedAt) / 1000, 0.001);
 	return {
+		clientIp: resolvedClientIp,
+		session: resolvedSession,
+		sessionNumber: resolvedSessionNumber,
 		uploadedFiles,
 		failedFiles,
 		uploadedBytes,
@@ -723,12 +799,16 @@ async function extractApiErrorMessage(res: Response, fallback: string): Promise<
 }
 
 export async function fetchMediaList(options?: {
+	ip?: string;
+	session?: string;
 	type?: 'csv' | 'json' | 'merged' | 'source';
 	offset?: number;
 	limit?: number;
 	signal?: AbortSignal;
 }): Promise<MediaListResponse> {
 	const params = new URLSearchParams();
+	if (options?.ip) params.set('ip', options.ip);
+	if (options?.session) params.set('session', options.session);
 	if (options?.type) params.set('type', options.type);
 	if (options?.offset !== undefined) params.set('offset', String(options.offset));
 	if (options?.limit !== undefined) params.set('limit', String(options.limit));
@@ -824,7 +904,6 @@ export async function resolveEditorUploadFilename(
 
 export async function uploadTextEditorPayload(
 	content: string,
-	sessionTag: string,
 	selector: FormatSelector,
 	signal?: AbortSignal
 ): Promise<{
@@ -833,14 +912,11 @@ export async function uploadTextEditorPayload(
 	response: RustUploadBatchResponse;
 }> {
 	const { filename, format } = await resolveEditorUploadFilename(content, selector);
-	const session = sessionTag.trim() || 'session-alpha-01';
 	const file = new File([content], filename, { type: format.mime });
 	const formData = new FormData();
-	formData.append('session', session);
 	formData.append('files', file, filename);
 
-	const query = new URLSearchParams({ session });
-	const res = await fetch(`/api/upload?${query.toString()}`, {
+	const res = await fetch('/api/upload', {
 		method: 'POST',
 		body: formData,
 		signal

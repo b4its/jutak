@@ -70,6 +70,7 @@ function createApiProxy(): Record<string, string | ProxyOptions> {
 		'/api': {
 			target: backendTarget,
 			changeOrigin: true,
+			xfwd: true,
 			configure: (proxy) => {
 				const emitter = proxy as unknown as ProxyErrorEventTarget;
 				emitter.on?.('error', (err, _req, res) => {
