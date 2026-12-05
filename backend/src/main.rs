@@ -1,4 +1,5 @@
 mod attack;
+mod flood;
 mod merge;
 mod storage;
 
@@ -6,6 +7,7 @@ use crate::attack::{
     AttackProbeRequest, AttackProbeResponse, AttackService, AttackTargetsRequest,
     AttackTargetsResponse,
 };
+use crate::flood::{AttackRunRequest, AttackRunResponse, FloodEngine};
 use crate::merge::{
     MAX_PREVIEW_BYTES, MergeLinkAudit, MergeMode, MergeOptions, merge_files_blocking,
     truncate_utf8_preview,
@@ -94,6 +96,7 @@ where
 struct AppState {
     storage: MediaStorage,
     attack: AttackService,
+    flood: FloodEngine,
     max_concurrent_io: usize,
 }
 
@@ -303,6 +306,7 @@ async fn main() {
         .await
         .expect("Failed to initialize media upload directory");
     let attack = AttackService::new().expect("Failed to initialize attack HTTP client");
+    let flood = FloodEngine::new().expect("Failed to initialize flood HTTP client");
 
     info!(
         media_dir = %storage.root_dir.display(),
@@ -314,6 +318,7 @@ async fn main() {
     let state = AppState {
         storage,
         attack,
+        flood,
         max_concurrent_io,
     };
 
@@ -355,6 +360,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/merge", post(merge_handler))
         .route("/api/attack/targets", post(attack_targets_handler))
         .route("/api/attack/probe", post(attack_probe_handler))
+        .route("/api/attack/run", post(attack_run_handler))
         .layer(DefaultBodyLimit::disable())
         .layer(cors)
         .with_state(state)
@@ -1061,6 +1067,26 @@ async fn attack_probe_handler(
     Json(response)
 }
 
+async fn attack_run_handler(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Json(req): Json<AttackRunRequest>,
+) -> Json<AttackRunResponse> {
+    let mode = req.mode.as_str().to_string();
+    let response = state.flood.run(req).await;
+    info!(
+        client_ip = %client_ip,
+        mode = %mode,
+        url = %response.url,
+        sent = response.sent,
+        bytes_sent = response.bytes_sent,
+        errors = response.errors,
+        findings = response.findings.len(),
+        "Attack run finished"
+    );
+    Json(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1079,6 +1105,7 @@ mod tests {
         let state = AppState {
             storage: storage.clone(),
             attack: AttackService::new().unwrap(),
+            flood: FloodEngine::new().unwrap(),
             max_concurrent_io: 64,
         };
         let app = build_router(state);
@@ -1226,6 +1253,7 @@ mod tests {
         let state = AppState {
             storage: storage.clone(),
             attack: AttackService::new().unwrap(),
+            flood: FloodEngine::new().unwrap(),
             max_concurrent_io: 16,
         };
         let app = build_router(state);
@@ -1351,6 +1379,7 @@ mod tests {
         let state = AppState {
             storage: storage.clone(),
             attack: AttackService::new().unwrap(),
+            flood: FloodEngine::new().unwrap(),
             max_concurrent_io: 16,
         };
         let app = build_router(state);

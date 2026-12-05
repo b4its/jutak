@@ -416,7 +416,7 @@ fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
     }
 }
 
-async fn validate_attack_url(raw: &str) -> Result<Url, (&'static str, String)> {
+pub(crate) async fn validate_attack_url(raw: &str) -> Result<Url, (&'static str, String)> {
     if raw.is_empty() {
         return Err(("invalid_url", "URL is empty".to_string()));
     }
@@ -506,7 +506,7 @@ async fn validate_attack_url(raw: &str) -> Result<Url, (&'static str, String)> {
     Ok(parsed)
 }
 
-fn is_public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             !(v4.is_private()
