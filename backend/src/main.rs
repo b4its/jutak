@@ -898,7 +898,7 @@ async fn media_file_handler(
     let max_bytes = query
         .max_bytes
         .unwrap_or(MAX_PREVIEW_BYTES)
-        .clamp(1024, 16 * 1024 * 1024);
+        .clamp(1024, 64 * 1024 * 1024);
 
     let file = tokio::fs::File::open(&canonical).await.map_err(|e| {
         err_response(
@@ -1539,7 +1539,7 @@ mod tests {
         assert_eq!(prev_json["filename"], "rekap-gabungan-imphnen.csv");
         assert!(prev_json["content"].as_str().unwrap().contains("id,name,tag,tier"));
 
-        // Large file (>2 MB) respects max_bytes up to 16 MB for full preview expansion
+        // Large file (>2 MB) respects max_bytes up to 64 MB for full preview expansion
         let big_rows: String = (0..120_000)
             .map(|idx| format!("{idx},row-{idx},ok\n"))
             .collect();
@@ -1552,7 +1552,7 @@ mod tests {
         let (big_prev_status, _, big_prev_body) = send_http_request_with_ip(
             addr,
             "GET",
-            &format!("/api/media/file?path={}&max_bytes=16777216", saved_big.relative_path),
+            &format!("/api/media/file?path={}&max_bytes=67108864", saved_big.relative_path),
             client_ip,
             None,
         )

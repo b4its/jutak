@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-pub const MAX_PREVIEW_BYTES: usize = 512 * 1024;
+pub const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeMode {
