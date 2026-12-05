@@ -41,7 +41,8 @@
 		| 'database'
 		| 'lock'
 		| 'minimize'
-		| 'swap';
+		| 'swap'
+		| 'edit';
 
 	interface Props {
 		name: IconName;
@@ -216,5 +217,8 @@
 		<path d="M3 11V9a4 4 0 0 1 4-4h14" />
 		<polyline points="7 23 3 19 7 15" />
 		<path d="M21 13v2a4 4 0 0 1-4 4H3" />
+	{:else if name === 'edit'}
+		<path d="M12 20h9" />
+		<path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z" />
 	{/if}
 </svg>

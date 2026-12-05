@@ -167,6 +167,7 @@ export interface MergeRequest {
 	scope?: MergeScope;
 	session?: string;
 	client_ip?: string;
+	output_name?: string;
 	include_source?: boolean;
 	deduplicate?: boolean;
 	skip_invalid?: boolean;
@@ -208,6 +209,12 @@ export interface DeleteMediaResponse {
 	deleted_count: number;
 	deleted: string[];
 	errors: string[];
+}
+
+export interface RenameMediaResponse {
+	ok: boolean;
+	old_relative_path: string;
+	entry: MediaEntryInfo;
 }
 
 export interface UploaderAggregateAnalysis {
@@ -854,6 +861,23 @@ export async function fetchMediaFilePreview(
 export function getMediaDownloadUrl(path: string): string {
 	const params = new URLSearchParams({ path, download: 'true' });
 	return `/api/media/file?${params.toString()}`;
+}
+
+export async function renameMediaFile(
+	path: string,
+	newName: string,
+	signal?: AbortSignal
+): Promise<RenameMediaResponse> {
+	const res = await fetch('/api/media/rename', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ path, new_name: newName }),
+		signal
+	});
+	if (!res.ok) {
+		throw new Error(await extractApiErrorMessage(res, 'Failed renaming media file'));
+	}
+	return (await res.json()) as RenameMediaResponse;
 }
 
 export async function deleteMediaFiles(
