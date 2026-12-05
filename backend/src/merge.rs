@@ -4,6 +4,333 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
+pub const MAX_COMPETITION_LINK_LEN: usize = 300;
+
+const LINK_FIELD_PRIORITY: &[&str] = &[
+    "link",
+    "url_domain",
+    "url_domain_tujuan",
+    "url_terbaik",
+    "source_link",
+    "url",
+    "website",
+    "bentuk_catat",
+    "domain",
+    "seed_domain",
+    "seed_domain_dugaan",
+];
+
+const MAX_DUPLICATE_LINK_SAMPLES: usize = 100;
+
+const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.id", "or.id", "ac.id", "go.id", "net.id", "web.id", "my.id", "sch.id", "biz.id",
+    "ponpes.id", "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp",
+    "ne.jp", "or.jp", "com.sg", "com.my", "com.br", "com.tw", "com.hk",
+];
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct DuplicateLinkSample {
+    pub canonical: String,
+    pub total_occurrences: usize,
+    pub first_row: usize,
+    pub duplicate_rows: Vec<usize>,
+    pub raw_examples: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct MergeLinkAudit {
+    pub checked_records: usize,
+    pub unique_links: usize,
+    pub unique_registered_domains: usize,
+    pub duplicate_rows_found: usize,
+    pub duplicate_links_removed: usize,
+    pub domain_farm_duplicates_found: usize,
+    pub domain_farm_removed: usize,
+    pub invalid_rule_rows: usize,
+    pub missing_scheme_rows: usize,
+    pub sample_duplicates: Vec<DuplicateLinkSample>,
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Canonicalizes a link or domain according to competition duplicate rules:
+/// strips `http://` / `https://`, strips leading `www.`, lowercases domain only,
+/// preserves path case sensitivity, drops `?query` and `#fragment`, and strips trailing `/`.
+pub fn canonicalize_competition_link(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let after_scheme = strip_prefix_ignore_ascii_case(trimmed, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "http://"))
+        .unwrap_or(trimmed);
+
+    let before_qf = match after_scheme.find(['?', '#']) {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
+    };
+
+    let (raw_host, raw_path) = match before_qf.find('/') {
+        Some(idx) => (&before_qf[..idx], &before_qf[idx..]),
+        None => (before_qf, ""),
+    };
+
+    let host_no_www = strip_prefix_ignore_ascii_case(raw_host, "www.").unwrap_or(raw_host);
+    let mut out = String::with_capacity(host_no_www.len() + raw_path.len());
+    out.push_str(&host_no_www.to_ascii_lowercase());
+    out.push_str(raw_path);
+    out.trim_end_matches('/').to_string()
+}
+
+/// Extracts the registrable apex/root domain for Hackathon 303 Domain Farm checks
+/// (e.g., `a.slot123.xyz` and `b.slot123.xyz` both collapse to `slot123.xyz`).
+pub fn extract_registered_domain(raw: &str) -> String {
+    let canonical = canonicalize_competition_link(raw);
+    if canonical.is_empty() {
+        return String::new();
+    }
+    let host_port = canonical.split('/').next().unwrap_or("");
+    let bare = host_port
+        .rsplit('@')
+        .next()
+        .unwrap_or(host_port)
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if bare.parse::<std::net::Ipv4Addr>().is_ok() {
+        return bare.to_string();
+    }
+    let labels: Vec<&str> = bare.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return bare.to_string();
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) && labels.len() >= 3 {
+        format!("{}.{}", labels[labels.len() - 3], last_two)
+    } else {
+        last_two
+    }
+}
+
+pub fn check_competition_link_rules(raw: &str) -> (bool, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (false, false);
+    }
+
+    let (has_http_scheme, after_scheme) =
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
+            (true, rest)
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
+            (true, rest)
+        } else {
+            if trimmed.contains("://")
+                || strip_prefix_ignore_ascii_case(trimmed, "javascript:").is_some()
+                || strip_prefix_ignore_ascii_case(trimmed, "data:").is_some()
+                || strip_prefix_ignore_ascii_case(trimmed, "mailto:").is_some()
+            {
+                return (false, false);
+            }
+            (false, trimmed)
+        };
+
+    if trimmed.chars().count() > MAX_COMPETITION_LINK_LEN
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return (false, has_http_scheme);
+    }
+
+    let before_qf = match after_scheme.find(['?', '#']) {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
+    };
+    let authority = before_qf.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return (false, has_http_scheme);
+    }
+    if authority.contains(':') {
+        return (false, has_http_scheme);
+    }
+
+    let host = authority.to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host.chars().all(|c| c.is_ascii_digit())
+    {
+        return (false, has_http_scheme);
+    }
+
+    let valid_host = host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+                && lbl
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || !c.is_ascii())
+        });
+
+    (valid_host, has_http_scheme)
+}
+
+#[derive(Default)]
+struct LinkAuditTracker {
+    checked_records: usize,
+    duplicate_rows_found: usize,
+    duplicate_links_removed: usize,
+    domain_farm_duplicates_found: usize,
+    domain_farm_removed: usize,
+    invalid_rule_rows: usize,
+    missing_scheme_rows: usize,
+    seen: HashMap<String, (usize, Option<usize>)>,
+    seen_apex: HashSet<String>,
+    samples: Vec<DuplicateLinkSample>,
+    candidate_seq: usize,
+}
+
+impl LinkAuditTracker {
+    /// Inspects one record's link; returns `true` if record should be kept in merged output.
+    fn visit(
+        &mut self,
+        raw_link: Option<&str>,
+        deduplicate_by_link: bool,
+        deduplicate_domain_farm: bool,
+    ) -> bool {
+        let Some(raw) = raw_link.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        self.candidate_seq += 1;
+        let row_num = self.candidate_seq;
+        self.checked_records += 1;
+
+        let (struct_ok, has_scheme) = check_competition_link_rules(raw);
+        if !struct_ok {
+            self.invalid_rule_rows += 1;
+        }
+        if !has_scheme {
+            self.missing_scheme_rows += 1;
+        }
+
+        let canonical = canonicalize_competition_link(raw);
+        if canonical.is_empty() {
+            return true;
+        }
+
+        let apex = extract_registered_domain(&canonical);
+        let is_exact_dup = if let Some((first_row, sample_slot)) = self.seen.get_mut(&canonical) {
+            self.duplicate_rows_found += 1;
+            if let Some(existing_idx) = *sample_slot {
+                let sample = &mut self.samples[existing_idx];
+                sample.total_occurrences += 1;
+                if sample.duplicate_rows.len() < 12 {
+                    sample.duplicate_rows.push(row_num);
+                }
+                if sample.raw_examples.len() < 4 && !sample.raw_examples.iter().any(|x| x == raw) {
+                    sample.raw_examples.push(raw.to_string());
+                }
+            } else if self.samples.len() < MAX_DUPLICATE_LINK_SAMPLES {
+                let new_idx = self.samples.len();
+                self.samples.push(DuplicateLinkSample {
+                    canonical: canonical.clone(),
+                    total_occurrences: 2,
+                    first_row: *first_row,
+                    duplicate_rows: vec![row_num],
+                    raw_examples: vec![raw.to_string()],
+                });
+                *sample_slot = Some(new_idx);
+            }
+            true
+        } else {
+            if self.samples.capacity() == 0 {
+                self.samples.reserve(32);
+            }
+            self.seen.insert(canonical, (row_num, None));
+            false
+        };
+
+        let is_apex_dup = !apex.is_empty() && !self.seen_apex.insert(apex);
+        if is_apex_dup && !is_exact_dup {
+            self.domain_farm_duplicates_found += 1;
+        }
+
+        if is_exact_dup && deduplicate_by_link {
+            self.duplicate_links_removed += 1;
+            return false;
+        }
+        if is_apex_dup && deduplicate_domain_farm {
+            self.domain_farm_removed += 1;
+            return false;
+        }
+        true
+    }
+
+    fn finish(self) -> MergeLinkAudit {
+        MergeLinkAudit {
+            checked_records: self.checked_records,
+            unique_links: self.seen.len(),
+            unique_registered_domains: self.seen_apex.len(),
+            duplicate_rows_found: self.duplicate_rows_found,
+            duplicate_links_removed: self.duplicate_links_removed,
+            domain_farm_duplicates_found: self.domain_farm_duplicates_found,
+            domain_farm_removed: self.domain_farm_removed,
+            invalid_rule_rows: self.invalid_rule_rows,
+            missing_scheme_rows: self.missing_scheme_rows,
+            sample_duplicates: self.samples,
+        }
+    }
+}
+
+fn find_link_column_order(headers: &[String]) -> Vec<usize> {
+    let mut cols = Vec::new();
+    for target in LINK_FIELD_PRIORITY {
+        if let Some(pos) = headers
+            .iter()
+            .position(|h| h.trim().eq_ignore_ascii_case(target))
+        {
+            cols.push(pos);
+        }
+    }
+    cols
+}
+
+fn extract_link_from_row<'a>(row: &'a [String], col_order: &[usize]) -> Option<&'a str> {
+    for &idx in col_order {
+        if let Some(val) = row.get(idx) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn extract_link_from_json_item(item: &Value) -> Option<String> {
+    let obj = item.as_object()?;
+    for target in LINK_FIELD_PRIORITY {
+        for (k, v) in obj {
+            if k.trim().eq_ignore_ascii_case(target)
+                && let Some(s) = v.as_str()
+            {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeMode {
@@ -55,6 +382,8 @@ impl MergeMode {
 pub struct MergeOptions {
     pub include_source: bool,
     pub deduplicate: bool,
+    pub deduplicate_by_link: bool,
+    pub deduplicate_domain_farm: bool,
     pub skip_invalid: bool,
     pub pretty_json: bool,
 }
@@ -64,6 +393,8 @@ impl Default for MergeOptions {
         Self {
             include_source: false,
             deduplicate: false,
+            deduplicate_by_link: false,
+            deduplicate_domain_farm: false,
             skip_invalid: true,
             pretty_json: true,
         }
@@ -84,6 +415,7 @@ pub struct MergeResultPayload {
     pub fields: Vec<String>,
     pub preview_text: String,
     pub preview_truncated: bool,
+    pub link_audit: MergeLinkAudit,
 }
 
 fn strip_bom(raw: &str) -> &str {
@@ -466,6 +798,8 @@ fn merge_into_csv(
     write_csv_row(&mut csv_out, &final_headers);
 
     let mut seen_rows: HashSet<Vec<String>> = HashSet::new();
+    let mut link_tracker = LinkAuditTracker::default();
+    let link_col_order = find_link_column_order(&global_headers);
     let mut record_count = 0usize;
     let data_col_count = global_headers.len();
 
@@ -481,6 +815,14 @@ fn merge_into_csv(
             continue;
         }
 
+        if !link_tracker.visit(
+            extract_link_from_row(&data_row, &link_col_order),
+            options.deduplicate_by_link,
+            options.deduplicate_domain_farm,
+        ) {
+            continue;
+        }
+
         record_count += 1;
         if source_col_name.is_some() {
             let mut full_row = Vec::with_capacity(data_col_count + 1);
@@ -492,6 +834,7 @@ fn merge_into_csv(
         }
     }
 
+    let link_audit = link_tracker.finish();
     let bytes = csv_out.into_bytes();
     let (preview_text, preview_truncated) = truncate_utf8_preview(&bytes, MAX_PREVIEW_BYTES);
     let field_count = final_headers.len();
@@ -510,6 +853,7 @@ fn merge_into_csv(
         fields,
         preview_text,
         preview_truncated,
+        link_audit,
     })
 }
 
@@ -520,6 +864,7 @@ fn merge_into_json(
 ) -> Result<MergeResultPayload, String> {
     let mut merged_items: Vec<Value> = Vec::new();
     let mut seen_canonical: HashSet<String> = HashSet::new();
+    let mut link_tracker = LinkAuditTracker::default();
     let mut field_set: Vec<String> = Vec::new();
     let mut field_seen: HashSet<String> = HashSet::new();
     let mut merged_files: Vec<String> = Vec::new();
@@ -531,6 +876,15 @@ fn merge_into_json(
             if !seen_canonical.insert(key) {
                 return;
             }
+        }
+
+        let extracted = extract_link_from_json_item(&item);
+        if !link_tracker.visit(
+            extracted.as_deref(),
+            options.deduplicate_by_link,
+            options.deduplicate_domain_farm,
+        ) {
+            return;
         }
 
         if options.include_source {
@@ -654,6 +1008,7 @@ fn merge_into_json(
         return Err(first_err);
     }
 
+    let link_audit = link_tracker.finish();
     let root = Value::Array(merged_items);
     let bytes = if options.pretty_json {
         serde_json::to_vec_pretty(&root)
@@ -679,6 +1034,7 @@ fn merge_into_json(
         fields: field_set.into_iter().take(128).collect(),
         preview_text,
         preview_truncated,
+        link_audit,
     })
 }
 
@@ -721,8 +1077,7 @@ mod tests {
             MergeOptions {
                 include_source: true,
                 deduplicate: false,
-                skip_invalid: true,
-                pretty_json: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -770,8 +1125,7 @@ mod tests {
             MergeOptions {
                 include_source: true,
                 deduplicate: true,
-                skip_invalid: true,
-                pretty_json: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -900,6 +1254,124 @@ mod tests {
         assert_eq!(res.record_count, 2);
         assert_eq!(res.field_count, 47);
         assert_eq!(res.fields.len(), 47);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonicalizes_and_validates_competition_links_accurately() {
+        assert_eq!(
+            canonicalize_competition_link("https://www.TokoBudi.id/"),
+            "tokobudi.id"
+        );
+        assert_eq!(
+            canonicalize_competition_link("tokobudi.id"),
+            "tokobudi.id"
+        );
+        assert_eq!(
+            canonicalize_competition_link("http://TOKOBUDI.id/?utm=ig#promo"),
+            "tokobudi.id"
+        );
+        assert_eq!(
+            canonicalize_competition_link("tokobudi.id/produk"),
+            "tokobudi.id/produk"
+        );
+        assert_eq!(
+            canonicalize_competition_link("https://www.TokoBudi.id/Produk/"),
+            "tokobudi.id/Produk"
+        );
+        assert_eq!(
+            canonicalize_competition_link("blog.tokobudi.id"),
+            "blog.tokobudi.id"
+        );
+
+        assert_eq!(
+            check_competition_link_rules("https://www.TokoBudi.id/"),
+            (true, true)
+        );
+        assert_eq!(
+            check_competition_link_rules("tokobudi.id/produk"),
+            (true, false)
+        );
+        assert_eq!(
+            check_competition_link_rules("https://tokobudi.id:8443/"),
+            (false, true)
+        );
+        assert_eq!(
+            check_competition_link_rules("https://user:pass@tokobudi.id/"),
+            (false, true)
+        );
+        assert_eq!(
+            check_competition_link_rules("http://127.0.0.1/slot"),
+            (false, true)
+        );
+        assert_eq!(
+            check_competition_link_rules("http://localhost/test"),
+            (false, true)
+        );
+        let too_long = format!("https://{}.com", "a".repeat(300));
+        assert_eq!(check_competition_link_rules(&too_long), (false, true));
+    }
+
+    #[test]
+    fn deduplicates_merged_records_by_canonical_competition_link() {
+        let dir = make_temp_dir("link-dedup");
+        let csv_file = dir.join("links.csv");
+        let json_file = dir.join("extra.json");
+
+        fs::write(
+            &csv_file,
+            "link,catatan\nhttps://www.TokoBudi.id/,first\nhttp://TOKOBUDI.id/?utm=ig#promo,dup1\nhttps://tokobudi.id/Produk,case-sensitive path\nhttps://tokobudi.id/produk,lower path\n",
+        )
+        .unwrap();
+        fs::write(
+            &json_file,
+            "[{\"link\":\"tokobudi.id\",\"catatan\":\"dup2\"},{\"link\":\"https://blog.tokobudi.id/\",\"catatan\":\"sub\"},{\"link\":\"http://127.0.0.1/bad\",\"catatan\":\"ip\"}]",
+        )
+        .unwrap();
+
+        let files = vec![
+            ("csv/links.csv".to_string(), csv_file),
+            ("json/extra.json".to_string(), json_file),
+        ];
+
+        let audited =
+            merge_files_blocking(MergeMode::AllToJson, &files, MergeOptions::default()).unwrap();
+        assert_eq!(audited.record_count, 7);
+        assert_eq!(audited.link_audit.checked_records, 7);
+        assert_eq!(audited.link_audit.unique_links, 5);
+        assert_eq!(audited.link_audit.duplicate_rows_found, 2);
+        assert_eq!(audited.link_audit.duplicate_links_removed, 0);
+        assert_eq!(audited.link_audit.invalid_rule_rows, 1);
+
+        let deduped = merge_files_blocking(
+            MergeMode::AllToJson,
+            &files,
+            MergeOptions {
+                deduplicate_by_link: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(deduped.record_count, 5);
+        assert_eq!(deduped.link_audit.duplicate_links_removed, 2);
+
+        // Domain Farm deduplication: blog.tokobudi.id & tokobudi.id share root tokobudi.id
+        let apex_deduped = merge_files_blocking(
+            MergeMode::AllToJson,
+            &files,
+            MergeOptions {
+                deduplicate_by_link: true,
+                deduplicate_domain_farm: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(extract_registered_domain("https://a.slot123.xyz/"), "slot123.xyz");
+        assert_eq!(extract_registered_domain("https://sub.tokobudi.co.id/path"), "tokobudi.co.id");
+        assert_eq!(apex_deduped.link_audit.unique_registered_domains, 2);
+        assert_eq!(apex_deduped.link_audit.domain_farm_removed, 3);
+        assert_eq!(apex_deduped.record_count, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

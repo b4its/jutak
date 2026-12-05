@@ -2,7 +2,8 @@ mod merge;
 mod storage;
 
 use crate::merge::{
-    MAX_PREVIEW_BYTES, MergeMode, MergeOptions, merge_files_blocking, truncate_utf8_preview,
+    MAX_PREVIEW_BYTES, MergeLinkAudit, MergeMode, MergeOptions, merge_files_blocking,
+    truncate_utf8_preview,
 };
 use crate::storage::{MediaEntryInfo, MediaStorage, SessionInventoryInfo, StoredFileMeta};
 use axum::body::Body;
@@ -176,6 +177,10 @@ struct MergeRequest {
     include_source: bool,
     #[serde(default)]
     deduplicate: bool,
+    #[serde(default)]
+    deduplicate_by_link: bool,
+    #[serde(default)]
+    deduplicate_domain_farm: bool,
     #[serde(default = "default_true")]
     skip_invalid: bool,
     #[serde(default = "default_true")]
@@ -201,6 +206,7 @@ struct MergeResponse {
     duration_ms: u128,
     preview_text: String,
     preview_truncated: bool,
+    link_audit: MergeLinkAudit,
 }
 
 #[derive(Deserialize)]
@@ -773,6 +779,8 @@ async fn merge_handler(
     let options = MergeOptions {
         include_source: req.include_source,
         deduplicate: req.deduplicate,
+        deduplicate_by_link: req.deduplicate_by_link,
+        deduplicate_domain_farm: req.deduplicate_domain_farm,
         skip_invalid: req.skip_invalid,
         pretty_json: req.pretty_json,
     };
@@ -837,6 +845,7 @@ async fn merge_handler(
         duration_ms,
         preview_text: merge_payload.preview_text,
         preview_truncated: merge_payload.preview_truncated,
+        link_audit: merge_payload.link_audit,
     }))
 }
 
