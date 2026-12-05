@@ -858,8 +858,12 @@ export async function fetchMediaFilePreview(
 	return (await res.json()) as MediaFilePreviewResponse;
 }
 
-export function getMediaDownloadUrl(path: string): string {
+export function getMediaDownloadUrl(path: string, filename?: string): string {
 	const params = new URLSearchParams({ path, download: 'true' });
+	const trimmed = filename?.trim();
+	if (trimmed) {
+		params.set('filename', trimmed);
+	}
 	return `/api/media/file?${params.toString()}`;
 }
 
@@ -1599,20 +1603,34 @@ export function escapeHtml(raw: string): string {
 		.replaceAll("'", '&#39;');
 }
 
-function renderCsvPreviewHtml(csv: string): string {
-	const rows = parseCsvRows(csv);
+function renderCsvPreviewHtml(csv: string, isTruncated = false): string {
+	let sourceCsv = csv;
+	if (isTruncated) {
+		const lastNl = csv.lastIndexOf('\n');
+		if (lastNl > 0) {
+			sourceCsv = csv.slice(0, lastNl);
+		}
+	}
+	const rows = parseCsvRows(sourceCsv);
 	if (rows.length === 0) {
 		return '<p class="empty-msg">Empty CSV dataset</p>';
 	}
 	const headers = rows[0];
 	const bodyAll = rows.slice(1);
 	const body = bodyAll.slice(0, 150);
+	const noteParts: string[] = [];
+	if (bodyAll.length > body.length) {
+		noteParts.push(`Showing first ${body.length} of ${bodyAll.length} loaded rows`);
+	}
+	if (isTruncated) {
+		noteParts.push('Preview truncated at 512 KB — click Download for the complete CSV');
+	}
 	const truncatedNote =
-		bodyAll.length > body.length
-			? `<div class="truncate-note">Showing first ${body.length} of ${bodyAll.length} data rows</div>`
+		noteParts.length > 0
+			? `<div class="truncate-note">${escapeHtml(noteParts.join(' · '))}</div>`
 			: '';
 
-	const summary = `<div class="preview-header"><span class="preview-pill csv-pill">CSV TABLE</span><span class="meta-text">${bodyAll.length} data row(s) · ${headers.length} column(s)</span></div>`;
+	const summary = `<div class="preview-header"><span class="preview-pill csv-pill">CSV TABLE</span><span class="meta-text">${bodyAll.length} data row(s)${isTruncated ? '+' : ''} · ${headers.length} column(s)</span></div>`;
 	const thead = `<thead><tr><th class="row-idx">#</th>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>`;
 	const tbody = `<tbody>${body
 		.map(
@@ -1696,34 +1714,114 @@ function renderJsonArrayTable(items: Record<string, unknown>[]): string {
 					.join('')}</tr>`
 		)
 		.join('')}</tbody>`;
-	return `<div class="table-wrap">${`<table>${thead}${tbody}</table>`}</div>`;
+	const colNote =
+		colSet.size > cols.length
+			? `<div class="truncate-note">Showing first ${cols.length} of ${colSet.size} columns in table — expand the JSON tree below for all fields</div>`
+			: '';
+	return `<div class="table-wrap">${`<table>${thead}${tbody}</table>`}</div>${colNote}`;
 }
 
-function renderJsonPreviewHtml(raw: string): string {
+function extractCompleteJsonArrayPrefix(raw: string): unknown[] | null {
+	const cleaned = stripUtf8Bom(raw).trimStart();
+	if (!cleaned.startsWith('[')) return null;
+
+	let inString = false;
+	let escape = false;
+	let depth = 0;
+	let lastItemEnd = -1;
+	let lastComma = -1;
+
+	for (let i = 0; i < cleaned.length; i++) {
+		const ch = cleaned[i];
+		if (inString) {
+			if (escape) {
+				escape = false;
+			} else if (ch === '\\') {
+				escape = true;
+			} else if (ch === '"') {
+				inString = false;
+			}
+			continue;
+		}
+
+		if (ch === '"') {
+			inString = true;
+		} else if (ch === '{' || ch === '[') {
+			depth++;
+		} else if (ch === '}' || ch === ']') {
+			if (ch === ']' && depth === 1) {
+				try {
+					const full = JSON.parse(cleaned.slice(0, i + 1)) as unknown;
+					return Array.isArray(full) ? full : null;
+				} catch {
+					return null;
+				}
+			}
+			depth--;
+			if (depth === 1) {
+				lastItemEnd = i + 1;
+			} else if (depth < 1) {
+				break;
+			}
+		} else if (ch === ',' && depth === 1) {
+			lastComma = i;
+		}
+	}
+
+	const cutAt = Math.max(lastItemEnd, lastComma);
+	if (cutAt <= 1) return null;
+
+	try {
+		const candidate = `${cleaned.slice(0, cutAt)}]`;
+		const parsed = JSON.parse(candidate) as unknown;
+		return Array.isArray(parsed) ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+function renderJsonPayloadHtml(parsed: unknown, recoveredFromTruncated = false): string {
+	const summaryText = Array.isArray(parsed)
+		? `ARRAY · ${parsed.length}${recoveredFromTruncated ? '+' : ''} record(s)`
+		: typeof parsed === 'object' && parsed !== null
+			? `OBJECT · ${Object.keys(parsed).length} key(s)`
+			: typeof parsed;
+
+	const isObjArray =
+		Array.isArray(parsed) &&
+		parsed.length > 0 &&
+		parsed.every((item) => item && typeof item === 'object' && !Array.isArray(item));
+
+	const tableBlock = isObjArray
+		? renderJsonArrayTable(parsed as Record<string, unknown>[])
+		: '';
+	const treeHtml = renderJsonTreeNode(parsed);
+
+	const pillLabel = recoveredFromTruncated ? 'TRUNCATED PREVIEW' : 'VALID JSON';
+	const pillClass = recoveredFromTruncated ? 'csv-pill' : 'json-pill';
+	const header = `<div class="preview-header"><span class="preview-pill ${pillClass}">${pillLabel}</span><span class="meta-text">${summaryText}</span></div>`;
+	const truncatedNote = recoveredFromTruncated
+		? `<div class="truncate-note">Showing first ${Array.isArray(parsed) ? parsed.length : 1} complete record(s) from the 512 KB preview — click Download for the complete JSON file.</div>`
+		: '';
+
+	if (tableBlock) {
+		return `${header}${tableBlock}${truncatedNote}<details class="raw-tree-toggle"><summary class="meta-text">Inspect Interactive JSON Tree</summary><div class="tree-box">${treeHtml}</div></details>`;
+	}
+	return `${header}<div class="tree-box">${treeHtml}</div>${truncatedNote}`;
+}
+
+function renderJsonPreviewHtml(raw: string, isTruncated = false): string {
 	try {
 		const parsed = JSON.parse(stripUtf8Bom(raw)) as unknown;
-		const summaryText = Array.isArray(parsed)
-			? `ARRAY · ${parsed.length} record(s)`
-			: typeof parsed === 'object' && parsed !== null
-				? `OBJECT · ${Object.keys(parsed).length} key(s)`
-				: typeof parsed;
-
-		const isObjArray =
-			Array.isArray(parsed) &&
-			parsed.length > 0 &&
-			parsed.every((item) => item && typeof item === 'object' && !Array.isArray(item));
-
-		const tableBlock = isObjArray
-			? renderJsonArrayTable(parsed as Record<string, unknown>[])
-			: '';
-		const treeHtml = renderJsonTreeNode(parsed);
-
-		const header = `<div class="preview-header"><span class="preview-pill json-pill">VALID JSON</span><span class="meta-text">${summaryText}</span></div>`;
-		if (tableBlock) {
-			return `${header}${tableBlock}<details class="raw-tree-toggle"><summary class="meta-text">Inspect Interactive JSON Tree</summary><div class="tree-box">${treeHtml}</div></details>`;
-		}
-		return `${header}<div class="tree-box">${treeHtml}</div>`;
+		return renderJsonPayloadHtml(parsed, isTruncated);
 	} catch (err) {
+		if (isTruncated) {
+			const recovered = extractCompleteJsonArrayPrefix(raw);
+			if (recovered && recovered.length > 0) {
+				return renderJsonPayloadHtml(recovered, true);
+			}
+			return `<div class="preview-header"><span class="preview-pill csv-pill">TRUNCATED PREVIEW</span><span class="meta-text">Preview truncated at 512 KB — switch to Raw or click Download for complete JSON.</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
+		}
 		const reason = err instanceof Error ? err.message : 'Syntax error';
 		return `<div class="preview-header"><span class="preview-pill err-pill">INVALID JSON</span><span class="meta-text err-text">${escapeHtml(reason)}</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
 	}
@@ -1732,7 +1830,8 @@ function renderJsonPreviewHtml(raw: string): string {
 export function buildPreviewSrcDoc(
 	content: string,
 	darkCanvas: boolean,
-	forcedFormat: FormatSelector = 'auto'
+	forcedFormat: FormatSelector = 'auto',
+	isTruncated = false
 ): string {
 	const format = detectContentFormat(content, forcedFormat);
 	const analysis = analyzeCsvJsonContent(content, forcedFormat);
@@ -1905,10 +2004,10 @@ export function buildPreviewSrcDoc(
 	}
 
 	if (format.kind === 'csv') {
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderCsvPreviewHtml(content)}</body></html>`;
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderCsvPreviewHtml(content, isTruncated)}</body></html>`;
 	}
 
-	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderJsonPreviewHtml(content)}</body></html>`;
+	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderJsonPreviewHtml(content, isTruncated)}</body></html>`;
 }
 
 export function formatTimestamp(date = new Date()): string {

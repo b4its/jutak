@@ -180,7 +180,12 @@
 					class="markup-frame"
 					loading="lazy"
 					sandbox=""
-					srcdoc={buildPreviewSrcDoc(item.previewText, previewDark, item.analysis.formatKind)}
+					srcdoc={buildPreviewSrcDoc(
+						item.previewText,
+						previewDark,
+						item.analysis.formatKind,
+						item.size > 512 * 1024
+					)}
 				></iframe>
 			{/if}
 		</div>
