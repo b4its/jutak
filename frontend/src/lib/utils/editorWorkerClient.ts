@@ -1,11 +1,16 @@
 import {
 	analyzeEditorBuffer,
+	auditDatasetLinks,
 	computeSha256,
 	convertContentBetweenFormats,
+	deduplicateContentByLink,
+	findCanonicalClaimInDataset,
 	formatContentByKind,
 	minifyContentByKind,
 	renderParsedPreviewSrcDoc,
+	type CanonicalClaimMatch,
 	type DataAnalysis,
+	type DatasetLinkAudit,
 	type FormatInfo,
 	type FormatKind,
 	type FormatSelector,
@@ -28,6 +33,13 @@ export interface EditorProcessOutcome {
 	totalPreviewRows: number;
 	totalPreviewCols: number;
 	durationMs: number;
+	linkAudit: DatasetLinkAudit;
+}
+
+export interface EditorLinkAuditOutcome {
+	stale: boolean;
+	ok: boolean;
+	linkAudit: DatasetLinkAudit | null;
 }
 
 export interface EditorPageOutcome {
@@ -51,6 +63,7 @@ export function createEditorWorkerClient() {
 	let seq = 0;
 	let latestProcessId = 0;
 	let latestRenderId = 0;
+	let latestAuditId = 0;
 	const pending = new Map<number, (resp: EditorWorkerResponse) => void>();
 	let syncFallbackCache: {
 		content: string;
@@ -112,6 +125,8 @@ export function createEditorWorkerClient() {
 			rowOffset: number;
 			pageSize: number;
 			computeHash: boolean;
+			linkColumn?: string;
+			respectRejectedStatus?: boolean;
 		}): Promise<EditorProcessOutcome> {
 			const id = ++seq;
 			latestProcessId = id;
@@ -129,7 +144,8 @@ export function createEditorWorkerClient() {
 						previewSrcDoc: resp.previewSrcDoc,
 						totalPreviewRows: resp.totalPreviewRows,
 						totalPreviewCols: resp.totalPreviewCols,
-						durationMs: resp.durationMs
+						durationMs: resp.durationMs,
+						linkAudit: resp.linkAudit
 					};
 				}
 			}
@@ -150,6 +166,10 @@ export function createEditorWorkerClient() {
 						maxTreeItems: params.pageSize
 					})
 				: null;
+			const linkAudit = auditDatasetLinks(analyzed.dataset, {
+				column: params.linkColumn,
+				respectRejectedStatus: params.respectRejectedStatus
+			});
 			return {
 				stale: id !== latestProcessId,
 				formatInfo: analyzed.formatInfo,
@@ -159,7 +179,57 @@ export function createEditorWorkerClient() {
 				previewSrcDoc,
 				totalPreviewRows: analyzed.dataset.loadedRows,
 				totalPreviewCols: analyzed.dataset.loadedCols,
-				durationMs: Math.round((performance.now() - started) * 10) / 10
+				durationMs: Math.round((performance.now() - started) * 10) / 10,
+				linkAudit
+			};
+		},
+
+		async auditLinks(params: {
+			content: string;
+			formatSelector: FormatSelector;
+			linkColumn?: string;
+			respectRejectedStatus?: boolean;
+		}): Promise<EditorLinkAuditOutcome> {
+			const id = ++seq;
+			latestAuditId = id;
+
+			const promise = callWorker({
+				id,
+				type: 'audit-links',
+				linkColumn: params.linkColumn,
+				respectRejectedStatus: params.respectRejectedStatus
+			});
+			if (promise) {
+				const resp = await promise;
+				if (resp.type === 'links-audited') {
+					return {
+						stale: id !== latestAuditId,
+						ok: resp.ok,
+						linkAudit: resp.linkAudit
+					};
+				}
+			}
+
+			if (
+				!syncFallbackCache ||
+				syncFallbackCache.content !== params.content ||
+				syncFallbackCache.formatSelector !== params.formatSelector
+			) {
+				const analyzed = analyzeEditorBuffer(params.content, params.formatSelector);
+				syncFallbackCache = {
+					content: params.content,
+					formatSelector: params.formatSelector,
+					dataset: analyzed.dataset
+				};
+			}
+			const linkAudit = auditDatasetLinks(syncFallbackCache.dataset, {
+				column: params.linkColumn,
+				respectRejectedStatus: params.respectRejectedStatus
+			});
+			return {
+				stale: id !== latestAuditId,
+				ok: true,
+				linkAudit
 			};
 		},
 
@@ -219,10 +289,53 @@ export function createEditorWorkerClient() {
 			};
 		},
 
+		async checkCandidateLink(params: {
+			content: string;
+			formatSelector: FormatSelector;
+			candidate: string;
+			linkColumn?: string;
+			respectRejectedStatus?: boolean;
+		}): Promise<{ ok: boolean; match: CanonicalClaimMatch }> {
+			const id = ++seq;
+			const promise = callWorker({
+				id,
+				type: 'check-link',
+				candidate: params.candidate,
+				linkColumn: params.linkColumn,
+				respectRejectedStatus: params.respectRejectedStatus
+			});
+			if (promise) {
+				const resp = await promise;
+				if (resp.type === 'link-checked') {
+					return { ok: resp.ok, match: resp.match };
+				}
+			}
+
+			if (
+				!syncFallbackCache ||
+				syncFallbackCache.content !== params.content ||
+				syncFallbackCache.formatSelector !== params.formatSelector
+			) {
+				const analyzed = analyzeEditorBuffer(params.content, params.formatSelector);
+				syncFallbackCache = {
+					content: params.content,
+					formatSelector: params.formatSelector,
+					dataset: analyzed.dataset
+				};
+			}
+			const match = findCanonicalClaimInDataset(syncFallbackCache.dataset, params.candidate, {
+				column: params.linkColumn,
+				respectRejectedStatus: params.respectRejectedStatus
+			});
+			return { ok: true, match };
+		},
+
 		async transformBuffer(params: {
 			op: EditorTransformOp;
 			content: string;
 			kind: FormatKind;
+			linkColumn?: string;
+			respectRejectedStatus?: boolean;
 		}): Promise<EditorTransformOutcome> {
 			const id = ++seq;
 			const promise = callWorker({ id, type: 'transform', ...params });
@@ -257,6 +370,19 @@ export function createEditorWorkerClient() {
 					content: res.formatted,
 					targetKind: params.kind,
 					note: res.note
+				};
+			}
+			if (params.op === 'dedup-links') {
+				const deduped = deduplicateContentByLink(params.content, params.kind, {
+					column: params.linkColumn,
+					respectRejectedStatus: params.respectRejectedStatus
+				});
+				return {
+					op: 'dedup-links',
+					ok: deduped.ok,
+					content: deduped.content,
+					targetKind: params.kind,
+					note: deduped.note
 				};
 			}
 			const conv = convertContentBetweenFormats(params.content, params.kind);

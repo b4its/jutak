@@ -1,11 +1,16 @@
 import {
 	analyzeEditorBuffer,
+	auditDatasetLinks,
 	computeSha256,
 	convertContentBetweenFormats,
+	deduplicateContentByLink,
+	findCanonicalClaimInDataset,
 	formatContentByKind,
 	minifyContentByKind,
 	renderParsedPreviewSrcDoc,
+	type CanonicalClaimMatch,
 	type DataAnalysis,
+	type DatasetLinkAudit,
 	type FormatInfo,
 	type FormatKind,
 	type FormatSelector,
@@ -13,7 +18,7 @@ import {
 	type TextBufferMetrics
 } from '#lib/utils/attackHelpers.ts';
 
-export type EditorTransformOp = 'beautify' | 'minify' | 'convert';
+export type EditorTransformOp = 'beautify' | 'minify' | 'convert' | 'dedup-links';
 
 export type EditorWorkerRequest =
 	| {
@@ -26,6 +31,8 @@ export type EditorWorkerRequest =
 			rowOffset: number;
 			pageSize: number;
 			computeHash: boolean;
+			linkColumn?: string;
+			respectRejectedStatus?: boolean;
 	  }
 	| {
 			id: number;
@@ -36,10 +43,25 @@ export type EditorWorkerRequest =
 	  }
 	| {
 			id: number;
+			type: 'audit-links';
+			linkColumn?: string;
+			respectRejectedStatus?: boolean;
+	  }
+	| {
+			id: number;
+			type: 'check-link';
+			candidate: string;
+			linkColumn?: string;
+			respectRejectedStatus?: boolean;
+	  }
+	| {
+			id: number;
 			type: 'transform';
 			op: EditorTransformOp;
 			content: string;
 			kind: FormatKind;
+			linkColumn?: string;
+			respectRejectedStatus?: boolean;
 	  };
 
 export type EditorWorkerResponse =
@@ -54,6 +76,7 @@ export type EditorWorkerResponse =
 			totalPreviewRows: number;
 			totalPreviewCols: number;
 			durationMs: number;
+			linkAudit: DatasetLinkAudit;
 	  }
 	| {
 			id: number;
@@ -62,6 +85,18 @@ export type EditorWorkerResponse =
 			previewSrcDoc: string | null;
 			totalPreviewRows: number;
 			totalPreviewCols: number;
+	  }
+	| {
+			id: number;
+			type: 'links-audited';
+			ok: boolean;
+			linkAudit: DatasetLinkAudit | null;
+	  }
+	| {
+			id: number;
+			type: 'link-checked';
+			ok: boolean;
+			match: CanonicalClaimMatch;
 	  }
 	| {
 			id: number;
@@ -122,6 +157,52 @@ workerScope.onmessage = async (event: MessageEvent<EditorWorkerRequest>) => {
 		return;
 	}
 
+	if (msg.type === 'audit-links') {
+		if (!cached) {
+			workerScope.postMessage({
+				id: msg.id,
+				type: 'links-audited',
+				ok: false,
+				linkAudit: null
+			});
+			return;
+		}
+		const linkAudit = auditDatasetLinks(cached.dataset, {
+			column: msg.linkColumn,
+			respectRejectedStatus: msg.respectRejectedStatus
+		});
+		workerScope.postMessage({
+			id: msg.id,
+			type: 'links-audited',
+			ok: true,
+			linkAudit
+		});
+		return;
+	}
+
+	if (msg.type === 'check-link') {
+		if (!cached) {
+			workerScope.postMessage({
+				id: msg.id,
+				type: 'link-checked',
+				ok: false,
+				match: { found: false, canonical: '' }
+			});
+			return;
+		}
+		const match = findCanonicalClaimInDataset(cached.dataset, msg.candidate, {
+			column: msg.linkColumn,
+			respectRejectedStatus: msg.respectRejectedStatus
+		});
+		workerScope.postMessage({
+			id: msg.id,
+			type: 'link-checked',
+			ok: true,
+			match
+		});
+		return;
+	}
+
 	if (msg.type === 'transform') {
 		if (msg.op === 'beautify') {
 			const res = formatContentByKind(msg.content, msg.kind);
@@ -146,6 +227,22 @@ workerScope.onmessage = async (event: MessageEvent<EditorWorkerRequest>) => {
 				content: res.formatted,
 				targetKind: msg.kind,
 				note: res.note
+			});
+			return;
+		}
+		if (msg.op === 'dedup-links') {
+			const deduped = deduplicateContentByLink(msg.content, msg.kind, {
+				column: msg.linkColumn,
+				respectRejectedStatus: msg.respectRejectedStatus
+			});
+			workerScope.postMessage({
+				id: msg.id,
+				type: 'transformed',
+				op: 'dedup-links',
+				ok: deduped.ok,
+				content: deduped.content,
+				targetKind: msg.kind,
+				note: deduped.note
 			});
 			return;
 		}
@@ -209,6 +306,11 @@ workerScope.onmessage = async (event: MessageEvent<EditorWorkerRequest>) => {
 			})
 		: null;
 
+	const linkAudit = auditDatasetLinks(dataset, {
+		column: msg.linkColumn,
+		respectRejectedStatus: msg.respectRejectedStatus
+	});
+
 	const durationMs = Math.round((performance.now() - started) * 10) / 10;
 	workerScope.postMessage({
 		id: msg.id,
@@ -220,6 +322,7 @@ workerScope.onmessage = async (event: MessageEvent<EditorWorkerRequest>) => {
 		previewSrcDoc,
 		totalPreviewRows: dataset.loadedRows,
 		totalPreviewCols: dataset.loadedCols,
-		durationMs
+		durationMs,
+		linkAudit
 	});
 };

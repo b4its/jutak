@@ -171,8 +171,31 @@ export interface MergeRequest {
 	output_name?: string;
 	include_source?: boolean;
 	deduplicate?: boolean;
+	deduplicate_by_link?: boolean;
+	deduplicate_domain_farm?: boolean;
 	skip_invalid?: boolean;
 	pretty_json?: boolean;
+}
+
+export interface DuplicateLinkSample {
+	canonical: string;
+	total_occurrences: number;
+	first_row: number;
+	duplicate_rows: number[];
+	raw_examples: string[];
+}
+
+export interface MergeLinkAudit {
+	checked_records: number;
+	unique_links: number;
+	unique_registered_domains?: number;
+	duplicate_rows_found: number;
+	duplicate_links_removed: number;
+	domain_farm_duplicates_found?: number;
+	domain_farm_removed?: number;
+	invalid_rule_rows: number;
+	missing_scheme_rows: number;
+	sample_duplicates: DuplicateLinkSample[];
 }
 
 export interface MergeResponse {
@@ -193,6 +216,7 @@ export interface MergeResponse {
 	duration_ms: number;
 	preview_text: string;
 	preview_truncated: boolean;
+	link_audit?: MergeLinkAudit;
 }
 
 export interface MediaFilePreviewResponse {
@@ -270,12 +294,87 @@ export interface TextBufferMetrics {
 	maxLineLength: number;
 }
 
+export type LinkRuleIssueCode =
+	| 'empty'
+	| 'too_long'
+	| 'whitespace'
+	| 'bad_scheme'
+	| 'missing_scheme'
+	| 'has_userinfo'
+	| 'has_port'
+	| 'ip_or_localhost'
+	| 'invalid_host';
+
+export interface CompetitionLinkValidation {
+	raw: string;
+	canonical: string;
+	structurallyValid: boolean;
+	validForSubmit: boolean;
+	hasHttpScheme: boolean;
+	charLength: number;
+	issues: LinkRuleIssueCode[];
+	reasons: string[];
+}
+
+export interface DatasetDuplicateOccurrence {
+	row: number;
+	line: number;
+	raw: string;
+	sourceField: string;
+}
+
+export interface DatasetDuplicateGroup {
+	canonical: string;
+	totalCount: number;
+	firstRow: number;
+	firstLine: number;
+	firstRaw: string;
+	duplicateRows: DatasetDuplicateOccurrence[];
+	truncatedDuplicatesCount: number;
+}
+
+export interface DatasetInvalidLinkSample {
+	row: number;
+	line: number;
+	raw: string;
+	canonical: string;
+	reasons: string[];
+}
+
+export interface DatasetBentukCatatMismatch {
+	row: number;
+	line: number;
+	link: string;
+	expectedCanonical: string;
+	actualBentukCatat: string;
+}
+
+export interface DatasetLinkAudit {
+	detectedLinkColumns: string[];
+	selectedColumn: string;
+	totalRows: number;
+	checkedRows: number;
+	emptyRows: number;
+	uniqueCanonicalCount: number;
+	duplicateRowCount: number;
+	duplicateGroupCount: number;
+	invalidRuleCount: number;
+	missingSchemeCount: number;
+	mismatchBentukCatatCount: number;
+	rejectedStatusSkippedCount: number;
+	respectRejectedStatus: boolean;
+	duplicateGroups: DatasetDuplicateGroup[];
+	invalidSamples: DatasetInvalidLinkSample[];
+	mismatchSamples: DatasetBentukCatatMismatch[];
+}
+
 export interface EditorAnalysisSnapshot {
 	formatInfo: FormatInfo;
 	analysis: DataAnalysis;
 	metrics: TextBufferMetrics;
 	sha256: string;
 	isProcessing: boolean;
+	linkAudit?: DatasetLinkAudit;
 }
 
 export const ALLOWED_DATA_EXTENSIONS = new Set(['csv', 'json']);
@@ -3052,3 +3151,787 @@ export const EDITOR_PRESETS: EditorPreset[] = [
 4,/api/upload,csv,media/csv,active`
 	}
 ];
+
+export const MAX_COMPETITION_LINK_LEN = 300;
+
+export const LINK_FIELD_PRIORITY = [
+	'link',
+	'url_domain',
+	'url_domain_tujuan',
+	'url_terbaik',
+	'source_link',
+	'url',
+	'website',
+	'bentuk_catat',
+	'domain',
+	'seed_domain',
+	'seed_domain_dugaan'
+] as const;
+
+const LINK_PRIORITY_SET = new Set<string>(LINK_FIELD_PRIORITY);
+const STATUS_FIELD_NAMES = ['status', 'status_entri', 'status_uji_buka'];
+
+export const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+	'co.id',
+	'or.id',
+	'ac.id',
+	'go.id',
+	'net.id',
+	'web.id',
+	'my.id',
+	'sch.id',
+	'biz.id',
+	'ponpes.id',
+	'co.uk',
+	'org.uk',
+	'ac.uk',
+	'gov.uk',
+	'com.au',
+	'net.au',
+	'org.au',
+	'co.jp',
+	'ne.jp',
+	'or.jp',
+	'com.sg',
+	'com.my',
+	'com.br',
+	'com.tw',
+	'com.hk'
+]);
+
+/**
+ * Extracts the registrable apex/root domain for Hackathon 303 Domain Farm rules
+ * (e.g., `a.slot123.xyz` and `b.slot123.xyz` map to `slot123.xyz`).
+ */
+export function extractRegisteredDomain(raw: string): string {
+	const canonical = canonicalizeCompetitionLink(raw);
+	if (!canonical) return '';
+	const slashIdx = canonical.indexOf('/');
+	const hostPort = slashIdx === -1 ? canonical : canonical.slice(0, slashIdx);
+	const atIdx = hostPort.lastIndexOf('@');
+	const afterUser = atIdx === -1 ? hostPort : hostPort.slice(atIdx + 1);
+	const colonIdx = afterUser.indexOf(':');
+	const bare = colonIdx === -1 ? afterUser : afterUser.slice(0, colonIdx);
+	if (isIpv4Host(bare)) return bare;
+	const labels = bare.split('.').filter(Boolean);
+	if (labels.length <= 2) return bare;
+	const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+	if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo) && labels.length >= 3) {
+		return `${labels[labels.length - 3]}.${lastTwo}`;
+	}
+	return lastTwo;
+}
+
+function stripAsciiPrefixIgnoreCase(str: string, prefix: string): string | null {
+	if (str.length >= prefix.length && str.slice(0, prefix.length).toLowerCase() === prefix) {
+		return str.slice(prefix.length);
+	}
+	return null;
+}
+
+/**
+ * Normalizes a URL or domain into its canonical recorded form (`bentuk_catat`):
+ * drops `http://` or `https://`, drops leading `www.`, lowercases domain only,
+ * keeps path case-sensitive, drops `?query` and `#fragment`, and strips trailing `/`.
+ */
+export function canonicalizeCompetitionLink(raw: string): string {
+	const trimmed = raw.trim();
+	if (!trimmed) return '';
+
+	const afterScheme =
+		stripAsciiPrefixIgnoreCase(trimmed, 'https://') ??
+		stripAsciiPrefixIgnoreCase(trimmed, 'http://') ??
+		trimmed;
+
+	const qIdx = afterScheme.indexOf('?');
+	const hIdx = afterScheme.indexOf('#');
+	let cutIdx = -1;
+	if (qIdx !== -1 && hIdx !== -1) cutIdx = Math.min(qIdx, hIdx);
+	else if (qIdx !== -1) cutIdx = qIdx;
+	else if (hIdx !== -1) cutIdx = hIdx;
+
+	const beforeQf = cutIdx === -1 ? afterScheme : afterScheme.slice(0, cutIdx);
+	const slashIdx = beforeQf.indexOf('/');
+	const rawHost = slashIdx === -1 ? beforeQf : beforeQf.slice(0, slashIdx);
+	const rawPath = slashIdx === -1 ? '' : beforeQf.slice(slashIdx);
+
+	const hostNoWww = stripAsciiPrefixIgnoreCase(rawHost, 'www.') ?? rawHost;
+	const combined = `${hostNoWww.toLowerCase()}${rawPath}`;
+	return combined.replace(/\/+$/, '');
+}
+
+function isIpv4Host(host: string): boolean {
+	const parts = host.split('.');
+	if (parts.length !== 4) return false;
+	for (const part of parts) {
+		if (!/^\d{1,3}$/.test(part)) return false;
+		const n = Number(part);
+		if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+	}
+	return true;
+}
+
+/** Validates a raw link or domain against all competition entry rules. */
+export function validateCompetitionLink(raw: string): CompetitionLinkValidation {
+	const trimmed = raw.trim();
+	const charLength = Array.from(trimmed).length;
+	const canonical = canonicalizeCompetitionLink(trimmed);
+	const issues: LinkRuleIssueCode[] = [];
+	const reasons: string[] = [];
+
+	if (!trimmed) {
+		issues.push('empty');
+		reasons.push('Link kosong');
+		return {
+			raw: trimmed,
+			canonical: '',
+			structurallyValid: false,
+			validForSubmit: false,
+			hasHttpScheme: false,
+			charLength: 0,
+			issues,
+			reasons
+		};
+	}
+
+	let hasHttpScheme = false;
+	let afterScheme = trimmed;
+	const httpsRest = stripAsciiPrefixIgnoreCase(trimmed, 'https://');
+	const httpRest = httpsRest === null ? stripAsciiPrefixIgnoreCase(trimmed, 'http://') : null;
+	if (httpsRest !== null) {
+		hasHttpScheme = true;
+		afterScheme = httpsRest;
+	} else if (httpRest !== null) {
+		hasHttpScheme = true;
+		afterScheme = httpRest;
+	} else if (
+		trimmed.includes('://') ||
+		/^(javascript|data|mailto|tel|ftp):/i.test(trimmed)
+	) {
+		issues.push('bad_scheme');
+		reasons.push('Skema harus http:// atau https://');
+	} else {
+		issues.push('missing_scheme');
+		reasons.push('Belum ada awalan http:// atau https://');
+	}
+
+	if (charLength > MAX_COMPETITION_LINK_LEN) {
+		issues.push('too_long');
+		reasons.push(`Melebihi batas maksimal 300 karakter (${charLength} karakter)`);
+	}
+	if (/\s/.test(trimmed)) {
+		issues.push('whitespace');
+		reasons.push('Mengandung spasi (harus satu link/domain)');
+	}
+
+	const qIdx = afterScheme.indexOf('?');
+	const hIdx = afterScheme.indexOf('#');
+	let cutIdx = -1;
+	if (qIdx !== -1 && hIdx !== -1) cutIdx = Math.min(qIdx, hIdx);
+	else if (qIdx !== -1) cutIdx = qIdx;
+	else if (hIdx !== -1) cutIdx = hIdx;
+	const beforeQf = cutIdx === -1 ? afterScheme : afterScheme.slice(0, cutIdx);
+	const slashIdx = beforeQf.indexOf('/');
+	const authority = slashIdx === -1 ? beforeQf : beforeQf.slice(0, slashIdx);
+
+	if (authority.includes('@')) {
+		issues.push('has_userinfo');
+		reasons.push('Mengandung username/password (@ dilarang)');
+	}
+	const hostCandidate = authority.includes('@')
+		? authority.slice(authority.lastIndexOf('@') + 1)
+		: authority;
+
+	if (hostCandidate.startsWith('[')) {
+		issues.push('ip_or_localhost');
+		reasons.push('Alamat IPv6 tidak diperbolehkan');
+		if (hostCandidate.includes(']:')) {
+			issues.push('has_port');
+			reasons.push('Mengandung port');
+		}
+	} else {
+		if (hostCandidate.includes(':')) {
+			issues.push('has_port');
+			reasons.push('Mengandung port (harus tanpa port)');
+		}
+		const bareHost = (
+			hostCandidate.includes(':')
+				? hostCandidate.slice(0, hostCandidate.indexOf(':'))
+				: hostCandidate
+		).toLowerCase();
+
+		if (
+			bareHost === 'localhost' ||
+			bareHost.endsWith('.localhost') ||
+			isIpv4Host(bareHost) ||
+			/^\d+$/.test(bareHost)
+		) {
+			issues.push('ip_or_localhost');
+			reasons.push('Alamat IP atau localhost dilarang');
+		} else {
+			const labels = bareHost.split('.');
+			const hostOk =
+				Boolean(bareHost) &&
+				bareHost.includes('.') &&
+				!bareHost.startsWith('.') &&
+				!bareHost.endsWith('.') &&
+				labels.every(
+					(lbl) =>
+						lbl.length > 0 &&
+						!lbl.startsWith('-') &&
+						!lbl.endsWith('-') &&
+						/^[\p{L}\p{N}-]+$/u.test(lbl)
+				);
+			if (!hostOk) {
+				issues.push('invalid_host');
+				reasons.push('Format domain tidak valid');
+			}
+		}
+	}
+
+	const structuralBlockers = issues.some((code) => code !== 'missing_scheme');
+	return {
+		raw: trimmed,
+		canonical,
+		structurallyValid: !structuralBlockers,
+		validForSubmit: !structuralBlockers && hasHttpScheme,
+		hasHttpScheme,
+		charLength,
+		issues,
+		reasons
+	};
+}
+
+export function detectDatasetLinkColumns(dataset: ParsedPreviewDataset): string[] {
+	const rawCols =
+		dataset.formatKind === 'csv'
+			? dataset.csvHeaders ?? []
+			: dataset.jsonCols ?? [];
+	const lowerMap = new Map<string, string>();
+	for (const col of rawCols) {
+		const k = col.trim().toLowerCase();
+		if (k && !lowerMap.has(k)) lowerMap.set(k, col);
+	}
+	const ordered: string[] = [];
+	for (const priority of LINK_FIELD_PRIORITY) {
+		const actual = lowerMap.get(priority);
+		if (actual) ordered.push(actual);
+	}
+	for (const col of rawCols) {
+		const k = col.trim().toLowerCase();
+		if (
+			k &&
+			!LINK_PRIORITY_SET.has(k) &&
+			(k.includes('link') || k.includes('url') || k.includes('domain'))
+		) {
+			ordered.push(col);
+		}
+	}
+	return ordered;
+}
+
+function isRowRejectedByStatus(statusRaw: string): boolean {
+	const low = statusRaw.trim().toLowerCase();
+	return low === 'ditolak' || low.startsWith('ditolak ') || low === 'rejected';
+}
+
+export function auditDatasetLinks(
+	dataset: ParsedPreviewDataset,
+	options?: {
+		column?: string;
+		respectRejectedStatus?: boolean;
+	}
+): DatasetLinkAudit {
+	const detectedLinkColumns = detectDatasetLinkColumns(dataset);
+	const selectedColumn =
+		options?.column && options.column !== 'auto' ? options.column : 'auto';
+	const respectRejectedStatus = Boolean(options?.respectRejectedStatus);
+
+	const MAX_GROUPS = 250;
+	const MAX_INVALID = 150;
+	const MAX_MISMATCH = 150;
+
+	const seen = new Map<string, { firstRow: number; firstLine: number; firstRaw: string; groupIdx?: number }>();
+	const duplicateGroups: DatasetDuplicateGroup[] = [];
+	const invalidSamples: DatasetInvalidLinkSample[] = [];
+	const mismatchSamples: DatasetBentukCatatMismatch[] = [];
+
+	let totalRows = 0;
+	let checkedRows = 0;
+	let emptyRows = 0;
+	let duplicateRowCount = 0;
+	let duplicateGroupCount = 0;
+	let invalidRuleCount = 0;
+	let missingSchemeCount = 0;
+	let mismatchBentukCatatCount = 0;
+	let rejectedStatusSkippedCount = 0;
+
+	const inspectRow = (
+		rowNum: number,
+		lineNum: number,
+		rawLink: string,
+		sourceField: string,
+		bentukCatatCell: string,
+		statusCell: string
+	) => {
+		const trimmed = rawLink.trim();
+		if (!trimmed) {
+			emptyRows++;
+			return;
+		}
+		checkedRows++;
+
+		const validation = validateCompetitionLink(trimmed);
+		if (!validation.structurallyValid) {
+			invalidRuleCount++;
+			if (invalidSamples.length < MAX_INVALID) {
+				invalidSamples.push({
+					row: rowNum,
+					line: lineNum,
+					raw: trimmed,
+					canonical: validation.canonical,
+					reasons: validation.reasons
+				});
+			}
+		}
+		if (!validation.hasHttpScheme) {
+			missingSchemeCount++;
+		}
+
+		const actualBc = bentukCatatCell.trim();
+		if (actualBc && validation.canonical && actualBc !== validation.canonical) {
+			mismatchBentukCatatCount++;
+			if (mismatchSamples.length < MAX_MISMATCH) {
+				mismatchSamples.push({
+					row: rowNum,
+					line: lineNum,
+					link: trimmed,
+					expectedCanonical: validation.canonical,
+					actualBentukCatat: actualBc
+				});
+			}
+		}
+
+		if (respectRejectedStatus && statusCell && isRowRejectedByStatus(statusCell)) {
+			rejectedStatusSkippedCount++;
+			return;
+		}
+
+		if (!validation.canonical) return;
+
+		const prev = seen.get(validation.canonical);
+		if (!prev) {
+			seen.set(validation.canonical, {
+				firstRow: rowNum,
+				firstLine: lineNum,
+				firstRaw: trimmed
+			});
+			return;
+		}
+
+		duplicateRowCount++;
+		if (prev.groupIdx === undefined) {
+			duplicateGroupCount++;
+			if (duplicateGroups.length < MAX_GROUPS) {
+				prev.groupIdx = duplicateGroups.length;
+				duplicateGroups.push({
+					canonical: validation.canonical,
+					totalCount: 2,
+					firstRow: prev.firstRow,
+					firstLine: prev.firstLine,
+					firstRaw: prev.firstRaw,
+					duplicateRows: [
+						{
+							row: rowNum,
+							line: lineNum,
+							raw: trimmed,
+							sourceField
+						}
+					],
+					truncatedDuplicatesCount: 0
+				});
+			}
+		} else {
+			const grp = duplicateGroups[prev.groupIdx];
+			grp.totalCount++;
+			if (grp.duplicateRows.length < 15) {
+				grp.duplicateRows.push({
+					row: rowNum,
+					line: lineNum,
+					raw: trimmed,
+					sourceField
+				});
+			} else {
+				grp.truncatedDuplicatesCount++;
+			}
+		}
+	};
+
+	if (!dataset.empty && !dataset.parseError && !dataset.unsupportedMarkup) {
+		if (dataset.formatKind === 'csv') {
+			const headers = dataset.csvHeaders ?? [];
+			const rows = dataset.csvRows ?? [];
+			totalRows = rows.length;
+
+			const lowerCols = headers.map((h) => h.trim().toLowerCase());
+			const bcIdx = lowerCols.indexOf('bentuk_catat');
+			const statusIdx = STATUS_FIELD_NAMES.map((s) => lowerCols.indexOf(s)).find((i) => i !== -1) ?? -1;
+
+			const candidateCols: { name: string; idx: number }[] = [];
+			if (selectedColumn !== 'auto') {
+				const idx = headers.findIndex((h) => h === selectedColumn);
+				if (idx !== -1) candidateCols.push({ name: selectedColumn, idx });
+			} else {
+				for (const name of detectedLinkColumns) {
+					const idx = headers.indexOf(name);
+					if (idx !== -1) candidateCols.push({ name, idx });
+				}
+			}
+
+			for (let r = 0; r < rows.length; r++) {
+				const row = rows[r];
+				let pickedRaw = '';
+				let pickedCol = '';
+				for (const col of candidateCols) {
+					const val = row[col.idx] ?? '';
+					if (val.trim()) {
+						pickedRaw = val;
+						pickedCol = col.name;
+						break;
+					}
+				}
+				const bcCell = bcIdx !== -1 ? row[bcIdx] ?? '' : '';
+				const stCell = statusIdx !== -1 ? row[statusIdx] ?? '' : '';
+				inspectRow(r + 1, r + 2, pickedRaw, pickedCol, bcCell, stCell);
+			}
+		} else if (Array.isArray(dataset.jsonParsed)) {
+			const items = dataset.jsonParsed;
+			totalRows = items.length;
+			for (let r = 0; r < items.length; r++) {
+				const item = items[r];
+				if (!item || typeof item !== 'object' || Array.isArray(item)) {
+					emptyRows++;
+					continue;
+				}
+				const rec = item as Record<string, unknown>;
+				let pickedRaw = '';
+				let pickedCol = '';
+				if (selectedColumn !== 'auto') {
+					const v = rec[selectedColumn];
+					if (typeof v === 'string' && v.trim()) {
+						pickedRaw = v;
+						pickedCol = selectedColumn;
+					}
+				} else {
+					for (const name of detectedLinkColumns) {
+						const v = rec[name];
+						if (typeof v === 'string' && v.trim()) {
+							pickedRaw = v;
+							pickedCol = name;
+							break;
+						}
+					}
+				}
+				const bcRaw = typeof rec['bentuk_catat'] === 'string' ? rec['bentuk_catat'] : '';
+				let stRaw = '';
+				for (const sf of STATUS_FIELD_NAMES) {
+					if (typeof rec[sf] === 'string' && (rec[sf] as string).trim()) {
+						stRaw = rec[sf] as string;
+						break;
+					}
+				}
+				inspectRow(r + 1, r + 1, pickedRaw, pickedCol, bcRaw, stRaw);
+			}
+		}
+	}
+
+	duplicateGroups.sort((a, b) => b.totalCount - a.totalCount || a.firstRow - b.firstRow);
+
+	return {
+		detectedLinkColumns,
+		selectedColumn,
+		totalRows,
+		checkedRows,
+		emptyRows,
+		uniqueCanonicalCount: seen.size,
+		duplicateRowCount,
+		duplicateGroupCount,
+		invalidRuleCount,
+		missingSchemeCount,
+		mismatchBentukCatatCount,
+		rejectedStatusSkippedCount,
+		respectRejectedStatus,
+		duplicateGroups,
+		invalidSamples,
+		mismatchSamples
+	};
+}
+
+export interface CanonicalClaimMatch {
+	found: boolean;
+	canonical: string;
+	firstRow?: number;
+	firstLine?: number;
+	firstRaw?: string;
+	sourceField?: string;
+}
+
+export function findCanonicalClaimInDataset(
+	dataset: ParsedPreviewDataset,
+	rawOrCanonical: string,
+	options?: { column?: string; respectRejectedStatus?: boolean }
+): CanonicalClaimMatch {
+	const canonical = canonicalizeCompetitionLink(rawOrCanonical);
+	if (!canonical || dataset.empty || dataset.parseError || dataset.unsupportedMarkup) {
+		return { found: false, canonical };
+	}
+
+	const detectedLinkColumns = detectDatasetLinkColumns(dataset);
+	const selectedColumn =
+		options?.column && options.column !== 'auto' ? options.column : 'auto';
+	const respectRejectedStatus = Boolean(options?.respectRejectedStatus);
+
+	if (dataset.formatKind === 'csv') {
+		const headers = dataset.csvHeaders ?? [];
+		const rows = dataset.csvRows ?? [];
+		const lowerCols = headers.map((h) => h.trim().toLowerCase());
+		const statusIdx = STATUS_FIELD_NAMES.map((s) => lowerCols.indexOf(s)).find((i) => i !== -1) ?? -1;
+		const cols =
+			selectedColumn !== 'auto'
+				? headers.includes(selectedColumn)
+					? [{ name: selectedColumn, idx: headers.indexOf(selectedColumn) }]
+					: []
+				: detectedLinkColumns
+						.map((name) => ({ name, idx: headers.indexOf(name) }))
+						.filter((c) => c.idx !== -1);
+
+		for (let r = 0; r < rows.length; r++) {
+			const row = rows[r];
+			if (respectRejectedStatus && statusIdx !== -1 && isRowRejectedByStatus(row[statusIdx] ?? '')) {
+				continue;
+			}
+			for (const col of cols) {
+				const raw = (row[col.idx] ?? '').trim();
+				if (!raw) continue;
+				if (canonicalizeCompetitionLink(raw) === canonical) {
+					return {
+						found: true,
+						canonical,
+						firstRow: r + 1,
+						firstLine: r + 2,
+						firstRaw: raw,
+						sourceField: col.name
+					};
+				}
+				break;
+			}
+		}
+		return { found: false, canonical };
+	}
+
+	if (Array.isArray(dataset.jsonParsed)) {
+		const items = dataset.jsonParsed;
+		const cols = selectedColumn !== 'auto' ? [selectedColumn] : detectedLinkColumns;
+		for (let r = 0; r < items.length; r++) {
+			const item = items[r];
+			if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+			const rec = item as Record<string, unknown>;
+			if (respectRejectedStatus) {
+				let rej = false;
+				for (const sf of STATUS_FIELD_NAMES) {
+					if (typeof rec[sf] === 'string' && isRowRejectedByStatus(rec[sf] as string)) {
+						rej = true;
+						break;
+					}
+				}
+				if (rej) continue;
+			}
+			for (const col of cols) {
+				const v = rec[col];
+				if (typeof v !== 'string') continue;
+				const raw = v.trim();
+				if (!raw) continue;
+				if (canonicalizeCompetitionLink(raw) === canonical) {
+					return {
+						found: true,
+						canonical,
+						firstRow: r + 1,
+						firstLine: r + 1,
+						firstRaw: raw,
+						sourceField: col
+					};
+				}
+				break;
+			}
+		}
+	}
+
+	return { found: false, canonical };
+}
+
+function serializeCsvMatrix(rows: string[][]): string {
+	return rows
+		.map((row) =>
+			row
+				.map((cell) => (/[",\n\r;]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell))
+				.join(',')
+		)
+		.join('\n');
+}
+
+export function deduplicateContentByLink(
+	content: string,
+	kind: FormatKind,
+	options?: { column?: string; respectRejectedStatus?: boolean }
+): { ok: boolean; content: string; removedCount: number; keptCount: number; note: string } {
+	const clean = stripUtf8Bom(content);
+	if (!hasNonWhitespace(clean)) {
+		return { ok: false, content, removedCount: 0, keptCount: 0, note: 'Buffer empty' };
+	}
+
+	const respectRejected = Boolean(options?.respectRejectedStatus);
+	const seen = new Set<string>();
+	let removedCount = 0;
+
+	if (kind === 'csv') {
+		const rows = parseCsvRows(clean);
+		if (rows.length <= 1) {
+			return { ok: false, content, removedCount: 0, keptCount: rows.length, note: 'No CSV rows to deduplicate' };
+		}
+		const headers = rows[0];
+		const cols = options?.column && options.column !== 'auto'
+			? [options.column]
+			: detectDatasetLinkColumns({
+					empty: false,
+					unsupportedMarkup: false,
+					formatKind: 'csv',
+					loadedRows: rows.length - 1,
+					loadedCols: headers.length,
+					recoveredFromTruncated: false,
+					rawSnippet: '',
+					csvHeaders: headers
+				});
+		const colIndices = cols.map((c) => headers.indexOf(c)).filter((i) => i !== -1);
+		const lowerCols = headers.map((h) => h.trim().toLowerCase());
+		const statusIdx = STATUS_FIELD_NAMES.map((s) => lowerCols.indexOf(s)).find((i) => i !== -1) ?? -1;
+
+		const keptRows: string[][] = [headers];
+		for (let r = 1; r < rows.length; r++) {
+			const row = rows[r];
+			if (respectRejected && statusIdx !== -1 && isRowRejectedByStatus(row[statusIdx] ?? '')) {
+				keptRows.push(row);
+				continue;
+			}
+			let raw = '';
+			for (const idx of colIndices) {
+				if ((row[idx] ?? '').trim()) {
+					raw = row[idx];
+					break;
+				}
+			}
+			const canon = canonicalizeCompetitionLink(raw);
+			if (canon && seen.has(canon)) {
+				removedCount++;
+				continue;
+			}
+			if (canon) seen.add(canon);
+			keptRows.push(row);
+		}
+
+		if (removedCount === 0) {
+			return {
+				ok: true,
+				content,
+				removedCount: 0,
+				keptCount: rows.length - 1,
+				note: 'No duplicate canonical links found to remove'
+			};
+		}
+		return {
+			ok: true,
+			content: serializeCsvMatrix(keptRows),
+			removedCount,
+			keptCount: keptRows.length - 1,
+			note: `Removed ${removedCount} duplicate link row(s) (${keptRows.length - 1} unique kept)`
+		};
+	}
+
+	try {
+		const parsed = JSON.parse(clean) as unknown;
+		if (!Array.isArray(parsed)) {
+			return { ok: false, content, removedCount: 0, keptCount: 1, note: 'JSON root must be an array to deduplicate links' };
+		}
+		const colInfo = collectJsonArrayColumns(
+			parsed.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x)))
+		);
+		const cols =
+			options?.column && options.column !== 'auto'
+				? [options.column]
+				: detectDatasetLinkColumns({
+						empty: false,
+						unsupportedMarkup: false,
+						formatKind: 'json',
+						loadedRows: parsed.length,
+						loadedCols: colInfo.totalCols,
+						recoveredFromTruncated: false,
+						rawSnippet: '',
+						jsonCols: colInfo.cols
+					});
+
+		const kept: unknown[] = [];
+		for (const item of parsed) {
+			if (!item || typeof item !== 'object' || Array.isArray(item)) {
+				kept.push(item);
+				continue;
+			}
+			const rec = item as Record<string, unknown>;
+			if (respectRejected) {
+				let isRej = false;
+				for (const sf of STATUS_FIELD_NAMES) {
+					if (typeof rec[sf] === 'string' && isRowRejectedByStatus(rec[sf] as string)) {
+						isRej = true;
+						break;
+					}
+				}
+				if (isRej) {
+					kept.push(item);
+					continue;
+				}
+			}
+			let raw = '';
+			for (const c of cols) {
+				if (typeof rec[c] === 'string' && (rec[c] as string).trim()) {
+					raw = rec[c] as string;
+					break;
+				}
+			}
+			const canon = canonicalizeCompetitionLink(raw);
+			if (canon && seen.has(canon)) {
+				removedCount++;
+				continue;
+			}
+			if (canon) seen.add(canon);
+			kept.push(item);
+		}
+
+		if (removedCount === 0) {
+			return {
+				ok: true,
+				content,
+				removedCount: 0,
+				keptCount: parsed.length,
+				note: 'No duplicate canonical links found to remove'
+			};
+		}
+		return {
+			ok: true,
+			content: JSON.stringify(kept, null, 2),
+			removedCount,
+			keptCount: kept.length,
+			note: `Removed ${removedCount} duplicate link record(s) (${kept.length} unique kept)`
+		};
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : 'Invalid JSON';
+		return { ok: false, content, removedCount: 0, keptCount: 0, note: `JSON syntax error: ${msg}` };
+	}
+}
