@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, onDestroy, onMount } from 'svelte';
+	import { getContext, onDestroy, onMount, tick } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import FileDropzone from '#lib/components/FileDropzone.svelte';
@@ -78,6 +78,7 @@
 	let asideRenameDraft = $state('');
 	let asideRenameBusy = $state(false);
 	let asideRenameErr = $state<string | null>(null);
+	let asideRenameInputEl: HTMLInputElement | null = $state(null);
 
 	// Session A: Text Editor state
 	let editorContent = $state(EDITOR_PRESETS[0].content);
@@ -113,6 +114,8 @@
 	let sessionOriginalNames: Record<string, string> = $state({});
 	let isMerging = $state(false);
 	let lastMergeResult: MergeResponse | null = $state(null);
+	let lastMergeSeq = $state(0);
+	let inlinePreviewExpanded = $state(true);
 	let mergeError: string | null = $state(null);
 
 	let uploadedSourceTotal = $derived(mediaCsvCount + mediaJsonCount);
@@ -285,6 +288,8 @@
 	function setSession(next: AttackSessionMode) {
 		if (next === activeSession) return;
 		activeSession = next;
+		asideRenaming = false;
+		asideRenameErr = null;
 		if (typeof window !== 'undefined') {
 			const url = new URL(window.location.href);
 			url.searchParams.set('mode', next);
@@ -823,6 +828,8 @@
 		try {
 			const result = await mergeUploadedMedia(req);
 			lastMergeResult = result;
+			lastMergeSeq += 1;
+			inlinePreviewExpanded = true;
 			asideRenaming = false;
 			asideRenameErr = null;
 			sessionOriginalNames = {
@@ -905,6 +912,8 @@
 					stored_path: oldPrefix ? `${oldPrefix}${updatedRelDir}` : updatedRelDir
 				}
 			};
+			asideRenaming = false;
+			asideRenameErr = null;
 		}
 
 		mediaEntries = mediaEntries.map((entry) =>
@@ -924,11 +933,14 @@
 		return name;
 	}
 
-	function startAsideRename() {
+	async function startAsideRename() {
 		if (!lastMergeResult) return;
 		asideRenameDraft = stripExtForRename(lastMergeResult.stored_file.original_name);
 		asideRenameErr = null;
 		asideRenaming = true;
+		await tick();
+		asideRenameInputEl?.focus();
+		asideRenameInputEl?.select();
 	}
 
 	async function submitAsideRename() {
@@ -950,8 +962,12 @@
 		}
 	}
 
-	function focusInlineMergedPreview() {
-		const el = document.getElementById('inline-merged-preview');
+	async function focusInlineMergedPreview() {
+		inlinePreviewExpanded = true;
+		await tick();
+		const el =
+			document.getElementById('inline-merged-preview') ??
+			document.getElementById('vault-output-preview');
 		if (el) {
 			el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 		} else {
@@ -1138,6 +1154,7 @@
 					<div id="inline-merged-preview">
 						<MediaOutputPreview
 							item={lastMergePreviewItem}
+							bind:expanded={inlinePreviewExpanded}
 							collapsible={true}
 							showOpenStudio={true}
 							theme={themeCtx?.current ?? 'dark'}
@@ -1165,6 +1182,7 @@
 					<div id="inline-merged-preview">
 						<MediaOutputPreview
 							item={lastMergePreviewItem}
+							bind:expanded={inlinePreviewExpanded}
 							collapsible={true}
 							showOpenStudio={true}
 							theme={themeCtx?.current ?? 'dark'}
@@ -1200,6 +1218,7 @@
 					{latestUploadedPaths}
 					{sessionOriginalNames}
 					{lastMergeResult}
+					{lastMergeSeq}
 					{mergeError}
 					theme={themeCtx?.current ?? 'dark'}
 					onRefreshMedia={() => refreshMediaInventory(false)}
@@ -1238,6 +1257,81 @@
 						<CyberIcon name="refresh" size={13} />
 						<span>Ping</span>
 					</button>
+				</div>
+			{/snippet}
+
+			{#snippet asideMergeActions(result: MergeResponse, stacked = false)}
+				<div class="pum-name-row mono" title={result.stored_file.relative_path}>
+					{result.stored_file.original_name}
+				</div>
+				{#if asideRenaming}
+					<div class="pum-rename-form">
+						<input
+							bind:this={asideRenameInputEl}
+							type="text"
+							class="cyber-input pum-rename-input mono"
+							bind:value={asideRenameDraft}
+							onkeydown={(e) => {
+								if (e.key === 'Enter') {
+									e.preventDefault();
+									void submitAsideRename();
+								} else if (e.key === 'Escape') {
+									e.preventDefault();
+									asideRenaming = false;
+								}
+							}}
+							disabled={asideRenameBusy}
+							aria-label="Rename merged output file"
+						/>
+						<span class="am-ext mono">.{result.output_format}</span>
+						<button
+							type="button"
+							class="cyber-btn cyber-btn-primary btn-compact"
+							disabled={asideRenameBusy}
+							onclick={submitAsideRename}
+						>
+							<span>{asideRenameBusy ? 'Saving...' : 'Save'}</span>
+						</button>
+						<button
+							type="button"
+							class="cyber-btn cyber-btn-ghost btn-compact"
+							disabled={asideRenameBusy}
+							onclick={() => (asideRenaming = false)}
+						>
+							<span>Cancel</span>
+						</button>
+					</div>
+					{#if asideRenameErr}
+						<div class="pum-rename-err mono" role="alert">{asideRenameErr}</div>
+					{/if}
+				{/if}
+				<div class={stacked ? 'pum-actions' : 'ami-actions'}>
+					<button
+						type="button"
+						class="cyber-btn btn-compact"
+						onclick={focusInlineMergedPreview}
+					>
+						<CyberIcon name="eye" size={13} />
+						<span>{stacked ? 'Preview Merged Result' : 'Preview'}</span>
+					</button>
+					{#if !asideRenaming}
+						<button
+							type="button"
+							class="cyber-btn btn-compact"
+							onclick={startAsideRename}
+						>
+							<CyberIcon name="edit" size={13} />
+							<span>{stacked ? 'Rename Output File' : 'Rename'}</span>
+						</button>
+					{/if}
+					<a
+						href={getMediaDownloadUrl(result.stored_file.relative_path, result.stored_file.original_name)}
+						download={result.stored_file.original_name}
+						class="cyber-btn cyber-btn-primary btn-compact"
+					>
+						<CyberIcon name="download" size={13} />
+						<span>{stacked ? `Download .${result.output_format.toUpperCase()}` : 'Download'}</span>
+					</a>
 				</div>
 			{/snippet}
 
@@ -1378,6 +1472,12 @@
 							</div>
 						{/if}
 
+						{#if mergeError}
+							<div class="error-card" role="alert">
+								Merge error: {mergeError}
+							</div>
+						{/if}
+
 						{#if editorReceipt}
 							<div class="receipt-card" role="status">
 								<div class="receipt-title">
@@ -1393,72 +1493,7 @@
 											<CyberIcon name="layers" size={13} />
 											<span>Auto-Merged -> {lastMergeResult.record_count} rec (.{lastMergeResult.output_format.toUpperCase()})</span>
 										</div>
-										<div class="pum-name-row mono">{lastMergeResult.stored_file.original_name}</div>
-										{#if asideRenaming}
-											<div class="pum-rename-form">
-												<input
-													type="text"
-													class="cyber-input pum-rename-input mono"
-													bind:value={asideRenameDraft}
-													onkeydown={(e) => {
-														if (e.key === 'Enter') {
-															e.preventDefault();
-															void submitAsideRename();
-														} else if (e.key === 'Escape') {
-															e.preventDefault();
-															asideRenaming = false;
-														}
-													}}
-													disabled={asideRenameBusy}
-													aria-label="Rename merged output file"
-												/>
-												<span class="am-ext mono">.{lastMergeResult.output_format}</span>
-												<button
-													type="button"
-													class="cyber-btn cyber-btn-primary btn-compact"
-													disabled={asideRenameBusy}
-													onclick={submitAsideRename}
-												>
-													<span>{asideRenameBusy ? 'Saving...' : 'Save'}</span>
-												</button>
-												<button
-													type="button"
-													class="cyber-btn cyber-btn-ghost btn-compact"
-													onclick={() => (asideRenaming = false)}
-												>
-													<span>Cancel</span>
-												</button>
-											</div>
-											{#if asideRenameErr}
-												<div class="pum-rename-err mono" role="alert">{asideRenameErr}</div>
-											{/if}
-										{/if}
-										<div class="ami-actions">
-											<a
-												href={getMediaDownloadUrl(lastMergeResult.stored_file.relative_path)}
-												download={lastMergeResult.stored_file.original_name}
-												class="cyber-btn cyber-btn-primary btn-compact"
-											>
-												<CyberIcon name="download" size={13} />
-												<span>Download</span>
-											</a>
-											<button
-												type="button"
-												class="cyber-btn btn-compact"
-												onclick={startAsideRename}
-											>
-												<CyberIcon name="edit" size={13} />
-												<span>Rename</span>
-											</button>
-											<button
-												type="button"
-												class="cyber-btn btn-compact"
-												onclick={focusInlineMergedPreview}
-											>
-												<CyberIcon name="eye" size={13} />
-												<span>Preview</span>
-											</button>
-										</div>
+										{@render asideMergeActions(lastMergeResult, false)}
 									</div>
 								{:else if uploadedSourceTotal > 0}
 									<button
@@ -1720,6 +1755,12 @@
 							</div>
 						{/if}
 
+						{#if mergeError}
+							<div class="error-card" role="alert">
+								Merge error: {mergeError}
+							</div>
+						{/if}
+
 						{#if uploaderReceipt}
 							<div class="receipt-card" role="status">
 								<div class="receipt-title">
@@ -1745,86 +1786,17 @@
 										1 .{lastMergeResult.output_format.toUpperCase()} · {lastMergeResult.record_count} rec
 									</span>
 								</div>
-								<div class="pum-name-row mono" title={lastMergeResult.stored_file.relative_path}>
-									{lastMergeResult.stored_file.original_name}
-								</div>
-								{#if asideRenaming}
-									<div class="pum-rename-form">
-										<input
-											type="text"
-											class="cyber-input pum-rename-input mono"
-											bind:value={asideRenameDraft}
-											onkeydown={(e) => {
-												if (e.key === 'Enter') {
-													e.preventDefault();
-													void submitAsideRename();
-												} else if (e.key === 'Escape') {
-													e.preventDefault();
-													asideRenaming = false;
-												}
-											}}
-											disabled={asideRenameBusy}
-											aria-label="Rename merged output file"
-										/>
-										<span class="am-ext mono">.{lastMergeResult.output_format}</span>
-										<button
-											type="button"
-											class="cyber-btn cyber-btn-primary btn-compact"
-											disabled={asideRenameBusy}
-											onclick={submitAsideRename}
-										>
-											<span>{asideRenameBusy ? 'Saving...' : 'Save'}</span>
-										</button>
-										<button
-											type="button"
-											class="cyber-btn cyber-btn-ghost btn-compact"
-											onclick={() => (asideRenaming = false)}
-										>
-											<span>Cancel</span>
-										</button>
-									</div>
-									{#if asideRenameErr}
-										<div class="pum-rename-err mono" role="alert">{asideRenameErr}</div>
-									{/if}
-								{/if}
 								<p class="pum-desc mono">
 									Merged {lastMergeResult.merged_file_count} uploaded file(s) -&gt; media/{lastMergeResult.stored_file.relative_path} ({formatBytes(lastMergeResult.stored_file.bytes)})
 								</p>
-								<div class="pum-actions">
-									<button
-										type="button"
-										class="cyber-btn btn-compact"
-										onclick={focusInlineMergedPreview}
-									>
-										<CyberIcon name="eye" size={13} />
-										<span>Preview Merged Result</span>
-									</button>
-									{#if !asideRenaming}
-										<button
-											type="button"
-											class="cyber-btn btn-compact"
-											onclick={startAsideRename}
-										>
-											<CyberIcon name="edit" size={13} />
-											<span>Rename Output File</span>
-										</button>
-									{/if}
-									<a
-										href={getMediaDownloadUrl(lastMergeResult.stored_file.relative_path)}
-										download={lastMergeResult.stored_file.original_name}
-										class="cyber-btn cyber-btn-primary btn-compact"
-									>
-										<CyberIcon name="download" size={13} />
-										<span>Download .{lastMergeResult.output_format.toUpperCase()}</span>
-									</a>
-									<button
-										type="button"
-										class="cyber-btn cyber-btn-ghost btn-compact"
-										onclick={() => setSession('merge')}
-									>
-										<span>Open Merge &amp; Vault Studio -></span>
-									</button>
-								</div>
+								{@render asideMergeActions(lastMergeResult, true)}
+								<button
+									type="button"
+									class="cyber-btn cyber-btn-ghost btn-compact merge-jump-btn"
+									onclick={() => setSession('merge')}
+								>
+									<span>Open Merge &amp; Vault Studio -></span>
+								</button>
 							</div>
 						{:else if uploadedSourceTotal > 0}
 							<div class="post-upload-merge-card">
@@ -1931,14 +1903,7 @@
 									{lastMergeResult.merged_file_count} file(s) -> {lastMergeResult.record_count} rec · {formatBytes(lastMergeResult.stored_file.bytes)}
 								</div>
 								<div class="receipt-hash mono">media/{lastMergeResult.stored_file.relative_path}</div>
-								<a
-									href={getMediaDownloadUrl(lastMergeResult.stored_file.relative_path)}
-									download={lastMergeResult.stored_file.original_name}
-									class="cyber-btn cyber-btn-primary btn-compact merge-jump-btn"
-								>
-									<CyberIcon name="download" size={13} />
-									<span>Download Unified .{lastMergeResult.output_format.toUpperCase()}</span>
-								</a>
+								{@render asideMergeActions(lastMergeResult, false)}
 							</div>
 						{/if}
 
@@ -2434,6 +2399,10 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.95rem;
+	}
+
+	#inline-merged-preview {
+		scroll-margin-top: 72px;
 	}
 
 	@media (min-width: 1121px) {
