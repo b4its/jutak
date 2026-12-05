@@ -171,6 +171,7 @@ struct MergeRequest {
     scope: Option<String>,
     session: Option<String>,
     client_ip: Option<String>,
+    output_name: Option<String>,
     #[serde(default)]
     include_source: bool,
     #[serde(default)]
@@ -231,6 +232,19 @@ struct MediaFilePreviewResponse {
 #[derive(Deserialize)]
 struct DeleteBatchRequest {
     paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RenameMediaRequest {
+    path: String,
+    new_name: String,
+}
+
+#[derive(Serialize)]
+struct RenameMediaResponse {
+    ok: bool,
+    old_relative_path: String,
+    entry: MediaEntryInfo,
 }
 
 #[derive(Serialize)]
@@ -321,6 +335,7 @@ fn build_router(state: AppState) -> Router {
             "/api/media/file",
             get(media_file_handler).delete(delete_media_file_handler),
         )
+        .route("/api/media/rename", post(rename_media_handler))
         .route("/api/media/delete", post(delete_media_batch_handler))
         .route("/api/merge", post(merge_handler))
         .layer(DefaultBodyLimit::disable())
@@ -740,6 +755,20 @@ async fn merge_handler(
         "sesi1".to_string()
     };
 
+    let validated_output_name = match req
+        .output_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let safe = MediaStorage::sanitize_custom_output_filename(raw, mode.output_ext())
+                .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+            Some(safe)
+        }
+        None => None,
+    };
+
     let options = MergeOptions {
         include_source: req.include_source,
         deduplicate: req.deduplicate,
@@ -761,7 +790,13 @@ async fn merge_handler(
 
     let stored_file = state
         .storage
-        .save_merged_bytes(&target_ip, &target_session, mode.output_ext(), merge_payload.bytes)
+        .save_merged_bytes(
+            &target_ip,
+            &target_session,
+            mode.output_ext(),
+            validated_output_name.as_deref(),
+            merge_payload.bytes,
+        )
         .await
         .map_err(|e| {
             err_response(
@@ -903,6 +938,33 @@ async fn delete_media_file_handler(
         deleted,
         errors,
     }))
+}
+
+async fn rename_media_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RenameMediaRequest>,
+) -> Result<Json<RenameMediaResponse>, (StatusCode, Json<ApiError>)> {
+    match state
+        .storage
+        .rename_media_path(&req.path, &req.new_name)
+        .await
+    {
+        Ok((old_relative_path, entry)) => {
+            info!(
+                old_path = %old_relative_path,
+                new_path = %entry.relative_path,
+                "Renamed stored media file"
+            );
+            Ok(Json(RenameMediaResponse {
+                ok: true,
+                old_relative_path,
+                entry,
+            }))
+        }
+        Err((409, msg)) => Err(err_response(StatusCode::CONFLICT, msg)),
+        Err((400, msg)) => Err(err_response(StatusCode::BAD_REQUEST, msg)),
+        Err((_, msg)) => Err(err_response(StatusCode::INTERNAL_SERVER_ERROR, msg)),
+    }
 }
 
 async fn delete_media_batch_handler(
@@ -1313,13 +1375,13 @@ mod tests {
         assert!(merged_csv_rel.starts_with("203.0.113.42/sesi2/merged/"));
         assert!(temp_media.join(&merged_csv_rel).is_file());
 
-        // 6. Merging again must NOT recursively include merged/ output
+        // 6. Merging again must NOT recursively include merged/ output, and accepts custom output_name
         let (all_json_status, _, all_json_body) = send_http_request_with_ip(
             addr,
             "POST",
             "/api/merge",
             client_ip,
-            Some(r#"{"mode":"all_to_json","scope":"ip","session":"sesi2"}"#),
+            Some(r#"{"mode":"all_to_json","scope":"ip","session":"sesi2","output_name":"hasil-gabungan-custom"}"#),
         )
         .await;
         assert_eq!(all_json_status, 200, "Unified JSON merge failed: {all_json_body}");
@@ -1327,6 +1389,14 @@ mod tests {
         assert_eq!(json_merge["output_format"], "json");
         assert_eq!(json_merge["merged_file_count"], 4);
         assert_eq!(json_merge["record_count"], 5);
+        assert_eq!(
+            json_merge["stored_file"]["relative_path"],
+            "203.0.113.42/sesi2/merged/hasil-gabungan-custom.json"
+        );
+        assert_eq!(
+            json_merge["stored_file"]["original_name"],
+            "hasil-gabungan-custom.json"
+        );
 
         // 7. Reject explicit merge referencing merged/ or traversal
         let bad_merge_body = format!(r#"{{"mode":"csv","paths":["{merged_csv_rel}"]}}"#);
@@ -1350,17 +1420,41 @@ mod tests {
         .await;
         assert_eq!(trav_status, 400);
 
-        // 8. Download and preview merged file
+        // 8. Rename merged CSV file via POST /api/media/rename, then preview & download
+        let rename_body = format!(
+            r#"{{"path":"{merged_csv_rel}","new_name":"rekap-gabungan-imphnen.csv"}}"#
+        );
+        let (rename_status, _, rename_resp_body) = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/media/rename",
+            client_ip,
+            Some(&rename_body),
+        )
+        .await;
+        assert_eq!(rename_status, 200, "Rename failed: {rename_resp_body}");
+        let rename_json: serde_json::Value = serde_json::from_str(&rename_resp_body).unwrap();
+        assert_eq!(rename_json["ok"], true);
+        let renamed_csv_rel = rename_json["entry"]["relative_path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(renamed_csv_rel, "203.0.113.42/sesi2/merged/rekap-gabungan-imphnen.csv");
+        assert!(!temp_media.join(&merged_csv_rel).exists());
+        assert!(temp_media.join(&renamed_csv_rel).is_file());
+
         let (dl_status, dl_head, dl_body) = send_http_request_with_ip(
             addr,
             "GET",
-            &format!("/api/media/file?path={merged_csv_rel}&download=1"),
+            &format!("/api/media/file?path={renamed_csv_rel}&download=1"),
             client_ip,
             None,
         )
         .await;
         assert_eq!(dl_status, 200);
-        assert!(dl_head.to_ascii_lowercase().contains("content-disposition: attachment"));
+        let dl_head_lower = dl_head.to_ascii_lowercase();
+        assert!(dl_head_lower.contains("content-disposition: attachment"));
+        assert!(dl_head_lower.contains("rekap-gabungan-imphnen.csv"));
         assert!(dl_body.contains("Alpha"));
         assert!(dl_body.contains("Beta"));
         assert!(dl_body.contains("three"));
@@ -1368,7 +1462,7 @@ mod tests {
         let (prev_status, _, prev_body) = send_http_request_with_ip(
             addr,
             "GET",
-            &format!("/api/media/file?path={merged_csv_rel}"),
+            &format!("/api/media/file?path={renamed_csv_rel}"),
             client_ip,
             None,
         )
@@ -1376,19 +1470,20 @@ mod tests {
         assert_eq!(prev_status, 200);
         let prev_json: serde_json::Value = serde_json::from_str(&prev_body).unwrap();
         assert_eq!(prev_json["ok"], true);
+        assert_eq!(prev_json["filename"], "rekap-gabungan-imphnen.csv");
         assert!(prev_json["content"].as_str().unwrap().contains("id,name,tag,tier"));
 
-        // 9. Delete merged file cleanly
+        // 9. Delete renamed merged file cleanly
         let (del_status, _, del_body) = send_http_request_with_ip(
             addr,
             "DELETE",
-            &format!("/api/media/file?path={merged_csv_rel}"),
+            &format!("/api/media/file?path={renamed_csv_rel}"),
             client_ip,
             None,
         )
         .await;
         assert_eq!(del_status, 200, "Delete failed: {del_body}");
-        assert!(!temp_media.join(&merged_csv_rel).exists());
+        assert!(!temp_media.join(&renamed_csv_rel).exists());
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&temp_media).await;

@@ -161,6 +161,58 @@ impl MediaStorage {
         rest.parse::<u64>().ok().filter(|n| *n >= 1)
     }
 
+    pub fn sanitize_custom_output_filename(raw: &str, ext: &str) -> Result<String, String> {
+        let normalized_ext = if ext.eq_ignore_ascii_case("csv") {
+            "csv"
+        } else if ext.eq_ignore_ascii_case("json") {
+            "json"
+        } else {
+            return Err(format!("Unsupported output extension: {ext}"));
+        };
+
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Filename cannot be empty.".to_string());
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') || trimmed.contains("..") {
+            return Err("Filename cannot contain path separators or '..'.".to_string());
+        }
+
+        // Strip trailing .csv or .json (case-insensitive) so the real format extension is never doubled
+        let lower = trimmed.to_ascii_lowercase();
+        let base = if lower.ends_with(".csv") || lower.ends_with(".json") {
+            let strip_len = if lower.ends_with(".json") { 5 } else { 4 };
+            &trimmed[..trimmed.len() - strip_len]
+        } else {
+            trimmed
+        };
+
+        let mut sanitized = String::with_capacity(base.len().min(96));
+        let mut prev_dash = false;
+        for ch in base.trim().chars() {
+            let mapped = if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '-'
+            };
+            if mapped == '-' && prev_dash {
+                continue;
+            }
+            prev_dash = mapped == '-';
+            sanitized.push(mapped);
+            if sanitized.len() >= 96 {
+                break;
+            }
+        }
+
+        let clean_stem = sanitized.trim_matches(|c| c == '.' || c == '-' || c == '_');
+        if clean_stem.is_empty() || clean_stem == "." || clean_stem == ".." {
+            return Err("Please enter a valid filename using letters, numbers, '-' or '_'.".to_string());
+        }
+
+        Ok(format!("{clean_stem}.{normalized_ext}"))
+    }
+
     pub fn parse_structured_rel_path(
         rel: &str,
     ) -> Option<(String, String, u64, String, String)> {
@@ -1102,6 +1154,7 @@ impl MediaStorage {
         client_ip: &str,
         session: &str,
         ext: &str,
+        custom_name: Option<&str>,
         bytes: Vec<u8>,
     ) -> Result<StoredFileMeta, String> {
         let safe_ip = Self::sanitize_ip_dir(client_ip);
@@ -1123,23 +1176,89 @@ impl MediaStorage {
             .await
             .map_err(|e| format!("Failed creating merged directory: {e}"))?;
 
-        let hashed_filename = Self::generate_hashed_filename(normalized_ext);
-        let candidate_path = merged_dir.join(&hashed_filename);
+        let target_filename = match custom_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_name) => Self::sanitize_custom_output_filename(raw_name, normalized_ext)?,
+            None => Self::generate_hashed_filename(normalized_ext),
+        };
+        let candidate_path = merged_dir.join(&target_filename);
         let _permit = self
             .io_semaphore
             .acquire()
             .await
             .map_err(|_| "Storage semaphore closed".to_string())?;
 
-        self.write_single_buffer_blocking(
-            &candidate_path,
-            &hashed_filename,
-            &safe_ip,
-            &safe_sesi,
-            normalized_ext,
-            bytes,
-        )
-        .await
+        let mut meta = self
+            .write_single_buffer_blocking(
+                &candidate_path,
+                &target_filename,
+                &safe_ip,
+                &safe_sesi,
+                normalized_ext,
+                bytes,
+            )
+            .await?;
+
+        if let Some(actual_name) = Path::new(&meta.relative_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+        {
+            meta.original_name = actual_name.to_string();
+        }
+
+        Ok(meta)
+    }
+
+    pub async fn rename_media_path(
+        &self,
+        raw_path: &str,
+        raw_new_name: &str,
+    ) -> Result<(String, MediaEntryInfo), (u16, String)> {
+        let (old_rel, canonical) = self
+            .resolve_safe_media_path(raw_path, &["csv", "json", "merged"])
+            .await
+            .map_err(|e| (400, e))?;
+
+        let (client_ip, session, _sesi_num, cat_dir, old_filename) =
+            Self::parse_structured_rel_path(&old_rel)
+                .ok_or_else(|| (400, format!("Invalid media path: {old_rel}")))?;
+
+        let ext = Path::new(&old_filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s == "csv" || s == "json")
+            .ok_or_else(|| (400, "Unsupported media extension.".to_string()))?;
+
+        let new_filename =
+            Self::sanitize_custom_output_filename(raw_new_name, &ext).map_err(|e| (400, e))?;
+
+        let parent = canonical
+            .parent()
+            .ok_or_else(|| (500, "Failed resolving parent directory.".to_string()))?;
+        let target_path = parent.join(&new_filename);
+        let new_rel = format!("{client_ip}/{session}/{cat_dir}/{new_filename}");
+
+        if new_filename != old_filename {
+            if fs::try_exists(&target_path).await.unwrap_or(false) {
+                return Err((
+                    409,
+                    format!(
+                        "A file named \"{new_filename}\" already exists in media/{client_ip}/{session}/{cat_dir}/."
+                    ),
+                ));
+            }
+            fs::rename(&canonical, &target_path)
+                .await
+                .map_err(|e| (500, format!("Failed renaming file: {e}")))?;
+        }
+
+        let meta = fs::metadata(&target_path)
+            .await
+            .map_err(|e| (500, format!("Failed reading renamed file metadata: {e}")))?;
+        let entry = Self::build_entry_info(new_rel, &meta)
+            .ok_or_else(|| (500, "Failed building metadata for renamed file.".to_string()))?;
+
+        Ok((old_rel, entry))
     }
 
     pub async fn delete_media_paths(
@@ -1276,7 +1395,7 @@ mod tests {
         ));
         let storage = MediaStorage::new(base.clone(), 8).await.unwrap();
         let saved = storage
-            .save_merged_bytes("127.0.0.1", "sesi1", "csv", b"a,b\n1,2\n".to_vec())
+            .save_merged_bytes("127.0.0.1", "sesi1", "csv", None, b"a,b\n1,2\n".to_vec())
             .await
             .unwrap();
         assert!(saved.relative_path.starts_with("127.0.0.1/sesi1/merged/"));
@@ -1339,15 +1458,40 @@ mod tests {
 
         // Persist sesi1 on disk, then sesi2 allocates next
         let _ = storage
-            .save_merged_bytes("10.0.0.5", "sesi1", "json", b"[]".to_vec())
+            .save_merged_bytes("10.0.0.5", "sesi1", "json", None, b"[]".to_vec())
             .await
             .unwrap();
         let (s2, n2) = storage.allocate_next_session("10.0.0.5").await;
         assert_eq!((s2.as_str(), n2), ("sesi2", 2));
-        let _ = storage
-            .save_merged_bytes("10.0.0.5", "sesi2", "csv", b"a,b\n1,2\n".to_vec())
+        let named_csv = storage
+            .save_merged_bytes("10.0.0.5", "sesi2", "csv", Some("Laporan Hasil Gabungan.csv"), b"a,b\n1,2\n".to_vec())
             .await
             .unwrap();
+        assert_eq!(
+            named_csv.relative_path,
+            "10.0.0.5/sesi2/merged/Laporan-Hasil-Gabungan.csv"
+        );
+        assert_eq!(named_csv.original_name, "Laporan-Hasil-Gabungan.csv");
+
+        // Rename persisted file safely within the same session/category directory
+        let (old_rel, renamed_entry) = storage
+            .rename_media_path(&named_csv.relative_path, "final_output_v2")
+            .await
+            .unwrap();
+        assert_eq!(old_rel, named_csv.relative_path);
+        assert_eq!(renamed_entry.filename, "final_output_v2.csv");
+        assert_eq!(
+            renamed_entry.relative_path,
+            "10.0.0.5/sesi2/merged/final_output_v2.csv"
+        );
+        assert!(storage.root_dir.join(&renamed_entry.relative_path).is_file());
+        assert!(!storage.root_dir.join(&old_rel).exists());
+
+        // Traversal attempt during rename is blocked
+        assert!(storage
+            .rename_media_path(&renamed_entry.relative_path, "../escape")
+            .await
+            .is_err());
 
         // Different IP starts independently at sesi1
         let (other_s1, other_n1) = storage.allocate_next_session("192.168.1.9").await;
@@ -1362,7 +1506,7 @@ mod tests {
         // must self-heal on open rather than failing with os error 2.
         tokio::fs::remove_dir_all(&base).await.unwrap();
         let healed = restarted
-            .save_merged_bytes("10.0.0.5", "sesi1", "csv", b"a,b\n9,10\n".to_vec())
+            .save_merged_bytes("10.0.0.5", "sesi1", "csv", None, b"a,b\n9,10\n".to_vec())
             .await
             .unwrap();
         assert!(healed.relative_path.starts_with("10.0.0.5/sesi1/merged/"));
