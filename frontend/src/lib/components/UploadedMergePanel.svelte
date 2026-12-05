@@ -346,6 +346,12 @@
 		checkedPaths = next;
 	}
 
+	async function rerunMergeUnique(withDomainFarm: boolean) {
+		deduplicateByLink = true;
+		deduplicateDomainFarm = withDomainFarm;
+		await executeMerge();
+	}
+
 	async function executeMerge() {
 		if (isMerging || modeTargetCount === 0) return;
 
@@ -798,6 +804,52 @@
 						title={`Merging ${modeTargetCount} uploaded file(s) -> 1 .${selectedMode === 'csv' || selectedMode === 'all_to_csv' ? 'CSV' : 'JSON'}...`}
 						detail="Combining all records and aligning schemas on Rust backend"
 					/>
+				{/if}
+
+				{#if lastMergeResult?.link_audit}
+					{@const la = lastMergeResult.link_audit}
+					<div class="link-audit-summary-bar" role="status">
+						<div class="las-left mono">
+							<span class="las-title">Audit Hasil Merge (bentuk_catat &amp; Domain Farm):</span>
+							<span><strong>{la.unique_links}</strong> link unik</span>
+							<span>·</span>
+							<span><strong>{la.unique_registered_domains ?? la.unique_links}</strong> apex domain unik</span>
+							<span>·</span>
+							<span class:las-warn={la.duplicate_rows_found > 0}>
+								<strong>{la.duplicate_rows_found}</strong> duplikat <code>bentuk_catat</code> ({la.duplicate_links_removed} dibuang)
+							</span>
+							{#if (la.domain_farm_duplicates_found ?? 0) > 0 || la.invalid_rule_rows > 0}
+								<span>·</span>
+								<span>{la.domain_farm_duplicates_found ?? 0} klaster domain farm · {la.invalid_rule_rows} langgar aturan sah</span>
+							{/if}
+						</div>
+						<div class="las-actions">
+							{#if la.duplicate_rows_found > 0}
+								<button
+									type="button"
+									class="cyber-btn cyber-btn-primary btn-compact"
+									disabled={isMerging}
+									onclick={() => void rerunMergeUnique(false)}
+								>
+									Re-Merge Unik (bentuk_catat)
+								</button>
+								<button
+									type="button"
+									class="cyber-btn btn-compact"
+									disabled={isMerging}
+									onclick={() => void rerunMergeUnique(true)}
+								>
+									Re-Merge Unik + Domain Farm
+								</button>
+							{/if}
+							<a
+								href={`/playbook?media=${encodeURIComponent(lastMergeResult.stored_file.relative_path)}`}
+								class="cyber-btn btn-compact"
+							>
+								Ekstrak di Playbook 303 -&gt;
+							</a>
+						</div>
+					</div>
 				{/if}
 
 				{#if mergeError}
@@ -1688,6 +1740,43 @@
 		background: var(--bg-subpanel);
 		color: var(--text-muted);
 		font-size: 0.75rem;
+	}
+
+	.link-audit-summary-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.55rem 0.85rem;
+		padding: 0.65rem 0.85rem;
+		border-radius: var(--radius-sm);
+		background: var(--bg-subpanel);
+		border: 1px solid rgba(56, 189, 248, 0.35);
+	}
+
+	.las-left {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem 0.45rem;
+		font-size: 0.72rem;
+		color: var(--text-secondary);
+	}
+
+	.las-title {
+		font-weight: 700;
+		color: var(--cyber-cyan);
+	}
+
+	.las-warn {
+		color: #f59e0b;
+	}
+
+	.las-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.38rem;
 	}
 
 	@media (max-width: 720px) {
