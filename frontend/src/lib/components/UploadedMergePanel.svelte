@@ -356,10 +356,12 @@
 		if (isMerging || modeTargetCount === 0) return;
 
 		let paths: string[] | undefined;
-		let scope: 'ip' | 'session' | 'all' = 'ip';
+		let scope: 'ip' | 'session' | 'all' = 'all';
 		let sessionParam: string | undefined;
+		let targetClientIp: string | undefined;
 
 		if (mergeScope === 'latest') {
+			scope = 'ip';
 			paths = latestSourceEntries
 				.filter((entry) => {
 					if (selectedMode === 'csv') return entry.file_type === 'csv';
@@ -371,7 +373,9 @@
 		} else if (mergeScope === 'session' && targetSessionForMerge) {
 			scope = 'session';
 			sessionParam = targetSessionForMerge;
+			targetClientIp = sessions.find((s) => s.session === targetSessionForMerge)?.client_ip;
 		} else if (mergeScope === 'selected') {
+			scope = 'all';
 			paths = selectedSourcePaths.filter((p) => {
 				if (selectedMode === 'csv') return p.endsWith('.csv');
 				if (selectedMode === 'json') return p.endsWith('.json');
@@ -384,6 +388,7 @@
 			paths,
 			scope,
 			session: sessionParam,
+			client_ip: targetClientIp,
 			output_name: customOutputName.trim() || undefined,
 			include_source: includeSource,
 			deduplicate,

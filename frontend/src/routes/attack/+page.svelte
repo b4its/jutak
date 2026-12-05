@@ -78,7 +78,7 @@
 	let desiredMergeFormat: FormatKind = $state('json');
 	let autoMergeEnabled = $state(true);
 	let autoMergeDedupByLink = $state(false);
-	let autoMergeScope: Exclude<MergeScope, 'all'> = $state('ip');
+	let autoMergeScope: MergeScope = $state('all');
 	let autoMergeOutputName = $state('');
 
 	let asideRenaming = $state(false);
@@ -1744,6 +1744,14 @@
 								<div class="auto-merge-row">
 									<span class="am-label">Scope:</span>
 									<div class="am-pills">
+										<button
+											type="button"
+											class="am-pill"
+											class:active={autoMergeScope === 'all'}
+											onclick={() => (autoMergeScope = 'all')}
+										>
+											All Network
+										</button>
 										<button
 											type="button"
 											class="am-pill"
