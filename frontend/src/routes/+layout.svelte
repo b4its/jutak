@@ -156,6 +156,14 @@
 						<span>Preprocessing</span>
 					</a>
 					<a
+						href="/attack"
+						class="nav-link"
+						class:active={currentPath.startsWith('/attack')}
+					>
+						<CyberIcon name="send" size={14} />
+						<span>Attack</span>
+					</a>
+					<a
 						href="/playbook"
 						class="nav-link"
 						class:active={currentPath.startsWith('/playbook')}
