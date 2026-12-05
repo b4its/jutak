@@ -23,15 +23,18 @@
 		formatTimestamp,
 		getFileExtension,
 		getMediaDownloadUrl,
+		hasNonWhitespace,
 		inspectAndPrepareFile,
 		isAllowedCsvJsonFile,
 		mergeUploadedMedia,
+		readLocalFileForPreview,
 		renameMediaFile,
 		uploadFilesInParallel,
 		uploadTextEditorPayload,
 		type AttackSessionMode,
 		type AttachedFileItem,
 		type DroppedFileEntry,
+		type EditorAnalysisSnapshot,
 		type FormatKind,
 		type FormatSelector,
 		type MediaEntryInfo,
@@ -81,11 +84,18 @@
 	let asideRenameErr = $state<string | null>(null);
 	let asideRenameInputEl: HTMLInputElement | null = $state(null);
 
-	// Session A: Text Editor state
+	// Session A: Text Editor state (metrics/validation populated off-main-thread by editor Web Worker)
+	let editorRef: { flush: () => string } | null = $state(null);
 	let editorContent = $state(EDITOR_PRESETS[0].content);
 	let editorFormatSelector: FormatSelector = $state('auto');
 	let editorLoadedFilename: string | null = $state(null);
-	let editorSha256 = $state('calculating...');
+	let editorSnapshot = $state<EditorAnalysisSnapshot>({
+		formatInfo: detectContentFormat(EDITOR_PRESETS[0].content, 'auto'),
+		analysis: analyzeCsvJsonContent(EDITOR_PRESETS[0].content, 'auto'),
+		metrics: { lineCount: 11, wordCount: 22, byteCount: EDITOR_PRESETS[0].content.length, maxLineLength: 40 },
+		sha256: 'calculating...',
+		isProcessing: false
+	});
 	let editorReceipt: SessionSubmissionReceipt | null = $state(null);
 	let isSubmittingEditor = $state(false);
 	let editorErrorMsg: string | null = $state(null);
@@ -157,30 +167,21 @@
 		}
 	]);
 
-	// Session-scoped Text Editor derived analysis
-	let editorFormatInfo = $derived(detectContentFormat(editorContent, editorFormatSelector));
-	let editorDataAnalysis = $derived(analyzeCsvJsonContent(editorContent, editorFormatSelector));
-	let editorByteSize = $derived(new TextEncoder().encode(editorContent).length);
-	let editorLineCount = $derived(editorContent === '' ? 0 : editorContent.split('\n').length);
+	// Session-scoped Text Editor derived views (backed by off-thread worker snapshot)
+	let editorFormatInfo = $derived(editorSnapshot.formatInfo);
+	let editorDataAnalysis = $derived(editorSnapshot.analysis);
+	let editorByteSize = $derived(
+		editorSnapshot.isProcessing ? editorContent.length : editorSnapshot.metrics.byteCount
+	);
+	let editorSha256 = $derived(
+		editorSnapshot.isProcessing ? 'calculating...' : editorSnapshot.sha256
+	);
 
 	// Session-scoped File Uploader derived analysis
 	let uploaderStats = $derived(aggregateUploaderAnalysis(attachedFiles));
 	let inspectedFile = $derived(
 		selectedFileId ? (attachedFiles.find((f) => f.id === selectedFileId) ?? null) : null
 	);
-
-	$effect(() => {
-		const snapshot = editorContent;
-		let cancelled = false;
-		computeSha256(snapshot).then((digest) => {
-			if (!cancelled) {
-				editorSha256 = digest;
-			}
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
 
 	$effect(() => {
 		if (attachedFiles.length === 0) {
@@ -509,13 +510,10 @@
 		if (loadingFileId) return;
 		loadingFileId = item.id;
 		try {
-			const maxLoadBytes = 2 * 1024 * 1024;
-			const text =
-				item.size > maxLoadBytes
-					? await item.file.slice(0, maxLoadBytes).text()
-					: await item.file.text();
+			const maxLoadBytes = 16 * 1024 * 1024;
+			const { content: text, truncated } = await readLocalFileForPreview(item.file, maxLoadBytes);
 
-			if (mode === 'append' && editorContent.trim()) {
+			if (mode === 'append' && hasNonWhitespace(editorContent)) {
 				editorContent = `${editorContent.trimEnd()}\n${text}`;
 				editorLoadedFilename = `${editorLoadedFilename ? `${editorLoadedFilename} + ` : ''}${item.name}`;
 			} else {
@@ -529,7 +527,7 @@
 			notify(
 				'info',
 				mode === 'append' ? 'APPENDED TO EDITOR' : 'LOADED IN EDITOR',
-				`${item.name}${item.size > maxLoadBytes ? ' (truncated to 2 MB for editor performance)' : ''}`
+				`${item.name}${truncated ? ' (truncated to 16 MB for editor performance)' : ''}`
 			);
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : 'Unable to read file text';
@@ -595,10 +593,14 @@
 	}
 
 	async function handleSubmitTextEditor() {
-		if (!editorContent.trim() || isSubmittingEditor) return;
-		if (!editorDataAnalysis.valid) {
+		const latestContent = editorRef?.flush() ?? editorContent;
+		if (!hasNonWhitespace(latestContent) || isSubmittingEditor) return;
+		const verifiedAnalysis = editorSnapshot.isProcessing
+			? analyzeCsvJsonContent(latestContent, editorFormatSelector)
+			: editorDataAnalysis;
+		if (!verifiedAnalysis.valid) {
 			const invalidMsg =
-				editorDataAnalysis.error || 'Only valid CSV or JSON data is allowed.';
+				verifiedAnalysis.error || 'Only valid CSV or JSON data is allowed.';
 			editorReceipt = null;
 			editorErrorMsg = invalidMsg;
 			appendLog('WARN', `Text editor validation rejected: ${invalidMsg}`);
@@ -611,9 +613,14 @@
 		editorErrorMsg = null;
 
 		try {
-			const fallbackDigest = await computeSha256(editorContent);
+			const fallbackDigest =
+				!editorSnapshot.isProcessing &&
+				editorSnapshot.sha256 &&
+				editorSnapshot.sha256 !== 'calculating...'
+					? editorSnapshot.sha256
+					: await computeSha256(latestContent);
 			const { filename, format, response } = await uploadTextEditorPayload(
-				editorContent,
+				latestContent,
 				editorFormatSelector
 			);
 			const savedMeta = response.files?.[0];
@@ -621,7 +628,7 @@
 			const savedSession = response.session || savedMeta?.session || nextSession;
 			const savedRel = savedMeta?.relative_path || `${savedIp}/${savedSession}/${format.ext}/${filename}`;
 			const digest = savedMeta?.sha256 || fallbackDigest;
-			const summary = `${format.label} · ${formatBytes(savedMeta?.bytes ?? editorByteSize)} · ${editorDataAnalysis.recordCount} rec -> media/${savedRel}`;
+			const summary = `${format.label} · ${formatBytes(savedMeta?.bytes ?? editorByteSize)} · ${verifiedAnalysis.recordCount} rec -> media/${savedRel}`;
 
 			clientIp = savedIp;
 			sessionOriginalNames = {
@@ -1148,12 +1155,14 @@
 		<div class="primary-pane">
 			{#if activeSession === 'editor'}
 				<UniversalHtmlEditor
+					bind:this={editorRef}
 					bind:value={editorContent}
 					bind:formatSelector={editorFormatSelector}
 					activeFilename={editorLoadedFilename}
 					theme={themeCtx?.current ?? 'dark'}
 					onLog={appendLog}
 					onSubmitToMedia={handleSubmitTextEditor}
+					onSnapshotChange={(snap) => (editorSnapshot = snap)}
 				/>
 
 				{#if lastMergePreviewItem}
@@ -1447,7 +1456,7 @@
 								id="submit-text-editor"
 								type="button"
 								class="cyber-btn cyber-btn-primary submit-btn"
-								disabled={!editorContent.trim() || isSubmittingEditor || isMerging}
+								disabled={!hasNonWhitespace(editorContent) || isSubmittingEditor || isMerging}
 								onclick={handleSubmitTextEditor}
 							>
 								<CyberIcon name="send" size={15} />
