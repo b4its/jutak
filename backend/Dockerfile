@@ -20,7 +20,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 jutak \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin jutak \
-    && mkdir -p /app/media/csv /app/media/json /app/media/merged \
+    && mkdir -p /app/media \
     && chown -R jutak:jutak /app
 
 WORKDIR /app

@@ -18,7 +18,7 @@ help: ## Show available Makefile commands
 	@printf "\n"
 
 media-dirs:
-	@mkdir -p media/csv media/json media/merged
+	@mkdir -p media
 
 up: media-dirs ## Start frontend and backend containers in background
 	$(COMPOSE) up -d
@@ -106,4 +106,4 @@ clean: ## Remove local build artifacts (target, build, .svelte-kit)
 	rm -rf backend/target frontend/build frontend/.svelte-kit
 
 clean-media: ## Remove stored CSV/JSON files inside media/
-	rm -rf media/csv/* media/json/* media/merged/*
+	rm -rf media/*
