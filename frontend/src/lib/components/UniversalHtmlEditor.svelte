@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, tick } from 'svelte';
+	import { getContext, tick, untrack } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import {
@@ -44,13 +44,14 @@
 	let cursorLine = $state(1);
 	let cursorCol = $state(1);
 	let copied = $state(false);
-	let previewDark = $state(true);
-	let lastSyncedTheme: 'dark' | 'light' | null = null;
+	let canvasOverride: boolean | null = $state(null);
+	let lastThemeProp: 'dark' | 'light' = untrack(() => theme);
+	let previewDark = $derived(canvasOverride ?? theme === 'dark');
 
 	$effect(() => {
-		if (theme !== lastSyncedTheme) {
-			lastSyncedTheme = theme;
-			previewDark = theme === 'dark';
+		if (theme !== lastThemeProp) {
+			lastThemeProp = theme;
+			canvasOverride = null;
 		}
 	});
 
@@ -425,7 +426,7 @@
 							type="button"
 							class="mini-toggle"
 							class:toggle-on={previewDark}
-							onclick={() => (previewDark = !previewDark)}
+							onclick={() => (canvasOverride = !previewDark)}
 							title="Toggle preview canvas background"
 						>
 							{previewDark ? 'Dark Canvas' : 'Light Canvas'}

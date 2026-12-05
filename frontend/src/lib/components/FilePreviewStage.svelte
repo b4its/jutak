@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import {
 		buildPreviewSrcDoc,
@@ -27,17 +28,18 @@
 	const PAGE_SIZE = 5;
 
 	let viewScope: 'all' | 'single' = $state('all');
-	let previewDark = $state(true);
+	let canvasOverride: boolean | null = $state(null);
+	let lastThemeProp: 'dark' | 'light' = untrack(() => theme);
+	let previewDark = $derived(canvasOverride ?? theme === 'dark');
 	let tallStage = $state(false);
 	let visibleLimit = $state(PAGE_SIZE);
 	let cardTabs = $state<Record<string, CardTab>>({});
-	let lastSyncedTheme: 'dark' | 'light' | null = null;
 	let prevSelectedId: string | null = null;
 
 	$effect(() => {
-		if (theme !== lastSyncedTheme) {
-			lastSyncedTheme = theme;
-			previewDark = theme === 'dark';
+		if (theme !== lastThemeProp) {
+			lastThemeProp = theme;
+			canvasOverride = null;
 		}
 	});
 
@@ -255,7 +257,7 @@
 			<button
 				type="button"
 				class="cyber-btn cyber-btn-ghost btn-compact"
-				onclick={() => (previewDark = !previewDark)}
+				onclick={() => (canvasOverride = !previewDark)}
 				title="Toggle preview canvas background"
 			>
 				{previewDark ? 'Dark Canvas' : 'Light Canvas'}

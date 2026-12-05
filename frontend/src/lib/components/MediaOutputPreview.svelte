@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, tick } from 'svelte';
+	import { getContext, tick, untrack } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import {
@@ -59,8 +59,9 @@
 	}
 
 	let previewTab: PreviewTab = $state('render');
-	let previewDark = $state(true);
-	let lastSyncedTheme: 'dark' | 'light' | null = null;
+	let canvasOverride: boolean | null = $state(null);
+	let lastThemeProp: 'dark' | 'light' = untrack(() => theme);
+	let previewDark = $derived(canvasOverride ?? theme === 'dark');
 	let copiedPreview = $state(false);
 
 	let isRenaming = $state(false);
@@ -80,9 +81,9 @@
 	}
 
 	$effect(() => {
-		if (theme !== lastSyncedTheme) {
-			lastSyncedTheme = theme;
-			previewDark = theme === 'dark';
+		if (theme !== lastThemeProp) {
+			lastThemeProp = theme;
+			canvasOverride = null;
 		}
 	});
 
@@ -216,7 +217,7 @@
 				<button
 					type="button"
 					class="cyber-btn cyber-btn-ghost btn-compact"
-					onclick={() => (previewDark = !previewDark)}
+					onclick={() => (canvasOverride = !previewDark)}
 				>
 					{previewDark ? 'Dark Canvas' : 'Light Canvas'}
 				</button>
@@ -501,7 +502,7 @@
 	.merged-iframe {
 		display: block;
 		width: 100%;
-		height: 390px;
+		height: 450px;
 		border: none;
 		background: var(--bg-input);
 	}
@@ -509,7 +510,7 @@
 	.code-dump {
 		margin: 0;
 		padding: 0.9rem 1rem;
-		max-height: 390px;
+		max-height: 450px;
 		overflow: auto;
 		font-size: 0.75rem;
 		line-height: 1.55;
