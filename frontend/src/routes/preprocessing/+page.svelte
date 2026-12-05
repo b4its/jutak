@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { afterNavigate, replaceState } from '$app/navigation';
 	import { getContext, onDestroy, onMount, tick } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
@@ -270,12 +271,21 @@
 		}
 	}
 
-	onMount(() => {
-		const params = new URLSearchParams(window.location.search);
-		const modeParam = params.get('mode');
+	function syncModeFromUrl(url: URL) {
+		const modeParam = url.searchParams.get('mode');
 		if (modeParam === 'uploader' || modeParam === 'editor' || modeParam === 'merge') {
 			activeSession = modeParam;
 		}
+	}
+
+	afterNavigate(({ to }) => {
+		if (to?.url) {
+			syncModeFromUrl(to.url);
+		}
+	});
+
+	onMount(() => {
+		syncModeFromUrl(new URL(window.location.href));
 
 		refreshRustHealth(false);
 		const retryTimer = window.setTimeout(() => {
@@ -313,7 +323,7 @@
 		if (typeof window !== 'undefined') {
 			const url = new URL(window.location.href);
 			url.searchParams.set('mode', next);
-			window.history.replaceState({}, '', url);
+			replaceState(url, {});
 		}
 		if (next === 'editor') {
 			appendLog('SESSION', 'Switched to TEXT EDITOR workspace');
