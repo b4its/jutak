@@ -1,8 +1,14 @@
+mod merge;
 mod storage;
 
+use crate::merge::{
+    MAX_PREVIEW_BYTES, MergeMode, MergeOptions, merge_files_blocking, truncate_utf8_preview,
+};
 use crate::storage::{MediaEntryInfo, MediaStorage, StoredFileMeta};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -10,6 +16,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
@@ -89,7 +96,88 @@ struct MediaListResponse {
     media_dir: String,
     count: usize,
     has_more: bool,
+    total_matching: usize,
+    csv_count: usize,
+    json_count: usize,
+    merged_count: usize,
+    total_bytes: u64,
     entries: Vec<MediaEntryInfo>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct MergeRequest {
+    mode: String,
+    paths: Option<Vec<String>>,
+    #[serde(default)]
+    include_source: bool,
+    #[serde(default)]
+    deduplicate: bool,
+    #[serde(default = "default_true")]
+    skip_invalid: bool,
+    #[serde(default = "default_true")]
+    pretty_json: bool,
+}
+
+#[derive(Serialize)]
+struct MergeResponse {
+    ok: bool,
+    mode: String,
+    output_format: String,
+    stored_file: StoredFileMeta,
+    source_file_count: usize,
+    merged_file_count: usize,
+    skipped_count: usize,
+    source_files: Vec<String>,
+    skipped_files: Vec<String>,
+    record_count: usize,
+    field_count: usize,
+    fields: Vec<String>,
+    duration_ms: u128,
+    preview_text: String,
+    preview_truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct MediaFileQuery {
+    path: String,
+    download: Option<String>,
+    max_bytes: Option<usize>,
+}
+
+impl MediaFileQuery {
+    fn is_download(&self) -> bool {
+        self.download
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    }
+}
+
+#[derive(Serialize)]
+struct MediaFilePreviewResponse {
+    ok: bool,
+    relative_path: String,
+    filename: String,
+    file_type: String,
+    size: u64,
+    truncated: bool,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteBatchRequest {
+    paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DeleteMediaResponse {
+    ok: bool,
+    deleted_count: usize,
+    deleted: Vec<String>,
+    errors: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -164,6 +252,12 @@ fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health_handler))
         .route("/api/upload", post(upload_handler))
         .route("/api/media", get(media_list_handler))
+        .route(
+            "/api/media/file",
+            get(media_file_handler).delete(delete_media_file_handler),
+        )
+        .route("/api/media/delete", post(delete_media_batch_handler))
+        .route("/api/merge", post(merge_handler))
         .layer(DefaultBodyLimit::disable())
         .layer(cors)
         .with_state(state)
@@ -328,12 +422,12 @@ async fn media_list_handler(
     Query(query): Query<MediaListQuery>,
 ) -> Result<Json<MediaListResponse>, (StatusCode, Json<ApiError>)> {
     let offset = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let dir_filter = query.file_type.as_deref().or(query.session.as_deref());
 
-    let (entries, has_more) = state
+    let (entries, has_more, total_matching, summary) = state
         .storage
-        .list_media_paginated(dir_filter, offset, limit)
+        .list_media_with_summary(dir_filter, offset, limit)
         .await
         .map_err(|e| {
             (
@@ -350,7 +444,285 @@ async fn media_list_handler(
         media_dir: state.storage.root_dir.to_string_lossy().to_string(),
         count: entries.len(),
         has_more,
+        total_matching,
+        csv_count: summary.csv_count,
+        json_count: summary.json_count,
+        merged_count: summary.merged_count,
+        total_bytes: summary.total_bytes,
         entries,
+    }))
+}
+
+fn err_response(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
+    (
+        status,
+        Json(ApiError {
+            ok: false,
+            error: msg.into(),
+        }),
+    )
+}
+
+async fn merge_handler(
+    State(state): State<AppState>,
+    Json(req): Json<MergeRequest>,
+) -> Result<Json<MergeResponse>, (StatusCode, Json<ApiError>)> {
+    let started = Instant::now();
+    let mode = MergeMode::parse(&req.mode).map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+
+    let resolved_files: Vec<(String, PathBuf)> = match req.paths {
+        Some(explicit_paths) => {
+            if explicit_paths.is_empty() {
+                return Err(err_response(
+                    StatusCode::BAD_REQUEST,
+                    "Select at least one uploaded CSV or JSON file to merge.",
+                ));
+            }
+            let mut out = Vec::with_capacity(explicit_paths.len());
+            let mut seen = BTreeSet::new();
+            for raw in explicit_paths {
+                let (rel, canonical) = state
+                    .storage
+                    .resolve_safe_media_path(&raw, &["csv/", "json/"])
+                    .await
+                    .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+                if seen.insert(rel.clone()) {
+                    out.push((rel, canonical));
+                }
+            }
+            out
+        }
+        None => {
+            let source_rels = state
+                .storage
+                .list_source_files_for_merge(
+                    mode.allows_csv_sources(),
+                    mode.allows_json_sources(),
+                )
+                .await
+                .map_err(|e| {
+                    err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed reading uploaded files: {e}"),
+                    )
+                })?;
+
+            if source_rels.is_empty() {
+                return Err(err_response(
+                    StatusCode::BAD_REQUEST,
+                    "No uploaded CSV or JSON files found in media/. Upload files first before merging.",
+                ));
+            }
+
+            source_rels
+                .into_iter()
+                .map(|rel| {
+                    let full = state.storage.root_dir.join(&rel);
+                    (rel, full)
+                })
+                .collect()
+        }
+    };
+
+    // Ensure at least one file matches the requested mode when explicit paths were given
+    let matching_count = resolved_files
+        .iter()
+        .filter(|(rel, _)| {
+            (rel.ends_with(".csv") && mode.allows_csv_sources())
+                || (rel.ends_with(".json") && mode.allows_json_sources())
+        })
+        .count();
+
+    if matching_count == 0 {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "None of the selected uploaded files match merge mode \"{}\".",
+                mode.as_str()
+            ),
+        ));
+    }
+
+    let options = MergeOptions {
+        include_source: req.include_source,
+        deduplicate: req.deduplicate,
+        skip_invalid: req.skip_invalid,
+        pretty_json: req.pretty_json,
+    };
+
+    let merge_payload = tokio::task::spawn_blocking(move || {
+        merge_files_blocking(mode, &resolved_files, options)
+    })
+    .await
+    .map_err(|e| {
+        err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Merge worker failed: {e}"),
+        )
+    })?
+    .map_err(|e| err_response(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+
+    let stored_file = state
+        .storage
+        .save_merged_bytes(mode.output_ext(), merge_payload.bytes)
+        .await
+        .map_err(|e| {
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed saving merged output: {e}"),
+            )
+        })?;
+
+    let duration_ms = started.elapsed().as_millis();
+    info!(
+        mode = mode.as_str(),
+        output = %stored_file.relative_path,
+        merged_files = merge_payload.merged_file_count,
+        records = merge_payload.record_count,
+        bytes = stored_file.bytes,
+        duration_ms,
+        "Merged uploaded datasets into unified file"
+    );
+
+    Ok(Json(MergeResponse {
+        ok: true,
+        mode: mode.as_str().to_string(),
+        output_format: merge_payload.output_format,
+        stored_file,
+        source_file_count: merge_payload.source_file_count,
+        merged_file_count: merge_payload.merged_file_count,
+        skipped_count: merge_payload.skipped_count,
+        source_files: merge_payload.source_files,
+        skipped_files: merge_payload.skipped_files,
+        record_count: merge_payload.record_count,
+        field_count: merge_payload.field_count,
+        fields: merge_payload.fields,
+        duration_ms,
+        preview_text: merge_payload.preview_text,
+        preview_truncated: merge_payload.preview_truncated,
+    }))
+}
+
+async fn media_file_handler(
+    State(state): State<AppState>,
+    Query(query): Query<MediaFileQuery>,
+) -> Result<Response, (StatusCode, Json<ApiError>)> {
+    let (rel, canonical) = state
+        .storage
+        .resolve_safe_media_path(&query.path, &["csv/", "json/", "merged/"])
+        .await
+        .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+
+    let filename = rel.rsplit('/').next().unwrap_or("dataset").to_string();
+    let is_csv = rel.ends_with(".csv");
+    let file_type = if is_csv { "csv" } else { "json" };
+
+    if query.is_download() {
+        let bytes = tokio::fs::read(&canonical).await.map_err(|e| {
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed reading file: {e}"),
+            )
+        })?;
+        let content_type = if is_csv {
+            "text/csv; charset=utf-8"
+        } else {
+            "application/json; charset=utf-8"
+        };
+        let disposition = format!("attachment; filename=\"{filename}\"");
+
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_DISPOSITION, disposition)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .body(Body::from(bytes))
+            .map_err(|e| {
+                err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed building response: {e}"),
+                )
+            });
+    }
+
+    let meta = tokio::fs::metadata(&canonical).await.map_err(|e| {
+        err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed reading file metadata: {e}"),
+        )
+    })?;
+
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(MAX_PREVIEW_BYTES)
+        .clamp(1024, 2 * 1024 * 1024);
+
+    let file = tokio::fs::File::open(&canonical).await.map_err(|e| {
+        err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed opening file: {e}"),
+        )
+    })?;
+    let mut buf = Vec::with_capacity(max_bytes.min(meta.len() as usize + 1));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| {
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed reading preview bytes: {e}"),
+            )
+        })?;
+
+    let (content, truncated) = truncate_utf8_preview(&buf, max_bytes);
+
+    Ok(Json(MediaFilePreviewResponse {
+        ok: true,
+        relative_path: rel,
+        filename,
+        file_type: file_type.to_string(),
+        size: meta.len(),
+        truncated,
+        content,
+    })
+    .into_response())
+}
+
+async fn delete_media_file_handler(
+    State(state): State<AppState>,
+    Query(query): Query<MediaFileQuery>,
+) -> Result<Json<DeleteMediaResponse>, (StatusCode, Json<ApiError>)> {
+    let (deleted, errors) = state.storage.delete_media_paths(&[query.path]).await;
+    if deleted.is_empty() && !errors.is_empty() {
+        return Err(err_response(StatusCode::BAD_REQUEST, errors[0].clone()));
+    }
+    Ok(Json(DeleteMediaResponse {
+        ok: errors.is_empty(),
+        deleted_count: deleted.len(),
+        deleted,
+        errors,
+    }))
+}
+
+async fn delete_media_batch_handler(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteBatchRequest>,
+) -> Result<Json<DeleteMediaResponse>, (StatusCode, Json<ApiError>)> {
+    if req.paths.is_empty() {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Provide at least one media path to delete.",
+        ));
+    }
+    let (deleted, errors) = state.storage.delete_media_paths(&req.paths).await;
+    if deleted.is_empty() && !errors.is_empty() {
+        return Err(err_response(StatusCode::BAD_REQUEST, errors[0].clone()));
+    }
+    Ok(Json(DeleteMediaResponse {
+        ok: errors.is_empty(),
+        deleted_count: deleted.len(),
+        deleted,
+        errors,
     }))
 }
 
@@ -570,6 +942,182 @@ mod tests {
             "Unexpected csv hashed name: {csv_name}"
         );
         assert!(!temp_media.join("pdf").exists());
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&temp_media).await;
+    }
+
+    async fn send_http_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        json_body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = json_body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
+        );
+        if json_body.is_some() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if !body.is_empty() {
+            stream.write_all(body.as_bytes()).await.unwrap();
+        }
+        stream.flush().await.unwrap();
+
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn merge_requires_uploaded_files_and_merges_uploaded_csv_and_json() {
+        let temp_media = std::env::temp_dir().join(format!(
+            "jutak-merge-http-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = MediaStorage::new(temp_media.clone(), 16).await.unwrap();
+        let state = AppState {
+            storage: storage.clone(),
+            max_concurrent_io: 16,
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 1. Before any upload, merge must reject with 400
+        let (status, _, err_body) =
+            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"csv"}"#)).await;
+        assert_eq!(status, 400, "Expected 400 before upload, got {status}: {err_body}");
+
+        // 2. Upload 2 CSVs and 2 JSONs
+        let upload_resp = send_multipart(
+            addr,
+            "----MergeFlowBoundary",
+            &[
+                ("part1.csv", "id,name\n1,Alpha\n"),
+                ("part2.csv", "name,id,tier\nBeta,2,pro\n"),
+                ("obj.json", r#"{"id":10,"tag":"one"}"#),
+                ("arr.json", r#"[{"id":11,"tag":"two"},{"id":12,"tag":"three"}]"#),
+            ],
+        )
+        .await;
+        assert!(upload_resp.contains("200 OK"), "Upload failed: {upload_resp}");
+
+        // 3. Verify /api/media summary counts
+        let (list_status, _, list_body) = send_http_request(addr, "GET", "/api/media", None).await;
+        assert_eq!(list_status, 200);
+        let list_json: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(list_json["csv_count"], 2);
+        assert_eq!(list_json["json_count"], 2);
+        assert_eq!(list_json["merged_count"], 0);
+
+        // 4. Merge uploaded CSVs into 1 unified CSV
+        let (csv_status, _, csv_body) =
+            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"csv"}"#)).await;
+        assert_eq!(csv_status, 200, "CSV merge failed: {csv_body}");
+        let csv_merge: serde_json::Value = serde_json::from_str(&csv_body).unwrap();
+        assert_eq!(csv_merge["output_format"], "csv");
+        assert_eq!(csv_merge["merged_file_count"], 2);
+        assert_eq!(csv_merge["record_count"], 2);
+        let merged_csv_rel = csv_merge["stored_file"]["relative_path"].as_str().unwrap().to_string();
+        assert!(merged_csv_rel.starts_with("merged/"));
+        assert!(temp_media.join(&merged_csv_rel).is_file());
+
+        // 5. Merging CSVs again must NOT recursively include media/merged/*.csv
+        let (csv2_status, _, csv2_body) =
+            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"csv"}"#)).await;
+        assert_eq!(csv2_status, 200);
+        let csv2_merge: serde_json::Value = serde_json::from_str(&csv2_body).unwrap();
+        assert_eq!(csv2_merge["merged_file_count"], 2);
+        assert_eq!(csv2_merge["record_count"], 2);
+
+        // 6. Merge uploaded JSONs into 1 unified JSON
+        let (json_status, _, json_body) =
+            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"json"}"#)).await;
+        assert_eq!(json_status, 200, "JSON merge failed: {json_body}");
+        let json_merge: serde_json::Value = serde_json::from_str(&json_body).unwrap();
+        assert_eq!(json_merge["output_format"], "json");
+        assert_eq!(json_merge["merged_file_count"], 2);
+        assert_eq!(json_merge["record_count"], 3);
+
+        // 7. Cross-format unify all (CSV + JSON -> 1 JSON)
+        let (all_status, _, all_body) =
+            send_http_request(addr, "POST", "/api/merge", Some(r#"{"mode":"all_to_json"}"#)).await;
+        assert_eq!(all_status, 200, "Unified merge failed: {all_body}");
+        let all_merge: serde_json::Value = serde_json::from_str(&all_body).unwrap();
+        assert_eq!(all_merge["merged_file_count"], 4);
+        assert_eq!(all_merge["record_count"], 5);
+
+        // 8. Reject explicit merge referencing merged/ or traversal
+        let bad_merge_body = format!(r#"{{"mode":"csv","paths":["{merged_csv_rel}"]}}"#);
+        let (bad_status, _, _) =
+            send_http_request(addr, "POST", "/api/merge", Some(&bad_merge_body)).await;
+        assert_eq!(bad_status, 400);
+
+        let (trav_status, _, _) = send_http_request(
+            addr,
+            "POST",
+            "/api/merge",
+            Some(r#"{"mode":"csv","paths":["../secret.csv"]}"#),
+        )
+        .await;
+        assert_eq!(trav_status, 400);
+
+        // 9. Download and preview merged file
+        let (dl_status, dl_head, dl_body) = send_http_request(
+            addr,
+            "GET",
+            &format!("/api/media/file?path={merged_csv_rel}&download=1"),
+            None,
+        )
+        .await;
+        assert_eq!(dl_status, 200);
+        assert!(dl_head.to_ascii_lowercase().contains("content-disposition: attachment"));
+        assert!(dl_body.contains("Alpha"));
+        assert!(dl_body.contains("Beta"));
+
+        let (prev_status, _, prev_body) = send_http_request(
+            addr,
+            "GET",
+            &format!("/api/media/file?path={merged_csv_rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(prev_status, 200);
+        let prev_json: serde_json::Value = serde_json::from_str(&prev_body).unwrap();
+        assert_eq!(prev_json["ok"], true);
+        assert!(prev_json["content"].as_str().unwrap().contains("id,name,tier"));
+
+        // 10. Delete merged file cleanly
+        let (del_status, _, del_body) = send_http_request(
+            addr,
+            "DELETE",
+            &format!("/api/media/file?path={merged_csv_rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(del_status, 200, "Delete failed: {del_body}");
+        assert!(!temp_media.join(&merged_csv_rel).exists());
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&temp_media).await;

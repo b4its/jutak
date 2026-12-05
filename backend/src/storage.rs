@@ -60,10 +60,22 @@ pub struct StoredFileMeta {
     pub sha256: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MediaEntryInfo {
     pub relative_path: String,
+    pub filename: String,
+    pub file_type: String,
+    pub category: String,
     pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct MediaInventorySummary {
+    pub csv_count: usize,
+    pub json_count: usize,
+    pub merged_count: usize,
+    pub total_bytes: u64,
 }
 
 impl MediaStorage {
@@ -451,8 +463,43 @@ impl MediaStorage {
         .map_err(|e| format!("Worker join error: {e}"))?
     }
 
+    fn build_entry_info(relative_path: String, meta: &std::fs::Metadata) -> MediaEntryInfo {
+        let filename = relative_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&relative_path)
+            .to_string();
+        let file_type = Path::new(&filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s == "csv" || s == "json")
+            .unwrap_or_else(|| "unknown".to_string());
+        let category = if relative_path.starts_with("merged/") {
+            "merged".to_string()
+        } else {
+            "source".to_string()
+        };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+
+        MediaEntryInfo {
+            relative_path,
+            filename,
+            file_type,
+            category,
+            size: meta.len(),
+            modified_ms,
+        }
+    }
+
     /// Streams directory traversal lazily and stops once `offset + limit` items are collected,
     /// avoiding loading millions of directory entries into memory.
+    #[cfg(test)]
     pub async fn list_media_paginated(
         &self,
         session_filter: Option<&str>,
@@ -498,10 +545,7 @@ impl MediaStorage {
                         .strip_prefix(&self.root_dir)
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                         .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
-                    results.push(MediaEntryInfo {
-                        relative_path: rel,
-                        size: meta.len(),
-                    });
+                    results.push(Self::build_entry_info(rel, &meta));
                     seen += 1;
                 }
             }
@@ -512,6 +556,275 @@ impl MediaStorage {
         }
 
         Ok((results, has_more))
+    }
+
+    /// Collects up to `MAX_SCAN_ENTRIES` media entries, builds inventory counts,
+    /// sorts newest-first, and returns the requested slice.
+    pub async fn list_media_with_summary(
+        &self,
+        dir_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<MediaEntryInfo>, bool, usize, MediaInventorySummary), std::io::Error> {
+        const MAX_SCAN_ENTRIES: usize = 10_000;
+
+        let mut summary = MediaInventorySummary::default();
+        let mut all_matching: Vec<(u128, MediaEntryInfo)> = Vec::new();
+        let normalized_filter = dir_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Self::sanitize_session);
+
+        let mut stack = vec![self.root_dir.clone()];
+        let mut scanned = 0usize;
+
+        while let Some(dir) = stack.pop() {
+            let mut entries = match fs::read_dir(&dir).await {
+                Ok(rd) => rd,
+                Err(_) => continue,
+            };
+
+            while let Some(entry) = entries.next_entry().await? {
+                let ft = entry.file_type().await?;
+                let path = entry.path();
+                if ft.is_dir() {
+                    stack.push(path);
+                } else if ft.is_file() {
+                    let meta = entry.metadata().await?;
+                    let rel = path
+                        .strip_prefix(&self.root_dir)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+                    if !rel.starts_with("csv/")
+                        && !rel.starts_with("json/")
+                        && !rel.starts_with("merged/")
+                    {
+                        continue;
+                    }
+                    let info = Self::build_entry_info(rel, &meta);
+                    if info.file_type != "csv" && info.file_type != "json" {
+                        continue;
+                    }
+
+                    summary.total_bytes = summary.total_bytes.saturating_add(info.size);
+                    if info.category == "merged" {
+                        summary.merged_count += 1;
+                    } else if info.file_type == "csv" {
+                        summary.csv_count += 1;
+                    } else if info.file_type == "json" {
+                        summary.json_count += 1;
+                    }
+
+                    let matches_filter = match normalized_filter.as_deref() {
+                        Some("csv") => info.category == "source" && info.file_type == "csv",
+                        Some("json") => info.category == "source" && info.file_type == "json",
+                        Some("merged") => info.category == "merged",
+                        Some("source") => info.category == "source",
+                        Some(other) => {
+                            info.relative_path.starts_with(&format!("{other}/"))
+                                || info.relative_path == other
+                        }
+                        None => true,
+                    };
+
+                    if matches_filter && all_matching.len() < MAX_SCAN_ENTRIES {
+                        let modified_ns = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        all_matching.push((modified_ns, info));
+                    }
+
+                    scanned += 1;
+                    if scanned >= MAX_SCAN_ENTRIES * 2 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Deterministic newest-first display order with nanosecond precision
+        all_matching.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.relative_path.cmp(&b.1.relative_path))
+        });
+
+        let total_matching = all_matching.len();
+        let start = offset.min(total_matching);
+        let end = start.saturating_add(limit).min(total_matching);
+        let has_more = end < total_matching;
+        let slice = all_matching[start..end]
+            .iter()
+            .map(|(_, info)| info.clone())
+            .collect();
+
+        Ok((slice, has_more, total_matching, summary))
+    }
+
+    /// Collects uploaded source files from `media/csv/` and/or `media/json/` (never `media/merged/`),
+    /// ordered chronologically oldest-first so merged output follows upload order.
+    pub async fn list_source_files_for_merge(
+        &self,
+        include_csv: bool,
+        include_json: bool,
+    ) -> Result<Vec<String>, std::io::Error> {
+        let mut entries_with_time: Vec<(u128, String)> = Vec::new();
+        let mut dirs = Vec::new();
+        if include_csv {
+            dirs.push(("csv", "csv"));
+        }
+        if include_json {
+            dirs.push(("json", "json"));
+        }
+
+        for (dir_name, expected_ext) in dirs {
+            let dir_path = self.root_dir.join(dir_name);
+            if !fs::try_exists(&dir_path).await.unwrap_or(false) {
+                continue;
+            }
+            let mut rd = fs::read_dir(&dir_path).await?;
+            while let Some(entry) = rd.next_entry().await? {
+                let ft = entry.file_type().await?;
+                if !ft.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext != expected_ext {
+                    continue;
+                }
+                let meta = entry.metadata().await?;
+                let modified_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let rel = path
+                    .strip_prefix(&self.root_dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+                entries_with_time.push((modified_ns, rel));
+            }
+        }
+
+        entries_with_time.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(entries_with_time.into_iter().map(|(_, rel)| rel).collect())
+    }
+
+    /// Validates a relative path strictly inside `root_dir` and inside one of `allowed_prefixes`
+    /// (e.g. `["csv/", "json/"]` or `["csv/", "json/", "merged/"]`).
+    pub async fn resolve_safe_media_path(
+        &self,
+        raw_rel: &str,
+        allowed_prefixes: &[&str],
+    ) -> Result<(String, PathBuf), String> {
+        let normalized = raw_rel.trim().replace('\\', "/");
+        if normalized.is_empty()
+            || normalized.starts_with('/')
+            || normalized.contains('\0')
+            || normalized.contains("..")
+        {
+            return Err(format!("Invalid media path: {raw_rel}"));
+        }
+
+        if !allowed_prefixes.iter().any(|p| normalized.starts_with(p)) {
+            return Err(format!(
+                "Path \"{normalized}\" is outside allowed folders ({})",
+                allowed_prefixes.join(", ")
+            ));
+        }
+
+        let rel_path = Path::new(&normalized);
+        let ext = rel_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "csv" && ext != "json" {
+            return Err(format!("Unsupported file extension in \"{normalized}\""));
+        }
+
+        let joined = self.root_dir.join(rel_path);
+        let canonical = fs::canonicalize(&joined)
+            .await
+            .map_err(|_| format!("Uploaded file not found: {normalized}"))?;
+
+        if !canonical.starts_with(&self.root_dir) {
+            return Err(format!("Path escapes media directory: {normalized}"));
+        }
+        let meta = fs::metadata(&canonical)
+            .await
+            .map_err(|e| format!("Failed reading metadata for {normalized}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("Target is not a regular file: {normalized}"));
+        }
+
+        Ok((normalized, canonical))
+    }
+
+    pub async fn save_merged_bytes(
+        &self,
+        ext: &str,
+        bytes: Vec<u8>,
+    ) -> Result<StoredFileMeta, String> {
+        let normalized_ext = if ext.eq_ignore_ascii_case("csv") {
+            "csv"
+        } else if ext.eq_ignore_ascii_case("json") {
+            "json"
+        } else {
+            return Err(format!("Unsupported merged output format: {ext}"));
+        };
+
+        let merged_dir = self.root_dir.join("merged");
+        self.ensure_dir_cached(&merged_dir)
+            .await
+            .map_err(|e| format!("Failed creating merged directory: {e}"))?;
+
+        let hashed_filename = Self::generate_hashed_filename(normalized_ext);
+        let candidate_path = merged_dir.join(&hashed_filename);
+        let _permit = self
+            .io_semaphore
+            .acquire()
+            .await
+            .map_err(|_| "Storage semaphore closed".to_string())?;
+
+        self.write_single_buffer_blocking(
+            &candidate_path,
+            &hashed_filename,
+            normalized_ext,
+            bytes,
+        )
+        .await
+    }
+
+    pub async fn delete_media_paths(
+        &self,
+        raw_paths: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut deleted = Vec::new();
+        let mut errors = Vec::new();
+
+        for raw in raw_paths {
+            match self
+                .resolve_safe_media_path(raw, &["csv/", "json/", "merged/"])
+                .await
+            {
+                Ok((rel, canonical)) => match fs::remove_file(&canonical).await {
+                    Ok(()) => deleted.push(rel),
+                    Err(e) => errors.push(format!("{rel}: {e}")),
+                },
+                Err(err) => errors.push(err),
+            }
+        }
+
+        (deleted, errors)
     }
 }
 
@@ -612,5 +925,50 @@ mod tests {
             );
             assert!(seen.insert(name), "Collision detected in hashed filenames");
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_safe_media_path_blocks_traversal_and_disallowed_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "jutak-safe-path-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = MediaStorage::new(base.clone(), 8).await.unwrap();
+        let saved = storage.save_merged_bytes("csv", b"a,b\n1,2\n".to_vec()).await.unwrap();
+        assert!(saved.relative_path.starts_with("merged/"));
+        assert!(storage.root_dir.join(&saved.relative_path).is_file());
+
+        // Allowed when "merged/" is included
+        assert!(
+            storage
+                .resolve_safe_media_path(&saved.relative_path, &["csv/", "json/", "merged/"])
+                .await
+                .is_ok()
+        );
+        // Blocked when only source dirs are allowed
+        assert!(
+            storage
+                .resolve_safe_media_path(&saved.relative_path, &["csv/", "json/"])
+                .await
+                .is_err()
+        );
+        // Traversal and invalid prefixes always blocked
+        assert!(
+            storage
+                .resolve_safe_media_path("../Cargo.toml", &["csv/", "json/", "merged/"])
+                .await
+                .is_err()
+        );
+        assert!(
+            storage
+                .resolve_safe_media_path("/etc/passwd", &["csv/", "json/", "merged/"])
+                .await
+                .is_err()
+        );
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
     }
 }
