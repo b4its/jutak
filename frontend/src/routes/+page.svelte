@@ -26,7 +26,7 @@
 
 			<h1 class="hub-title display-font">High-Speed CSV &amp; JSON Workspace</h1>
 			<p class="hub-desc">
-				Open the <code>Data Console</code> to author, inspect, and stream <strong>.csv</strong> &amp; <strong>.json</strong> datasets directly into organized <code>media/&lt;ip&gt;/sesi1, sesi2/</code> folders with automatic unified merging.
+				Open <code>Preprocessing</code> to author, inspect, and stream <strong>.csv</strong> &amp; <strong>.json</strong> datasets directly into organized <code>media/&lt;ip&gt;/sesi1, sesi2/</code> folders with automatic unified merging.
 			</p>
 
 			<div class="hub-features">
@@ -61,16 +61,16 @@
 			</div>
 
 			<div class="hub-actions">
-				<a href="/attack?mode=uploader" class="cyber-btn cyber-btn-primary launch-btn">
+				<a href="/preprocessing?mode=uploader" class="cyber-btn cyber-btn-primary launch-btn">
 					<CyberIcon name="upload" size={15} />
 					<span>Upload &amp; Merge Files</span>
 					<CyberIcon name="chevron-right" size={15} />
 				</a>
-				<a href="/attack?mode=editor" class="cyber-btn launch-btn">
+				<a href="/preprocessing?mode=editor" class="cyber-btn launch-btn">
 					<CyberIcon name="code" size={15} />
 					<span>Open Studio Editor</span>
 				</a>
-				<a href="/attack?mode=merge" class="cyber-btn cyber-btn-ghost launch-btn">
+				<a href="/preprocessing?mode=merge" class="cyber-btn cyber-btn-ghost launch-btn">
 					<CyberIcon name="layers" size={15} />
 					<span>Merge &amp; Vault</span>
 				</a>

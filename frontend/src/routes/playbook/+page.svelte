@@ -56,7 +56,7 @@
 	const PLAYBOOK_STEPS = [
 		{ id: 'step-1', num: 1, title: 'Daftar & Bentuk Tim', route: '/hackaton-anti-judol/daftar' },
 		{ id: 'step-2', num: 2, title: 'Ambil API Key Netra (DeepSeek)', route: '/hackaton-anti-judol/tim' },
-		{ id: 'step-3', num: 3, title: 'Saring Link & Domain Unik (Merge)', route: '/attack?mode=merge' },
+		{ id: 'step-3', num: 3, title: 'Saring Link & Domain Unik (Merge)', route: '/preprocessing?mode=merge' },
 		{ id: 'step-4', num: 4, title: 'Siapkan claims.json', route: 'Maks 64 KB · 40 item' },
 		{ id: 'step-5', num: 5, title: 'Dossier PDF Teks Terpilih', route: 'Maks 25 MB · Non-Scan' },
 		{ id: 'step-6', num: 6, title: 'Preview & Kotak Diabaikan', route: '/hackaton-anti-judol/submit' },
@@ -649,7 +649,7 @@
 		</div>
 
 		<div class="hero-actions">
-			<a href="/attack?mode=merge" class="cyber-btn cyber-btn-ghost">
+			<a href="/preprocessing?mode=merge" class="cyber-btn cyber-btn-ghost">
 				<CyberIcon name="layers" size={14} />
 				<span>Kembali ke Merge Vault</span>
 			</a>

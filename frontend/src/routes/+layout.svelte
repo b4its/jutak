@@ -148,12 +148,12 @@
 						<span>Overview</span>
 					</a>
 					<a
-						href="/attack"
+						href="/preprocessing"
 						class="nav-link"
-						class:active={currentPath.startsWith('/attack')}
+						class:active={currentPath.startsWith('/preprocessing')}
 					>
 						<span class="nav-dot" aria-hidden="true"></span>
-						<span>Data Console</span>
+						<span>Preprocessing</span>
 					</a>
 					<a
 						href="/playbook"
