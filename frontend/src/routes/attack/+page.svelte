@@ -4,6 +4,9 @@
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import FileDropzone from '#lib/components/FileDropzone.svelte';
 	import FilePreviewStage from '#lib/components/FilePreviewStage.svelte';
+	import MediaOutputPreview, {
+		type MediaPreviewItem
+	} from '#lib/components/MediaOutputPreview.svelte';
 	import UniversalHtmlEditor from '#lib/components/UniversalHtmlEditor.svelte';
 	import UploadedMergePanel from '#lib/components/UploadedMergePanel.svelte';
 	import {
@@ -22,6 +25,7 @@
 		inspectAndPrepareFile,
 		isAllowedCsvJsonFile,
 		mergeUploadedMedia,
+		renameMediaFile,
 		uploadFilesInParallel,
 		uploadTextEditorPayload,
 		type AttackSessionMode,
@@ -68,6 +72,12 @@
 	let desiredMergeFormat: FormatKind = $state('json');
 	let autoMergeEnabled = $state(true);
 	let autoMergeScope: Exclude<MergeScope, 'all'> = $state('ip');
+	let autoMergeOutputName = $state('');
+
+	let asideRenaming = $state(false);
+	let asideRenameDraft = $state('');
+	let asideRenameBusy = $state(false);
+	let asideRenameErr = $state<string | null>(null);
 
 	// Session A: Text Editor state
 	let editorContent = $state(EDITOR_PRESETS[0].content);
@@ -108,6 +118,25 @@
 	let uploadedSourceTotal = $derived(mediaCsvCount + mediaJsonCount);
 	let latestCsvCount = $derived(latestUploadedPaths.filter((p) => p.endsWith('.csv')).length);
 	let latestJsonCount = $derived(latestUploadedPaths.filter((p) => p.endsWith('.json')).length);
+
+	let lastMergePreviewItem: MediaPreviewItem | null = $derived.by(() => {
+		if (!lastMergeResult) return null;
+		return {
+			relativePath: lastMergeResult.stored_file.relative_path,
+			filename: lastMergeResult.stored_file.original_name,
+			fileType: lastMergeResult.output_format,
+			size: lastMergeResult.stored_file.bytes,
+			content: lastMergeResult.preview_text,
+			truncated: lastMergeResult.preview_truncated,
+			recordCount: lastMergeResult.record_count,
+			fieldCount: lastMergeResult.field_count,
+			mergedFileCount: lastMergeResult.merged_file_count,
+			skippedCount: lastMergeResult.skipped_count,
+			skippedFiles: lastMergeResult.skipped_files,
+			durationMs: lastMergeResult.duration_ms,
+			isMergedOutput: true
+		};
+	});
 
 	let logs: TerminalLogEntry[] = $state([
 		{
@@ -546,6 +575,7 @@
 			scope: autoMergeScope,
 			session: sessionName,
 			client_ip: targetIp,
+			output_name: autoMergeOutputName.trim() || undefined,
 			include_source: false,
 			deduplicate: false,
 			skip_invalid: true,
@@ -793,9 +823,11 @@
 		try {
 			const result = await mergeUploadedMedia(req);
 			lastMergeResult = result;
+			asideRenaming = false;
+			asideRenameErr = null;
 			sessionOriginalNames = {
 				...sessionOriginalNames,
-				[result.stored_file.relative_path]: `unified-${result.output_format}.${result.output_format}`
+				[result.stored_file.relative_path]: result.stored_file.original_name
 			};
 
 			appendLog(
@@ -842,12 +874,100 @@
 		});
 	}
 
+	async function handleRenameMediaFile(
+		oldPath: string,
+		newName: string
+	): Promise<MediaEntryInfo> {
+		const res = await renameMediaFile(oldPath, newName);
+		const updated = res.entry;
+
+		const nextMap = { ...sessionOriginalNames };
+		delete nextMap[oldPath];
+		nextMap[updated.relative_path] = updated.filename;
+		sessionOriginalNames = nextMap;
+
+		latestUploadedPaths = latestUploadedPaths.map((p) =>
+			p === oldPath ? updated.relative_path : p
+		);
+
+		if (lastMergeResult && lastMergeResult.stored_file.relative_path === oldPath) {
+			const updatedRelDir = updated.relative_path;
+			const oldStored = lastMergeResult.stored_file.stored_path;
+			const oldPrefix = oldStored.endsWith(oldPath)
+				? oldStored.slice(0, oldStored.length - oldPath.length)
+				: '';
+			lastMergeResult = {
+				...lastMergeResult,
+				stored_file: {
+					...lastMergeResult.stored_file,
+					original_name: updated.filename,
+					relative_path: updatedRelDir,
+					stored_path: oldPrefix ? `${oldPrefix}${updatedRelDir}` : updatedRelDir
+				}
+			};
+		}
+
+		mediaEntries = mediaEntries.map((entry) =>
+			entry.relative_path === oldPath ? updated : entry
+		);
+
+		appendLog('FILE', `Renamed media/${oldPath} -> ${updated.filename}`);
+		notify('success', 'FILE RENAMED', `Saved as ${updated.filename}`);
+		await refreshMediaInventory(true);
+		return updated;
+	}
+
+	function stripExtForRename(name: string): string {
+		const lower = name.toLowerCase();
+		if (lower.endsWith('.csv')) return name.slice(0, -4);
+		if (lower.endsWith('.json')) return name.slice(0, -5);
+		return name;
+	}
+
+	function startAsideRename() {
+		if (!lastMergeResult) return;
+		asideRenameDraft = stripExtForRename(lastMergeResult.stored_file.original_name);
+		asideRenameErr = null;
+		asideRenaming = true;
+	}
+
+	async function submitAsideRename() {
+		if (!lastMergeResult || asideRenameBusy) return;
+		const trimmed = asideRenameDraft.trim();
+		if (!trimmed) {
+			asideRenameErr = 'Filename cannot be empty.';
+			return;
+		}
+		asideRenameBusy = true;
+		asideRenameErr = null;
+		try {
+			await handleRenameMediaFile(lastMergeResult.stored_file.relative_path, trimmed);
+			asideRenaming = false;
+		} catch (err) {
+			asideRenameErr = err instanceof Error ? err.message : 'Rename failed';
+		} finally {
+			asideRenameBusy = false;
+		}
+	}
+
+	function focusInlineMergedPreview() {
+		const el = document.getElementById('inline-merged-preview');
+		if (el) {
+			el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+		} else {
+			setSession('merge');
+		}
+	}
+
 	async function handleDeleteMediaPaths(paths: string[]) {
 		if (paths.length === 0) return;
 		try {
 			const res = await deleteMediaFiles(paths);
 			const deletedSet = new Set(res.deleted);
 			latestUploadedPaths = latestUploadedPaths.filter((p) => !deletedSet.has(p));
+			if (lastMergeResult && deletedSet.has(lastMergeResult.stored_file.relative_path)) {
+				lastMergeResult = null;
+			}
 			appendLog('FILE', `Deleted ${res.deleted_count} file(s) from media/`);
 			notify(
 				res.errors.length > 0 ? 'warning' : 'info',
@@ -1013,6 +1133,21 @@
 					onLog={appendLog}
 					onSubmitToMedia={handleSubmitTextEditor}
 				/>
+
+				{#if lastMergePreviewItem}
+					<div id="inline-merged-preview">
+						<MediaOutputPreview
+							item={lastMergePreviewItem}
+							collapsible={true}
+							showOpenStudio={true}
+							theme={themeCtx?.current ?? 'dark'}
+							onRename={handleRenameMediaFile}
+							onOpenInEditor={handleLoadContentToEditor}
+							onOpenStudio={() => setSession('merge')}
+							onLog={appendLog}
+						/>
+					</div>
+				{/if}
 			{:else if activeSession === 'uploader'}
 				<FileDropzone
 					files={attachedFiles}
@@ -1025,6 +1160,21 @@
 					onSelectFile={(id) => (selectedFileId = id)}
 					onLoadToEditor={handleLoadQueuedFileToEditor}
 				/>
+
+				{#if lastMergePreviewItem}
+					<div id="inline-merged-preview">
+						<MediaOutputPreview
+							item={lastMergePreviewItem}
+							collapsible={true}
+							showOpenStudio={true}
+							theme={themeCtx?.current ?? 'dark'}
+							onRename={handleRenameMediaFile}
+							onOpenInEditor={handleLoadContentToEditor}
+							onOpenStudio={() => setSession('merge')}
+							onLog={appendLog}
+						/>
+					</div>
+				{/if}
 
 				<FilePreviewStage
 					files={attachedFiles}
@@ -1054,6 +1204,7 @@
 					theme={themeCtx?.current ?? 'dark'}
 					onRefreshMedia={() => refreshMediaInventory(false)}
 					onRunMerge={handleRunMerge}
+					onRenameMediaFile={handleRenameMediaFile}
 					onDeleteMediaPaths={handleDeleteMediaPaths}
 					onLoadContentToEditor={handleLoadContentToEditor}
 					onSwitchToUploader={() => setSession('uploader')}
@@ -1164,6 +1315,19 @@
 										</button>
 									</div>
 								</div>
+								<label class="auto-merge-name-row">
+									<span class="am-label">Output Name:</span>
+									<div class="am-name-wrap">
+										<input
+											type="text"
+											class="cyber-input am-name-input mono"
+											bind:value={autoMergeOutputName}
+											placeholder="auto hash"
+											aria-label="Merged output filename"
+										/>
+										<span class="am-ext mono">.{desiredMergeFormat}</span>
+									</div>
+								</label>
 							{/if}
 						</div>
 
@@ -1229,6 +1393,46 @@
 											<CyberIcon name="layers" size={13} />
 											<span>Auto-Merged -> {lastMergeResult.record_count} rec (.{lastMergeResult.output_format.toUpperCase()})</span>
 										</div>
+										<div class="pum-name-row mono">{lastMergeResult.stored_file.original_name}</div>
+										{#if asideRenaming}
+											<div class="pum-rename-form">
+												<input
+													type="text"
+													class="cyber-input pum-rename-input mono"
+													bind:value={asideRenameDraft}
+													onkeydown={(e) => {
+														if (e.key === 'Enter') {
+															e.preventDefault();
+															void submitAsideRename();
+														} else if (e.key === 'Escape') {
+															e.preventDefault();
+															asideRenaming = false;
+														}
+													}}
+													disabled={asideRenameBusy}
+													aria-label="Rename merged output file"
+												/>
+												<span class="am-ext mono">.{lastMergeResult.output_format}</span>
+												<button
+													type="button"
+													class="cyber-btn cyber-btn-primary btn-compact"
+													disabled={asideRenameBusy}
+													onclick={submitAsideRename}
+												>
+													<span>{asideRenameBusy ? 'Saving...' : 'Save'}</span>
+												</button>
+												<button
+													type="button"
+													class="cyber-btn cyber-btn-ghost btn-compact"
+													onclick={() => (asideRenaming = false)}
+												>
+													<span>Cancel</span>
+												</button>
+											</div>
+											{#if asideRenameErr}
+												<div class="pum-rename-err mono" role="alert">{asideRenameErr}</div>
+											{/if}
+										{/if}
 										<div class="ami-actions">
 											<a
 												href={getMediaDownloadUrl(lastMergeResult.stored_file.relative_path)}
@@ -1236,14 +1440,23 @@
 												class="cyber-btn cyber-btn-primary btn-compact"
 											>
 												<CyberIcon name="download" size={13} />
-												<span>Download .{lastMergeResult.output_format.toUpperCase()}</span>
+												<span>Download</span>
 											</a>
 											<button
 												type="button"
 												class="cyber-btn btn-compact"
-												onclick={() => setSession('merge')}
+												onclick={startAsideRename}
 											>
-												<span>Inspect Merge</span>
+												<CyberIcon name="edit" size={13} />
+												<span>Rename</span>
+											</button>
+											<button
+												type="button"
+												class="cyber-btn btn-compact"
+												onclick={focusInlineMergedPreview}
+											>
+												<CyberIcon name="eye" size={13} />
+												<span>Preview</span>
 											</button>
 										</div>
 									</div>
@@ -1412,6 +1625,19 @@
 										</button>
 									</div>
 								</div>
+								<label class="auto-merge-name-row">
+									<span class="am-label">Output Name:</span>
+									<div class="am-name-wrap">
+										<input
+											type="text"
+											class="cyber-input am-name-input mono"
+											bind:value={autoMergeOutputName}
+											placeholder="auto hash (or custom name)"
+											aria-label="Merged output filename"
+										/>
+										<span class="am-ext mono">.{desiredMergeFormat}</span>
+									</div>
+								</label>
 							{/if}
 						</div>
 
@@ -1519,25 +1745,84 @@
 										1 .{lastMergeResult.output_format.toUpperCase()} · {lastMergeResult.record_count} rec
 									</span>
 								</div>
+								<div class="pum-name-row mono" title={lastMergeResult.stored_file.relative_path}>
+									{lastMergeResult.stored_file.original_name}
+								</div>
+								{#if asideRenaming}
+									<div class="pum-rename-form">
+										<input
+											type="text"
+											class="cyber-input pum-rename-input mono"
+											bind:value={asideRenameDraft}
+											onkeydown={(e) => {
+												if (e.key === 'Enter') {
+													e.preventDefault();
+													void submitAsideRename();
+												} else if (e.key === 'Escape') {
+													e.preventDefault();
+													asideRenaming = false;
+												}
+											}}
+											disabled={asideRenameBusy}
+											aria-label="Rename merged output file"
+										/>
+										<span class="am-ext mono">.{lastMergeResult.output_format}</span>
+										<button
+											type="button"
+											class="cyber-btn cyber-btn-primary btn-compact"
+											disabled={asideRenameBusy}
+											onclick={submitAsideRename}
+										>
+											<span>{asideRenameBusy ? 'Saving...' : 'Save'}</span>
+										</button>
+										<button
+											type="button"
+											class="cyber-btn cyber-btn-ghost btn-compact"
+											onclick={() => (asideRenaming = false)}
+										>
+											<span>Cancel</span>
+										</button>
+									</div>
+									{#if asideRenameErr}
+										<div class="pum-rename-err mono" role="alert">{asideRenameErr}</div>
+									{/if}
+								{/if}
 								<p class="pum-desc mono">
 									Merged {lastMergeResult.merged_file_count} uploaded file(s) -&gt; media/{lastMergeResult.stored_file.relative_path} ({formatBytes(lastMergeResult.stored_file.bytes)})
 								</p>
 								<div class="pum-actions">
+									<button
+										type="button"
+										class="cyber-btn btn-compact"
+										onclick={focusInlineMergedPreview}
+									>
+										<CyberIcon name="eye" size={13} />
+										<span>Preview Merged Result</span>
+									</button>
+									{#if !asideRenaming}
+										<button
+											type="button"
+											class="cyber-btn btn-compact"
+											onclick={startAsideRename}
+										>
+											<CyberIcon name="edit" size={13} />
+											<span>Rename Output File</span>
+										</button>
+									{/if}
 									<a
 										href={getMediaDownloadUrl(lastMergeResult.stored_file.relative_path)}
 										download={lastMergeResult.stored_file.original_name}
 										class="cyber-btn cyber-btn-primary btn-compact"
 									>
 										<CyberIcon name="download" size={13} />
-										<span>Download Unified .{lastMergeResult.output_format.toUpperCase()}</span>
+										<span>Download .{lastMergeResult.output_format.toUpperCase()}</span>
 									</a>
 									<button
 										type="button"
-										class="cyber-btn btn-compact"
+										class="cyber-btn cyber-btn-ghost btn-compact"
 										onclick={() => setSession('merge')}
 									>
-										<CyberIcon name="eye" size={13} />
-										<span>Preview Unified Result &amp; Sessions</span>
+										<span>Open Merge &amp; Vault Studio -></span>
 									</button>
 								</div>
 							</div>
@@ -2049,6 +2334,58 @@
 		color: #ffffff;
 		border-color: transparent;
 		background: linear-gradient(135deg, #0284c7, #2563eb);
+	}
+
+	.auto-merge-name-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.45rem;
+	}
+
+	.am-name-wrap {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.28rem;
+		flex: 1 1 160px;
+		min-width: 0;
+	}
+
+	.am-name-input {
+		padding: 0.22rem 0.48rem;
+		font-size: 0.7rem;
+	}
+
+	.am-ext {
+		font-size: 0.69rem;
+		font-weight: 700;
+		color: var(--cyber-cyan);
+		flex-shrink: 0;
+	}
+
+	.pum-name-row {
+		font-size: 0.75rem;
+		font-weight: 700;
+		color: var(--text-heading);
+		word-break: break-all;
+	}
+
+	.pum-rename-form {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.3rem;
+	}
+
+	.pum-rename-input {
+		flex: 1 1 140px;
+		padding: 0.24rem 0.48rem;
+		font-size: 0.72rem;
+	}
+
+	.pum-rename-err {
+		font-size: 0.68rem;
+		color: var(--status-danger);
 	}
 
 	.auto-merged-inline {
