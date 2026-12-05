@@ -1,6 +1,11 @@
+mod attack;
 mod merge;
 mod storage;
 
+use crate::attack::{
+    AttackProbeRequest, AttackProbeResponse, AttackService, AttackTargetsRequest,
+    AttackTargetsResponse,
+};
 use crate::merge::{
     MAX_PREVIEW_BYTES, MergeLinkAudit, MergeMode, MergeOptions, merge_files_blocking,
     truncate_utf8_preview,
@@ -88,6 +93,7 @@ where
 #[derive(Clone)]
 struct AppState {
     storage: MediaStorage,
+    attack: AttackService,
     max_concurrent_io: usize,
 }
 
@@ -296,6 +302,7 @@ async fn main() {
     let storage = MediaStorage::new(media_dir, max_concurrent_io)
         .await
         .expect("Failed to initialize media upload directory");
+    let attack = AttackService::new().expect("Failed to initialize attack HTTP client");
 
     info!(
         media_dir = %storage.root_dir.display(),
@@ -306,6 +313,7 @@ async fn main() {
 
     let state = AppState {
         storage,
+        attack,
         max_concurrent_io,
     };
 
@@ -345,6 +353,8 @@ fn build_router(state: AppState) -> Router {
         .route("/api/media/rename", post(rename_media_handler))
         .route("/api/media/delete", post(delete_media_batch_handler))
         .route("/api/merge", post(merge_handler))
+        .route("/api/attack/targets", post(attack_targets_handler))
+        .route("/api/attack/probe", post(attack_probe_handler))
         .layer(DefaultBodyLimit::disable())
         .layer(cors)
         .with_state(state)
@@ -1010,6 +1020,47 @@ async fn delete_media_batch_handler(
     }))
 }
 
+async fn attack_targets_handler(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Json(req): Json<AttackTargetsRequest>,
+) -> Result<Json<AttackTargetsResponse>, (StatusCode, Json<ApiError>)> {
+    let response = state
+        .attack
+        .collect_targets(&state.storage, &client_ip, req)
+        .await
+        .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+
+    info!(
+        client_ip = %response.client_ip,
+        scanned_files = response.scanned_files,
+        unique_targets = response.unique_targets,
+        total_candidates = response.total_candidates,
+        truncated = response.truncated,
+        "Collected isolated attack targets"
+    );
+
+    Ok(Json(response))
+}
+
+async fn attack_probe_handler(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Json(req): Json<AttackProbeRequest>,
+) -> Json<AttackProbeResponse> {
+    let response = state.attack.probe(&client_ip, req).await;
+    info!(
+        client_ip = %client_ip,
+        url = %response.url,
+        status = ?response.status,
+        latency_ms = response.latency_ms,
+        queue_wait_ms = response.queue_wait_ms,
+        error_kind = ?response.error_kind,
+        "Attack probe finished"
+    );
+    Json(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,6 +1078,7 @@ mod tests {
         let storage = MediaStorage::new(temp_media.clone(), 64).await.unwrap();
         let state = AppState {
             storage: storage.clone(),
+            attack: AttackService::new().unwrap(),
             max_concurrent_io: 64,
         };
         let app = build_router(state);
@@ -1173,6 +1225,7 @@ mod tests {
         let storage = MediaStorage::new(temp_media.clone(), 16).await.unwrap();
         let state = AppState {
             storage: storage.clone(),
+            attack: AttackService::new().unwrap(),
             max_concurrent_io: 16,
         };
         let app = build_router(state);
@@ -1297,6 +1350,7 @@ mod tests {
         let storage = MediaStorage::new(temp_media.clone(), 16).await.unwrap();
         let state = AppState {
             storage: storage.clone(),
+            attack: AttackService::new().unwrap(),
             max_concurrent_io: 16,
         };
         let app = build_router(state);

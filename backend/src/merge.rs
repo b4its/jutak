@@ -290,7 +290,7 @@ impl LinkAuditTracker {
     }
 }
 
-fn find_link_column_order(headers: &[String]) -> Vec<usize> {
+pub(crate) fn find_link_column_order(headers: &[String]) -> Vec<usize> {
     let mut cols = Vec::new();
     for target in LINK_FIELD_PRIORITY {
         if let Some(pos) = headers
@@ -303,7 +303,7 @@ fn find_link_column_order(headers: &[String]) -> Vec<usize> {
     cols
 }
 
-fn extract_link_from_row<'a>(row: &'a [String], col_order: &[usize]) -> Option<&'a str> {
+pub(crate) fn extract_link_from_row<'a>(row: &'a [String], col_order: &[usize]) -> Option<&'a str> {
     for &idx in col_order {
         if let Some(val) = row.get(idx) {
             let trimmed = val.trim();
@@ -315,7 +315,7 @@ fn extract_link_from_row<'a>(row: &'a [String], col_order: &[usize]) -> Option<&
     None
 }
 
-fn extract_link_from_json_item(item: &Value) -> Option<String> {
+pub(crate) fn extract_link_from_json_item(item: &Value) -> Option<String> {
     let obj = item.as_object()?;
     for target in LINK_FIELD_PRIORITY {
         for (k, v) in obj {
