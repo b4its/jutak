@@ -7,6 +7,7 @@
 	import MediaOutputPreview, {
 		type MediaPreviewItem
 	} from '#lib/components/MediaOutputPreview.svelte';
+	import PreviewProgressBar from '#lib/components/PreviewProgressBar.svelte';
 	import UniversalHtmlEditor from '#lib/components/UniversalHtmlEditor.svelte';
 	import UploadedMergePanel from '#lib/components/UploadedMergePanel.svelte';
 	import {
@@ -355,6 +356,7 @@
 								sha256: prepared.sha256,
 								previewKind: prepared.previewKind,
 								previewText: prepared.previewText,
+								previewTruncated: prepared.previewTruncated,
 								hexPreview: prepared.hexPreview,
 								analysis: prepared.analysis
 							}
@@ -436,6 +438,10 @@
 		attachedFiles = [...attachedFiles, ...queuedItems];
 		uploadErrorMsg = null;
 		const addedBytes = queuedItems.reduce((sum, item) => sum + item.size, 0);
+		const totalQueueBytes = attachedFiles.reduce((sum, item) => sum + item.size, 0);
+		if (attachedFiles.length <= 50 && totalQueueBytes <= 48 * 1024 * 1024) {
+			void ensureFilesPrepared(queuedItems.map((item) => item.id));
+		}
 		appendLog('FILE', `Queued ${queuedItems.length} CSV/JSON file(s) instantaneously`);
 		notify(
 			'info',
@@ -1466,6 +1472,15 @@
 							</button>
 						</div>
 
+						{#if isMerging}
+							<PreviewProgressBar
+								mode="loading"
+								indeterminate={true}
+								title={`Auto-merging -> 1 .${desiredMergeFormat.toUpperCase()}...`}
+								detail="Combining uploaded datasets on Rust backend"
+							/>
+						{/if}
+
 						{#if editorErrorMsg}
 							<div class="error-card" role="alert">
 								{editorErrorMsg}
@@ -1587,8 +1602,35 @@
 								<div class="stat-tile">
 									<span class="stat-label">Parsed Records</span>
 									<span class="stat-val display-font">{uploaderStats.totalRecords}</span>
+									{#if uploaderStats.fileCount > 0 && uploaderStats.inspectedCount < uploaderStats.fileCount}
+										<span class="stat-sub mono">
+											{uploaderStats.inspectedCount}/{uploaderStats.fileCount} inspected
+										</span>
+									{/if}
 								</div>
 							</div>
+
+							{#if uploaderStats.fileCount > 0 && uploaderStats.inspectedCount < uploaderStats.fileCount}
+								{@const anyAnalyzing = attachedFiles.some((f) => f.status === 'analyzing')}
+								{@const inspectPct = Math.round(
+									(uploaderStats.inspectedCount / uploaderStats.fileCount) * 100
+								)}
+								<PreviewProgressBar
+									mode={anyAnalyzing ? 'loading' : 'partial'}
+									percent={inspectPct}
+									title={anyAnalyzing
+										? `Inspecting queued files (${uploaderStats.inspectedCount} / ${uploaderStats.fileCount})...`
+										: `${uploaderStats.inspectedCount} of ${uploaderStats.fileCount} queued files inspected`}
+									detail={anyAnalyzing
+										? 'Parsing CSV/JSON headers and record counts'
+										: 'Remaining queued files will still be uploaded & merged completely.'}
+									primaryActionLabel={anyAnalyzing ? undefined : `Inspect All (${uploaderStats.fileCount})`}
+									onPrimaryAction={() =>
+										void ensureFilesPrepared(
+											attachedFiles.filter((f) => f.status === 'queued').map((f) => f.id)
+										)}
+								/>
+							{/if}
 
 							<div class="digest-box">
 								<div class="digest-head">
@@ -1747,6 +1789,15 @@
 									></div>
 								</div>
 							</div>
+						{/if}
+
+						{#if isMerging}
+							<PreviewProgressBar
+								mode="loading"
+								indeterminate={true}
+								title={`Auto-merging all uploaded files -> 1 .${desiredMergeFormat.toUpperCase()}...`}
+								detail="Unifying schemas and records on Rust backend"
+							/>
 						{/if}
 
 						{#if uploadErrorMsg}
@@ -2641,6 +2692,11 @@
 
 	.stat-val.stat-err {
 		color: var(--status-danger);
+	}
+
+	.stat-sub {
+		font-size: 0.65rem;
+		color: var(--status-warn);
 	}
 
 	.digest-box {

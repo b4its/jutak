@@ -1,10 +1,16 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import PreviewPaginationBar from '#lib/components/PreviewPaginationBar.svelte';
+	import PreviewProgressBar from '#lib/components/PreviewProgressBar.svelte';
 	import {
-		buildPreviewSrcDoc,
 		formatBytes,
-		type AttachedFileItem
+		parsePreviewDataset,
+		readLocalFileForPreview,
+		renderParsedPreviewSrcDoc,
+		type AttachedFileItem,
+		type ParsedPreviewDataset,
+		type PreviewLoadProgress
 	} from '#lib/utils/attackHelpers.ts';
 
 	type CardTab = 'render' | 'raw' | 'hex';
@@ -25,16 +31,37 @@
 		onEnsurePrepared
 	}: Props = $props();
 
-	const PAGE_SIZE = 5;
+	const PAGE_SIZE = 10;
+	const LOCAL_FULL_PREVIEW_MAX_BYTES = 32 * 1024 * 1024;
+	const RAW_DOM_SLICE_CHARS = 512 * 1024;
 
-	let viewScope: 'all' | 'single' = $state('all');
+	let viewScope = $state<'all' | 'single'>('all');
 	let canvasOverride: boolean | null = $state(null);
 	let lastThemeProp: 'dark' | 'light' = untrack(() => theme);
 	let previewDark = $derived(canvasOverride ?? theme === 'dark');
 	let tallStage = $state(false);
 	let visibleLimit = $state(PAGE_SIZE);
 	let cardTabs = $state<Record<string, CardTab>>({});
+	let cardPageSizes = $state<Record<string, number>>({});
+	let cardPages = $state<Record<string, number>>({});
+	let cardRawLimits = $state<Record<string, number>>({});
+
+	let fullCardOverrides = $state<
+		Record<string, { content: string; truncated: boolean; loadedBytes: number }>
+	>({});
+	let cardLoadingProgress = $state<Record<string, PreviewLoadProgress>>({});
+	let cardErrors = $state<Record<string, string>>({});
+	let cardCancelled = $state<Record<string, boolean>>({});
+	const cardAbortControllers = new Map<string, AbortController>();
+	const autoExpandedIds = new Set<string>();
 	let prevSelectedId: string | null = null;
+
+	onDestroy(() => {
+		for (const ctrl of cardAbortControllers.values()) {
+			ctrl.abort();
+		}
+		cardAbortControllers.clear();
+	});
 
 	$effect(() => {
 		if (theme !== lastThemeProp) {
@@ -71,12 +98,38 @@
 	);
 
 	let visibleAllFiles = $derived(files.slice(0, visibleLimit));
+	let renderedItems = $derived(
+		viewScope === 'single' && activeSingleFile ? [activeSingleFile] : visibleAllFiles
+	);
+	let parsedById = $derived.by(() => {
+		const out: Record<string, ParsedPreviewDataset> = {};
+		for (const item of renderedItems) {
+			if (item.status !== 'ready') continue;
+			const override = fullCardOverrides[item.id];
+			const text = override ? override.content : item.previewText;
+			const trunc = override ? override.truncated : Boolean(item.previewTruncated);
+			out[item.id] = parsePreviewDataset(text, item.analysis.formatKind, trunc);
+		}
+		return out;
+	});
+
+	// Clean up per-card caches & abort controllers when files are removed
+	$effect(() => {
+		const activeIds = new Set(files.map((f) => f.id));
+		for (const [id, ctrl] of cardAbortControllers.entries()) {
+			if (!activeIds.has(id)) {
+				ctrl.abort();
+				cardAbortControllers.delete(id);
+			}
+		}
+		for (const id of autoExpandedIds) {
+			if (!activeIds.has(id)) autoExpandedIds.delete(id);
+		}
+	});
 
 	// Lazily trigger file reading & preview preparation ONLY for items currently visible in preview DOM
 	$effect(() => {
-		const targetItems =
-			viewScope === 'single' && activeSingleFile ? [activeSingleFile] : visibleAllFiles;
-		const unreadyIds = targetItems
+		const unreadyIds = renderedItems
 			.filter((item) => item.status === 'queued')
 			.map((item) => item.id);
 
@@ -84,6 +137,82 @@
 			onEnsurePrepared?.(unreadyIds);
 		}
 	});
+
+	// Auto-expand local truncated files up to 32 MB with progress bar when ready
+	$effect(() => {
+		for (const item of renderedItems) {
+			if (
+				item.status === 'ready' &&
+				item.previewTruncated &&
+				item.size <= LOCAL_FULL_PREVIEW_MAX_BYTES &&
+				!autoExpandedIds.has(item.id)
+			) {
+				autoExpandedIds.add(item.id);
+				queueMicrotask(() => {
+					void loadFullCard(item);
+				});
+			}
+		}
+	});
+
+	async function loadFullCard(item: AttachedFileItem) {
+		if (cardAbortControllers.has(item.id)) return;
+		const controller = new AbortController();
+		cardAbortControllers.set(item.id, controller);
+
+		const nextCancel = { ...cardCancelled };
+		delete nextCancel[item.id];
+		cardCancelled = nextCancel;
+
+		const nextErr = { ...cardErrors };
+		delete nextErr[item.id];
+		cardErrors = nextErr;
+
+		cardLoadingProgress = {
+			...cardLoadingProgress,
+			[item.id]: {
+				loadedBytes: 0,
+				totalBytes: Math.min(item.size, LOCAL_FULL_PREVIEW_MAX_BYTES),
+				percent: 0,
+				phase: 'downloading'
+			}
+		};
+
+		try {
+			const res = await readLocalFileForPreview(item.file, LOCAL_FULL_PREVIEW_MAX_BYTES, {
+				signal: controller.signal,
+				onProgress: (prog) => {
+					cardLoadingProgress = { ...cardLoadingProgress, [item.id]: prog };
+				}
+			});
+			if (!files.some((f) => f.id === item.id)) return;
+			fullCardOverrides = {
+				...fullCardOverrides,
+				[item.id]: {
+					content: res.content,
+					truncated: res.truncated,
+					loadedBytes: res.loadedBytes
+				}
+			};
+			cardPages = { ...cardPages, [item.id]: 0 };
+		} catch (err) {
+			if (err instanceof DOMException && err.name === 'AbortError') {
+				cardCancelled = { ...cardCancelled, [item.id]: true };
+				return;
+			}
+			const msg = err instanceof Error ? err.message : 'Unable to read full file';
+			cardErrors = { ...cardErrors, [item.id]: msg };
+		} finally {
+			cardAbortControllers.delete(item.id);
+			const nextProg = { ...cardLoadingProgress };
+			delete nextProg[item.id];
+			cardLoadingProgress = nextProg;
+		}
+	}
+
+	function cancelCardLoad(id: string) {
+		cardAbortControllers.get(id)?.abort();
+	}
 
 	function getCardTab(item: AttachedFileItem): CardTab {
 		return cardTabs[item.id] ?? (item.analysis.isBinaryLikely ? 'hex' : 'render');
@@ -106,6 +235,27 @@
 
 {#snippet previewCard(item: AttachedFileItem, index: number)}
 	{@const activeTab = getCardTab(item)}
+	{@const override = fullCardOverrides[item.id]}
+	{@const activeText = override ? override.content : item.previewText}
+	{@const activeTruncated = override ? override.truncated : Boolean(item.previewTruncated)}
+	{@const activeLoadedBytes = override
+		? override.loadedBytes
+		: activeTruncated
+			? Math.min(item.size, 4 * 1024 * 1024)
+			: item.size}
+	{@const loadingProg = cardLoadingProgress[item.id]}
+	{@const cardError = cardErrors[item.id]}
+	{@const wasCancelled = Boolean(cardCancelled[item.id])}
+	{@const dataset = parsedById[item.id]}
+	{@const pageSize = cardPageSizes[item.id] ?? 250}
+	{@const currentPage = cardPages[item.id] ?? 0}
+	{@const totalLoadedRows = dataset?.loadedRows ?? 0}
+	{@const totalPages = Math.max(1, Math.ceil(totalLoadedRows / pageSize))}
+	{@const safePage = Math.min(currentPage, totalPages - 1)}
+	{@const rowOffset = safePage * pageSize}
+	{@const rawLimit = cardRawLimits[item.id] ?? RAW_DOM_SLICE_CHARS}
+	{@const isRawClipped = activeText.length > rawLimit}
+	{@const visibleRawText = isRawClipped ? activeText.slice(0, rawLimit) : activeText}
 	<article
 		class="preview-card"
 		class:preview-card-single={viewScope === 'single'}
@@ -169,26 +319,131 @@
 
 		<div class="card-stage">
 			{#if item.status === 'queued' || item.status === 'analyzing'}
-				<div class="stage-placeholder mono">
-					&gt;_ Reading &amp; building preview on demand for {item.name}...
-				</div>
-			{:else if activeTab === 'hex' || item.analysis.isBinaryLikely}
-				<pre class="code-dump mono">{item.hexPreview || '// Invalid binary content'}</pre>
-			{:else if activeTab === 'raw'}
-				<pre class="code-dump mono">{item.previewText || '// Empty file'}</pre>
+				<PreviewProgressBar
+					mode="loading"
+					indeterminate={true}
+					title={item.status === 'analyzing'
+						? `Reading & inspecting ${item.name}...`
+						: `Queued for preview (${item.name})...`}
+					detail={`Preparing schema, record count, and table preview (${formatBytes(item.size)})`}
+				/>
 			{:else}
-				<iframe
-					title={`Sandboxed CSV/JSON preview for ${item.name}`}
-					class="markup-frame"
-					loading="lazy"
-					sandbox=""
-					srcdoc={buildPreviewSrcDoc(
-						item.previewText,
-						previewDark,
-						item.analysis.formatKind,
-						item.size > 512 * 1024
-					)}
-				></iframe>
+				{#if loadingProg}
+					<PreviewProgressBar
+						mode="loading"
+						percent={loadingProg.percent}
+						title={loadingProg.phase === 'parsing'
+							? `Decoding complete text for ${item.name}...`
+							: `Reading full local file (${item.name})...`}
+						loadedBytes={loadingProg.loadedBytes}
+						totalBytes={loadingProg.totalBytes}
+						loadedRecords={totalLoadedRows > 0 ? totalLoadedRows : undefined}
+						cancelActionLabel="Cancel"
+						onCancelAction={() => cancelCardLoad(item.id)}
+					/>
+				{:else if cardError}
+					<PreviewProgressBar
+						mode="error"
+						percent={item.size > 0 ? Math.round((activeLoadedBytes / item.size) * 100) : 0}
+						title={`Failed loading full preview: ${cardError}`}
+						detail="Upload & Merge will still process the full file on the Rust server."
+						loadedBytes={activeLoadedBytes}
+						totalBytes={item.size}
+						loadedRecords={totalLoadedRows > 0 ? totalLoadedRows : undefined}
+						primaryActionLabel="Retry Full Load"
+						onPrimaryAction={() => loadFullCard(item)}
+					/>
+				{:else if dataset?.parseError}
+					<PreviewProgressBar
+						mode={activeTruncated ? 'partial' : 'error'}
+						percent={item.size > 0 ? Math.round((activeLoadedBytes / item.size) * 100) : 0}
+						title={activeTruncated
+							? `Preview slice truncated (${formatBytes(item.size)} total)`
+							: `Dataset parse warning: ${dataset.parseError}`}
+						detail={dataset.parseError}
+						loadedBytes={activeLoadedBytes}
+						totalBytes={item.size}
+						loadedRecords={totalLoadedRows > 0 ? totalLoadedRows : undefined}
+						primaryActionLabel={activeTruncated && item.size <= LOCAL_FULL_PREVIEW_MAX_BYTES
+							? 'Load Full File'
+							: undefined}
+						onPrimaryAction={() => loadFullCard(item)}
+					/>
+				{:else if activeTruncated}
+					{@const pctLoaded = item.size > 0 ? Math.round((activeLoadedBytes / item.size) * 100) : 0}
+					{@const exceedsCap = item.size > LOCAL_FULL_PREVIEW_MAX_BYTES}
+					<PreviewProgressBar
+						mode="partial"
+						percent={pctLoaded}
+						title={wasCancelled
+							? `Full preview read paused at ${pctLoaded}%`
+							: exceedsCap
+								? `Exceeds 32 MB local preview cap (${formatBytes(item.size)})`
+								: `Showing initial preview slice (${totalLoadedRows} records)`}
+						detail={exceedsCap
+							? 'Rust backend will still upload and merge 100% of this file.'
+							: 'Load up to 32 MB locally for full row inspection.'}
+						loadedBytes={activeLoadedBytes}
+						totalBytes={item.size}
+						loadedRecords={totalLoadedRows > 0 ? totalLoadedRows : undefined}
+						primaryActionLabel={exceedsCap && activeLoadedBytes >= LOCAL_FULL_PREVIEW_MAX_BYTES
+							? undefined
+							: exceedsCap
+								? 'Load First 32 MB'
+								: 'Load Full File'}
+						onPrimaryAction={() => loadFullCard(item)}
+					/>
+				{/if}
+
+				{#if activeTab === 'hex' || item.analysis.isBinaryLikely}
+					<pre class="code-dump mono">{item.hexPreview || '// Invalid binary content'}</pre>
+				{:else if activeTab === 'raw'}
+					{#if isRawClipped}
+						<div class="raw-slice-bar mono">
+							<span>
+								Showing first {formatBytes(rawLimit)} of {formatBytes(activeText.length)}
+							</span>
+							<button
+								type="button"
+								class="cyber-btn btn-compact"
+								onclick={() =>
+									(cardRawLimits = {
+										...cardRawLimits,
+										[item.id]: rawLimit + RAW_DOM_SLICE_CHARS
+									})}
+							>
+								Show +{formatBytes(RAW_DOM_SLICE_CHARS)}
+							</button>
+						</div>
+					{/if}
+					<pre class="code-dump mono">{visibleRawText || '// Empty file'}</pre>
+				{:else}
+					{#if dataset}
+						<PreviewPaginationBar
+							{totalLoadedRows}
+							{pageSize}
+							{currentPage}
+							onChangePageSize={(nextSize) => {
+								cardPageSizes = { ...cardPageSizes, [item.id]: nextSize };
+								cardPages = { ...cardPages, [item.id]: 0 };
+							}}
+							onChangePage={(nextPage) => {
+								cardPages = { ...cardPages, [item.id]: nextPage };
+							}}
+						/>
+						<iframe
+							title={`Sandboxed CSV/JSON preview for ${item.name}`}
+							class="markup-frame"
+							loading="lazy"
+							sandbox=""
+							srcdoc={renderParsedPreviewSrcDoc(dataset, previewDark, {
+								rowOffset,
+								maxRows: pageSize,
+								maxTreeItems: pageSize
+							})}
+						></iframe>
+					{/if}
+				{/if}
 			{/if}
 		</div>
 	</article>
@@ -309,7 +564,7 @@
 			{#if files.length > visibleLimit}
 				<div class="pagination-bar">
 					<span class="mono pag-note">
-						Showing {visibleAllFiles.length} of {files.length} previews (5 per batch for fast rendering)
+						Showing {visibleAllFiles.length} of {files.length} previews ({PAGE_SIZE} per batch for fast rendering)
 					</span>
 					<div class="pag-buttons">
 						<button
@@ -552,10 +807,17 @@
 		background: var(--bg-input);
 	}
 
-	.stage-placeholder {
-		padding: 1.25rem;
-		font-size: 0.76rem;
-		color: var(--text-muted);
+	.raw-slice-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.45rem;
+		padding: 0.42rem 0.8rem;
+		background: var(--bg-subpanel);
+		border-bottom: 1px solid var(--border-subtle);
+		font-size: 0.69rem;
+		color: var(--text-secondary);
 	}
 
 	.markup-frame {
