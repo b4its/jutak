@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext } from 'svelte';
+	import { getContext, tick, untrack } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import MediaOutputPreview, { type MediaPreviewItem } from '#lib/components/MediaOutputPreview.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
@@ -34,6 +34,7 @@
 		latestUploadedPaths?: string[];
 		sessionOriginalNames?: Record<string, string>;
 		lastMergeResult?: MergeResponse | null;
+		lastMergeSeq?: number;
 		mergeError?: string | null;
 		theme?: 'dark' | 'light';
 		onRefreshMedia: () => void;
@@ -62,6 +63,7 @@
 		latestUploadedPaths = [],
 		sessionOriginalNames = {},
 		lastMergeResult = null,
+		lastMergeSeq = 0,
 		mergeError = null,
 		theme = 'dark',
 		onRefreshMedia,
@@ -97,10 +99,15 @@
 	let customOutputName = $state('');
 
 	let customPreview: MediaPreviewItem | null = $state(null);
+	let previewExpanded = $state(true);
+	let previewAnchorEl: HTMLDivElement | null = $state(null);
 	let loadingPreviewPath: string | null = $state(null);
-	let lastAutoShownMergePath: string | null = null;
+	let lastHandledMergeSeq = -1;
+	let trackedMergePath: string | null = null;
+	let didAutoLoadExistingMerge = false;
 
 	let editingVaultPath: string | null = $state(null);
+	let vaultRenameInputEl: HTMLInputElement | null = $state(null);
 	let vaultRenameDraft = $state('');
 	let vaultRenameBusy = $state(false);
 	let vaultRenameError = $state<string | null>(null);
@@ -158,9 +165,9 @@
 		if (mergeScope === 'latest') {
 			let c = 0;
 			let j = 0;
-			for (const p of latestUploadedPaths) {
-				if (p.endsWith('.csv')) c++;
-				else if (p.endsWith('.json')) j++;
+			for (const entry of latestSourceEntries) {
+				if (entry.file_type === 'csv') c++;
+				else if (entry.file_type === 'json') j++;
 			}
 			return { csv: c, json: j, total: c + j };
 		}
@@ -205,40 +212,67 @@
 		}
 	});
 
-	// Automatically display preview when a new merge finishes
+	// Automatically display preview when a new merge finishes, and sync in-place renames
+	// without reading customPreview reactively (so previewing older Vault items is never clobbered).
 	$effect(() => {
-		if (
-			lastMergeResult &&
-			lastMergeResult.stored_file.relative_path !== lastAutoShownMergePath
-		) {
-			lastAutoShownMergePath = lastMergeResult.stored_file.relative_path;
+		const currentMerge = lastMergeResult;
+		const seq = lastMergeSeq;
+		if (!currentMerge) {
+			trackedMergePath = null;
+			return;
+		}
+
+		const nextPath = currentMerge.stored_file.relative_path;
+		const isNewMerge = seq !== lastHandledMergeSeq || trackedMergePath === null;
+		if (isNewMerge) {
+			lastHandledMergeSeq = seq;
+			trackedMergePath = nextPath;
+			didAutoLoadExistingMerge = true;
+			previewExpanded = true;
 			customPreview = {
-				relativePath: lastMergeResult.stored_file.relative_path,
-				filename: lastMergeResult.stored_file.original_name,
-				fileType: lastMergeResult.output_format,
-				size: lastMergeResult.stored_file.bytes,
-				content: lastMergeResult.preview_text,
-				truncated: lastMergeResult.preview_truncated,
-				recordCount: lastMergeResult.record_count,
-				fieldCount: lastMergeResult.field_count,
-				mergedFileCount: lastMergeResult.merged_file_count,
-				skippedCount: lastMergeResult.skipped_count,
-				skippedFiles: lastMergeResult.skipped_files,
-				durationMs: lastMergeResult.duration_ms,
+				relativePath: nextPath,
+				filename: currentMerge.stored_file.original_name,
+				fileType: currentMerge.output_format,
+				size: currentMerge.stored_file.bytes,
+				content: currentMerge.preview_text,
+				truncated: currentMerge.preview_truncated,
+				recordCount: currentMerge.record_count,
+				fieldCount: currentMerge.field_count,
+				mergedFileCount: currentMerge.merged_file_count,
+				skippedCount: currentMerge.skipped_count,
+				skippedFiles: currentMerge.skipped_files,
+				durationMs: currentMerge.duration_ms,
 				isMergedOutput: true
 			};
-		} else if (
-			lastMergeResult &&
-			customPreview &&
-			customPreview.isMergedOutput &&
-			lastMergeResult.stored_file.relative_path !== customPreview.relativePath &&
-			lastAutoShownMergePath === lastMergeResult.stored_file.relative_path
-		) {
-			customPreview = {
-				...customPreview,
-				relativePath: lastMergeResult.stored_file.relative_path,
-				filename: lastMergeResult.stored_file.original_name
-			};
+			return;
+		}
+
+		if (nextPath !== trackedMergePath) {
+			const prevPath = trackedMergePath;
+			trackedMergePath = nextPath;
+			const activePreview = untrack(() => customPreview);
+			if (activePreview && activePreview.relativePath === prevPath) {
+				customPreview = {
+					...activePreview,
+					relativePath: nextPath,
+					filename: currentMerge.stored_file.original_name
+				};
+			}
+		}
+	});
+
+	// On initial load / page refresh without an active in-memory merge result,
+	// auto-preview the latest persisted merged file from media/ if one exists.
+	$effect(() => {
+		if (didAutoLoadExistingMerge || lastMergeResult) return;
+		if (untrack(() => customPreview)) {
+			didAutoLoadExistingMerge = true;
+			return;
+		}
+		const latestMerged = mediaEntries.find((entry) => entry.category === 'merged');
+		if (latestMerged) {
+			didAutoLoadExistingMerge = true;
+			void loadPreviewEntry(latestMerged, false);
 		}
 	});
 
@@ -318,12 +352,14 @@
 		let sessionParam: string | undefined;
 
 		if (mergeScope === 'latest') {
-			paths = latestUploadedPaths.filter((p) => {
-				if (selectedMode === 'csv') return p.endsWith('.csv');
-				if (selectedMode === 'json') return p.endsWith('.json');
-				return p.endsWith('.csv') || p.endsWith('.json');
-			});
-			sessionParam = sessions[0]?.session;
+			paths = latestSourceEntries
+				.filter((entry) => {
+					if (selectedMode === 'csv') return entry.file_type === 'csv';
+					if (selectedMode === 'json') return entry.file_type === 'json';
+					return entry.file_type === 'csv' || entry.file_type === 'json';
+				})
+				.map((entry) => entry.relative_path);
+			sessionParam = latestSourceEntries[0]?.session ?? sessions[0]?.session;
 		} else if (mergeScope === 'session' && targetSessionForMerge) {
 			scope = 'session';
 			sessionParam = targetSessionForMerge;
@@ -348,11 +384,12 @@
 		});
 	}
 
-	async function handlePreviewEntry(entry: MediaEntryInfo) {
+	async function loadPreviewEntry(entry: MediaEntryInfo, scrollIntoView = true) {
 		if (loadingPreviewPath) return;
 		loadingPreviewPath = entry.relative_path;
 		try {
 			const res = await fetchMediaFilePreview(entry.relative_path);
+			previewExpanded = true;
 			customPreview = {
 				relativePath: res.relative_path,
 				filename: sessionOriginalNames[res.relative_path] || res.filename,
@@ -363,12 +400,20 @@
 				isMergedOutput: entry.category === 'merged'
 			};
 			onLog?.('FILE', `Previewing uploaded media/${res.relative_path}`);
+			if (scrollIntoView) {
+				await tick();
+				previewAnchorEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+			}
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : 'Unable to preview file';
 			notify('error', 'PREVIEW FAILED', msg);
 		} finally {
 			loadingPreviewPath = null;
 		}
+	}
+
+	async function handlePreviewEntry(entry: MediaEntryInfo) {
+		await loadPreviewEntry(entry, true);
 	}
 
 	async function handleRenameFromPreview(oldPath: string, newName: string) {
@@ -379,7 +424,6 @@
 				relativePath: updated.relative_path,
 				filename: updated.filename
 			};
-			lastAutoShownMergePath = updated.relative_path;
 		}
 	}
 
@@ -390,10 +434,13 @@
 		return name;
 	}
 
-	function startVaultRename(entry: MediaEntryInfo, displayName: string) {
+	async function startVaultRename(entry: MediaEntryInfo, displayName: string) {
 		editingVaultPath = entry.relative_path;
 		vaultRenameDraft = stripKnownExt(displayName);
 		vaultRenameError = null;
+		await tick();
+		vaultRenameInputEl?.focus();
+		vaultRenameInputEl?.select();
 	}
 
 	function cancelVaultRename() {
@@ -441,6 +488,10 @@
 		if (selectedVaultPaths.length === 0) return;
 		const targets = [...selectedVaultPaths];
 		checkedPaths = {};
+		if (editingVaultPath && targets.includes(editingVaultPath)) {
+			editingVaultPath = null;
+			vaultRenameError = null;
+		}
 		if (customPreview && targets.includes(customPreview.relativePath)) {
 			customPreview = null;
 		}
@@ -451,6 +502,10 @@
 		const next = { ...checkedPaths };
 		delete next[relPath];
 		checkedPaths = next;
+		if (editingVaultPath === relPath) {
+			editingVaultPath = null;
+			vaultRenameError = null;
+		}
 		if (customPreview?.relativePath === relPath) {
 			customPreview = null;
 		}
@@ -742,13 +797,16 @@
 
 	<!-- PANEL 2: UNIFIED OUTPUT & FILE PREVIEW STAGE -->
 	{#if customPreview}
-		<MediaOutputPreview
-			item={customPreview}
-			{theme}
-			onRename={handleRenameFromPreview}
-			onOpenInEditor={handleOpenPreviewInEditor}
-			{onLog}
-		/>
+		<div class="preview-anchor" id="vault-output-preview" bind:this={previewAnchorEl}>
+			<MediaOutputPreview
+				item={customPreview}
+				bind:expanded={previewExpanded}
+				{theme}
+				onRename={handleRenameFromPreview}
+				onOpenInEditor={handleOpenPreviewInEditor}
+				{onLog}
+			/>
+		</div>
 	{/if}
 
 	<!-- PANEL 3: SERVER MEDIA VAULT (media/csv, media/json, media/merged) -->
@@ -936,6 +994,7 @@
 									{#if editingVaultPath === entry.relative_path}
 										<div class="vault-rename-form">
 											<input
+												bind:this={vaultRenameInputEl}
 												type="text"
 												class="cyber-input vault-rename-input mono"
 												bind:value={vaultRenameDraft}
@@ -994,7 +1053,7 @@
 											<span>Rename</span>
 										</button>
 										<a
-											href={getMediaDownloadUrl(entry.relative_path)}
+											href={getMediaDownloadUrl(entry.relative_path, originalName || entry.filename)}
 											download={originalName || entry.filename}
 											class="cyber-btn cyber-btn-ghost btn-compact"
 											title={`Download ${entry.relative_path}`}
@@ -1031,6 +1090,10 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.95rem;
+	}
+
+	.preview-anchor {
+		scroll-margin-top: 72px;
 	}
 
 	.header-left,

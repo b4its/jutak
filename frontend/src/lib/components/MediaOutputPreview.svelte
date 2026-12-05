@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext } from 'svelte';
+	import { getContext, tick } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import {
@@ -29,6 +29,7 @@
 	interface Props {
 		item: MediaPreviewItem;
 		theme?: 'dark' | 'light';
+		expanded?: boolean;
 		collapsible?: boolean;
 		showOpenStudio?: boolean;
 		onRename?: (relativePath: string, newName: string) => Promise<unknown>;
@@ -40,6 +41,7 @@
 	let {
 		item,
 		theme = 'dark',
+		expanded = $bindable(true),
 		collapsible = false,
 		showOpenStudio = false,
 		onRename,
@@ -59,14 +61,23 @@
 	let previewTab: PreviewTab = $state('render');
 	let previewDark = $state(true);
 	let lastSyncedTheme: 'dark' | 'light' | null = null;
-	let expanded = $state(true);
 	let copiedPreview = $state(false);
 
 	let isRenaming = $state(false);
 	let renameDraft = $state('');
 	let renameBusy = $state(false);
 	let renameError = $state<string | null>(null);
+	let renameInputEl: HTMLInputElement | null = $state(null);
 	let lastPathSeen: string | null = null;
+	let lastContentSignature: string | null = null;
+
+	function computeContentSignature(target: MediaPreviewItem): string {
+		const slashIdx = target.relativePath.lastIndexOf('/');
+		const folder = slashIdx >= 0 ? target.relativePath.slice(0, slashIdx) : '';
+		const head = target.content.slice(0, 64);
+		const tail = target.content.slice(-64);
+		return `${folder}|${target.fileType}|${target.size}|${target.isMergedOutput}|${target.content.length}|${head}|${tail}`;
+	}
 
 	$effect(() => {
 		if (theme !== lastSyncedTheme) {
@@ -76,10 +87,19 @@
 	});
 
 	$effect(() => {
+		const sig = computeContentSignature(item);
 		if (item.relativePath !== lastPathSeen) {
 			lastPathSeen = item.relativePath;
 			isRenaming = false;
 			renameError = null;
+			// Preserve active Raw/Render tab and collapse state when only renamed in-place
+			if (sig !== lastContentSignature) {
+				lastContentSignature = sig;
+				expanded = true;
+				previewTab = 'render';
+			}
+		} else if (sig !== lastContentSignature) {
+			lastContentSignature = sig;
 			expanded = true;
 			previewTab = 'render';
 		}
@@ -92,10 +112,13 @@
 		return name;
 	}
 
-	function startRename() {
+	async function startRename() {
 		renameDraft = stripKnownExt(item.filename);
 		renameError = null;
 		isRenaming = true;
+		await tick();
+		renameInputEl?.focus();
+		renameInputEl?.select();
 	}
 
 	function cancelRename() {
@@ -224,6 +247,7 @@
 				{#if isRenaming}
 					<div class="rename-inline-form">
 						<input
+							bind:this={renameInputEl}
 							type="text"
 							class="cyber-input rename-input mono"
 							bind:value={renameDraft}
@@ -283,7 +307,7 @@
 
 		<div class="preview-btn-group">
 			<a
-				href={getMediaDownloadUrl(item.relativePath)}
+				href={getMediaDownloadUrl(item.relativePath, item.filename)}
 				download={item.filename}
 				class="cyber-btn cyber-btn-primary btn-compact"
 			>
@@ -334,7 +358,7 @@
 					title={`Merged preview for ${item.relativePath}`}
 					class="merged-iframe"
 					sandbox=""
-					srcdoc={buildPreviewSrcDoc(item.content, previewDark, item.fileType)}
+					srcdoc={buildPreviewSrcDoc(item.content, previewDark, item.fileType, item.truncated)}
 				></iframe>
 			{/if}
 		</div>
