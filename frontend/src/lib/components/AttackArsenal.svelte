@@ -93,11 +93,14 @@
 	const USES_PORT = new Set(['udp_flood', 'syn_flood', 'slowloris']);
 
 	interface TargetRunEntry {
+		mode: AttackMode;
+		modeLabel: string;
 		url: string;
 		result?: AttackRunResult;
 		error?: string;
 	}
 
+	let runAllModes = $state(false);
 	let mode = $state<AttackMode>('http_get_flood');
 	let durationSec = $state(10);
 	let concurrency = $state(24);
@@ -112,14 +115,23 @@
 
 	let running = $state(false);
 	let error = $state<string | null>(null);
-	let progress = $state<{ completed: number; total: number; currentUrl: string } | null>(null);
+	let progress = $state<{
+		completed: number;
+		total: number;
+		currentMode: string;
+		currentUrl: string;
+	} | null>(null);
 	let results = $state<TargetRunEntry[]>([]);
 	let controller: AbortController | null = null;
 
 	const meta = $derived(MODES.find((item) => item.value === mode) ?? MODES[0]);
-	const needsRaw = $derived(Boolean(meta.needsRaw));
-	const usesPort = $derived(USES_PORT.has(mode));
-	const showPayload = $derived(mode === 'udp_flood' || mode === 'icmp_flood');
+	const activeModes = $derived(runAllModes ? MODES : [meta]);
+	const needsRaw = $derived(runAllModes || Boolean(meta.needsRaw));
+	const usesPort = $derived(runAllModes || USES_PORT.has(mode));
+	const showPayload = $derived(runAllModes || mode === 'udp_flood' || mode === 'icmp_flood');
+	const showPathOverride = $derived(runAllModes || SHOULD_SEND.has(mode));
+	const showRandomPorts = $derived(runAllModes || mode === 'udp_flood');
+	const showDnsFields = $derived(runAllModes || mode === 'dns_amplification');
 	const queueTargets = $derived.by(() => {
 		const seen = new Set<string>();
 		const list: AttackTargetInfo[] = [];
@@ -181,6 +193,7 @@
 	});
 
 	function applyMode(next: AttackMode) {
+		runAllModes = false;
 		mode = next;
 		const preset = MODES.find((item) => item.value === next)?.preset;
 		if (preset) {
@@ -188,6 +201,13 @@
 			concurrency = preset.concurrency;
 			if (preset.payload) payloadBytes = preset.payload;
 		}
+		error = null;
+		results = [];
+		progress = null;
+	}
+
+	function selectAllModes() {
+		runAllModes = true;
 		error = null;
 		results = [];
 		progress = null;
@@ -202,13 +222,15 @@
 		}
 	}
 
-	function buildOptions(): Record<string, unknown> {
+	function buildOptions(targetMode: AttackMode): Record<string, unknown> {
 		const options: Record<string, unknown> = {};
-		if (pathOverride.trim()) options.path = pathOverride.trim();
-		if (usesPort && port) options.port = Number(port);
-		if (showPayload) options.payload_bytes = payloadBytes;
-		if (mode === 'udp_flood') options.random_ports = randomPorts;
-		if (mode === 'dns_amplification') {
+		if (SHOULD_SEND.has(targetMode) && pathOverride.trim()) options.path = pathOverride.trim();
+		if (USES_PORT.has(targetMode) && port) options.port = Number(port);
+		if ((targetMode === 'udp_flood' || targetMode === 'icmp_flood') && payloadBytes) {
+			options.payload_bytes = payloadBytes;
+		}
+		if (targetMode === 'udp_flood') options.random_ports = randomPorts;
+		if (targetMode === 'dns_amplification') {
 			options.resolvers = resolvers
 				.split(/[\s,]+/)
 				.map((item) => item.trim())
@@ -224,57 +246,97 @@
 			return;
 		}
 
+		const modesToRun = activeModes;
+		const totalRuns = modesToRun.length * queueTargets.length;
+		const modeSummaryLabel = runAllModes ? `Semua Mode (${modesToRun.length})` : meta.label;
+
 		running = true;
 		error = null;
 		results = [];
-		progress = { completed: 0, total: queueTargets.length, currentUrl: queueTargets[0].url };
+		progress = {
+			completed: 0,
+			total: totalRuns,
+			currentMode: modesToRun[0].label,
+			currentUrl: queueTargets[0].url
+		};
 		controller = new AbortController();
 
-		const options = buildOptions();
+		let completed = 0;
 
 		try {
-			for (let i = 0; i < queueTargets.length; i += 1) {
+			for (const currentMode of modesToRun) {
 				if (controller.signal.aborted) break;
-				const target = queueTargets[i];
-				progress = { completed: i, total: queueTargets.length, currentUrl: target.url };
+				const options = buildOptions(currentMode.value);
 
-				try {
-					const response = await runAttack(
-						{
-							url: target.url,
-							mode,
-							duration_ms: Math.round(durationSec * 1000),
-							concurrency,
-							rate_limit: rateLimit > 0 ? rateLimit : undefined,
-							timeout_ms: timeoutMs,
-							options
-						},
-						controller.signal
-					);
-					results = [...results, { url: target.url, result: response }];
-				} catch (err) {
+				for (const target of queueTargets) {
 					if (controller.signal.aborted) break;
-					const message = err instanceof Error ? err.message : 'Run gagal.';
-					results = [...results, { url: target.url, error: message }];
-				}
+					progress = {
+						completed,
+						total: totalRuns,
+						currentMode: currentMode.label,
+						currentUrl: target.url
+					};
 
-				progress = { completed: i + 1, total: queueTargets.length, currentUrl: target.url };
+					try {
+						const response = await runAttack(
+							{
+								url: target.url,
+								mode: currentMode.value,
+								duration_ms: Math.round(durationSec * 1000),
+								concurrency,
+								rate_limit: rateLimit > 0 ? rateLimit : undefined,
+								timeout_ms: timeoutMs,
+								options
+							},
+							controller.signal
+						);
+						results = [
+							...results,
+							{
+								mode: currentMode.value,
+								modeLabel: currentMode.label,
+								url: target.url,
+								result: response
+							}
+						];
+					} catch (err) {
+						if (controller.signal.aborted) break;
+						const message = err instanceof Error ? err.message : 'Run gagal.';
+						results = [
+							...results,
+							{
+								mode: currentMode.value,
+								modeLabel: currentMode.label,
+								url: target.url,
+								error: message
+							}
+						];
+					}
+
+					completed += 1;
+					progress = {
+						completed,
+						total: totalRuns,
+						currentMode: currentMode.label,
+						currentUrl: target.url
+					};
+				}
 			}
 
 			if (controller.signal.aborted) {
 				notify(
 					'info',
 					'DIHENTIKAN',
-					`${meta.label} dihentikan (${results.length}/${queueTargets.length} target).`
+					`${modeSummaryLabel} dihentikan (${results.length}/${totalRuns} eksekusi).`
 				);
 			} else if (summary.okCount > 0) {
 				notify(
 					'success',
 					'ARSENAL SELESAI',
-					`${meta.label}: ${summary.okCount}/${queueTargets.length} target · ${summary.sent.toLocaleString('id-ID')} paket`
+					`${modeSummaryLabel}: ${summary.okCount}/${totalRuns} sukses · ${summary.sent.toLocaleString('id-ID')} paket`
 				);
 			} else {
-				error = `Semua ${queueTargets.length} target gagal dijalankan.`;
+				error = `Semua ${totalRuns} eksekusi gagal dijalankan.`;
 				notify('warning', 'ARSENAL GAGAL', error);
 			}
 		} finally {
@@ -298,16 +360,27 @@
 			<CyberIcon name="send" size={15} />
 			<span>Attack Arsenal</span>
 		</div>
-		<span class="micro-pill mono">{snakeBadge(meta.label)}</span>
+		<span class="micro-pill mono">{runAllModes ? `ALL_${MODES.length}_MODES` : snakeBadge(meta.label)}</span>
 	</div>
 
 	<div class="panel-body">
 		<div class="mode-grid">
+			<button
+				type="button"
+				class="mode-chip mode-chip-all"
+				class:active={runAllModes}
+				disabled={running}
+				onclick={selectAllModes}
+				title="Jalankan semua jenis serangan secara berurutan ke seluruh Attack Queue"
+			>
+				<span class="mode-group mono">ALL · {MODES.length} MODE</span>
+				<span class="mode-label">Semua Jenis Serangan</span>
+			</button>
 			{#each MODES as item (item.value)}
 				<button
 					type="button"
 					class="mode-chip"
-					class:active={mode === item.value}
+					class:active={runAllModes || mode === item.value}
 					disabled={running}
 					onclick={() => applyMode(item.value)}
 					title={item.blurb}
@@ -318,7 +391,13 @@
 			{/each}
 		</div>
 
-		<p class="mode-blurb mono">{meta.blurb}</p>
+		<p class="mode-blurb mono">
+			{#if runAllModes}
+				Eksekusi semua {MODES.length} jenis serangan satu per satu ke seluruh target di Attack Queue.
+			{:else}
+				{meta.blurb}
+			{/if}
+		</p>
 
 		<div class="field">
 			<span class="field-label mono">TARGET URL (ATTACK QUEUE · {queueTargets.length})</span>
@@ -350,7 +429,7 @@
 					min="1"
 					max="60"
 					bind:value={durationSec}
-					disabled={running || mode === 'recon'}
+					disabled={running || (!runAllModes && mode === 'recon')}
 				/>
 			</label>
 			<label class="field">
@@ -361,7 +440,7 @@
 					min="1"
 					max="128"
 					bind:value={concurrency}
-					disabled={running || mode === 'recon'}
+					disabled={running || (!runAllModes && mode === 'recon')}
 				/>
 			</label>
 			<label class="field">
@@ -372,7 +451,7 @@
 					min="0"
 					max="200000"
 					bind:value={rateLimit}
-					disabled={running || mode === 'recon'}
+					disabled={running || (!runAllModes && mode === 'recon')}
 				/>
 			</label>
 			<label class="field">
@@ -401,7 +480,7 @@
 					/>
 				</label>
 			{/if}
-			{#if SHOULD_SEND.has(mode)}
+			{#if showPathOverride}
 				<label class="field span-2">
 					<span class="field-label mono">PATH OVERRIDE (OPSIONAL)</span>
 					<input
@@ -425,13 +504,13 @@
 					/>
 				</label>
 			{/if}
-			{#if mode === 'udp_flood'}
+			{#if showRandomPorts}
 				<label class="toggle-row compact">
 					<input type="checkbox" bind:checked={randomPorts} disabled={running} />
 					<span>Port acak</span>
 				</label>
 			{/if}
-			{#if mode === 'dns_amplification'}
+			{#if showDnsFields}
 				<label class="field span-2">
 					<span class="field-label mono">RESOLVER (PISAH KOMA)</span>
 					<input class="cyber-input mono" bind:value={resolvers} disabled={running} />
@@ -471,15 +550,19 @@
 					disabled={queueTargets.length === 0}
 				>
 					<CyberIcon name="play" size={14} />
-					<span>EXECUTE ({queueTargets.length})</span>
+					<span>EXECUTE ({activeModes.length} mode × {queueTargets.length} target)</span>
 				</button>
 			{/if}
 			{#if running && progress}
 				<span class="hint mono">
-					menyerang {progress.completed}/{progress.total}: {progress.currentUrl}
+					[{progress.completed}/{progress.total}] {progress.currentMode} → {progress.currentUrl}
 				</span>
 			{:else}
-				<span class="hint mono">menyerang semua target di Attack Queue secara berurutan</span>
+				<span class="hint mono">
+					{runAllModes
+						? `menyerang semua ${queueTargets.length} target dengan ${MODES.length} mode berurutan`
+						: 'menyerang semua target di Attack Queue secara berurutan'}
+				</span>
 			{/if}
 		</div>
 
@@ -493,7 +576,10 @@
 		{#if results.length > 0}
 			<div class="result-block">
 				<div class="result-head mono">
-					<span>{meta.label} · {results.length}/{queueTargets.length} target</span>
+					<span>
+						{runAllModes ? `Semua Mode (${MODES.length})` : meta.label} · {results.length}/{activeModes.length *
+							queueTargets.length} eksekusi
+					</span>
 					<strong class:bad={summary.okCount === 0}>
 						{summary.okCount} OK · {summary.failCount} GAGAL
 					</strong>
@@ -516,10 +602,11 @@
 				{/if}
 
 				<ul class="target-results">
-					{#each results as entry (entry.url)}
+					{#each results as entry (`${entry.mode}:${entry.url}`)}
 						<li class="target-result-item" class:bad={!entry.result?.ok}>
 							<div class="target-result-head mono">
 								<span class="target-result-url">
+									<span class="target-result-mode">[{entry.modeLabel}]</span>
 									{entry.url}
 									{#if entry.result}
 										({entry.result.target_ip ?? '?'}:{entry.result.target_port})
@@ -683,6 +770,11 @@
 		gap: 0.6rem;
 		font-size: 0.7rem;
 		word-break: break-all;
+	}
+
+	.target-result-mode {
+		color: var(--accent-cyan, #22d3ee);
+		margin-right: 0.35rem;
 	}
 
 	.target-result-stat {
