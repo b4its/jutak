@@ -1,0 +1,1856 @@
+<script lang="ts">
+	import { getContext, onDestroy, onMount, tick } from 'svelte';
+	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
+	import {
+		fetchMediaList,
+		formatBytes,
+		formatTimestamp,
+		type MediaListResponse,
+		type SessionInventoryInfo
+	} from '#lib/utils/attackHelpers.ts';
+	import {
+		clearStoredAttackResults,
+		fetchAttackTargets,
+		loadStoredAttackResults,
+		probeAttackTarget,
+		saveStoredAttackResults,
+		statusFromProbe,
+		verdictFromProbe,
+		type AttackItemStatus,
+		type AttackProbeResult,
+		type AttackSourceFileInfo,
+		type AttackTargetInfo,
+		type AttackVerdict,
+		type StoredAttackResult
+	} from '#lib/utils/attackApi.ts';
+
+	type QueueFilter = 'all' | 'queued' | 'running' | 'success' | 'blocked' | 'failed';
+	type LogLevel = 'SYS' | 'SCAN' | 'QUEUE' | 'HIT' | 'WARN' | 'ERR';
+
+	interface AttackQueueItem extends AttackTargetInfo {
+		status: AttackItemStatus;
+		progress: number;
+		startedAt?: number;
+		finishedAt?: string;
+		result?: AttackProbeResult;
+		verdict?: AttackVerdict;
+		error?: string;
+	}
+
+	interface LogEntry {
+		id: string;
+		time: string;
+		level: LogLevel;
+		message: string;
+	}
+
+	const STATUS_META: Record<AttackItemStatus, { label: string; className: string }> = {
+		queued: { label: 'QUEUED', className: 'status-queued' },
+		waiting: { label: 'WAITING', className: 'status-waiting' },
+		attacking: { label: 'ATTACKING', className: 'status-attacking' },
+		success: { label: 'ALIVE', className: 'status-success' },
+		blocked: { label: 'BLOCKED', className: 'status-blocked' },
+		failed: { label: 'FAILED', className: 'status-failed' }
+	};
+
+	const toastCtx = getContext<{
+		push: (input: {
+			level?: ToastLevel;
+			title: string;
+			message: string;
+			durationMs?: number;
+		}) => void;
+	} | undefined>('jutak-toast');
+
+	function notify(level: ToastLevel, title: string, message: string, durationMs = 4200) {
+		toastCtx?.push({ level, title, message, durationMs });
+	}
+
+	let clientIp = $state('');
+	let mediaSessions: SessionInventoryInfo[] = $state([]);
+	let selectedSession = $state('all');
+	let includeMerged = $state(false);
+	let sourceFiles: AttackSourceFileInfo[] = $state([]);
+	let skippedFiles: string[] = $state([]);
+	let scanning = $state(false);
+	let scanError = $state<string | null>(null);
+	let totalCandidates = $state(0);
+	let invalidCandidates = $state(0);
+	let truncated = $state(false);
+
+	let items: AttackQueueItem[] = $state([]);
+	let storedResults: Record<string, StoredAttackResult> = $state({});
+	let filter: QueueFilter = $state('all');
+	let searchTerm = $state('');
+	let page = $state(1);
+	const pageSize = 75;
+
+	let isRunning = $state(false);
+	let isPaused = $state(false);
+	let runError = $state<string | null>(null);
+	let delayMs = $state(750);
+	let timeoutMs = $state(20000);
+	let currentUrl = $state('');
+	let logEntries: LogEntry[] = $state([]);
+
+	let runToken = 0;
+	let abortController: AbortController | null = null;
+	let loadController: AbortController | null = null;
+	let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+	const counts = $derived.by(() => {
+		const next = {
+			total: items.length,
+			queued: 0,
+			running: 0,
+			success: 0,
+			blocked: 0,
+			failed: 0
+		};
+		for (const item of items) {
+			if (item.status === 'queued') next.queued++;
+			else if (item.status === 'waiting' || item.status === 'attacking') next.running++;
+			else if (item.status === 'success') next.success++;
+			else if (item.status === 'blocked') next.blocked++;
+			else if (item.status === 'failed') next.failed++;
+		}
+		return next;
+	});
+
+	const finishedCount = $derived(counts.success + counts.blocked + counts.failed);
+	const overallProgress = $derived(
+		counts.total > 0 ? Math.round((finishedCount / counts.total) * 1000) / 10 : 0
+	);
+	const aliveRate = $derived(
+		finishedCount > 0 ? Math.round((counts.success / finishedCount) * 1000) / 10 : 0
+	);
+
+	const filteredItems = $derived.by(() => {
+		const query = searchTerm.trim().toLowerCase();
+		return items.filter((item) => {
+			const matchesQuery =
+				!query ||
+				item.url.toLowerCase().includes(query) ||
+				item.registered_domain.toLowerCase().includes(query) ||
+				item.source_name.toLowerCase().includes(query);
+			if (!matchesQuery) return false;
+
+			if (filter === 'all') return true;
+			if (filter === 'running') return item.status === 'waiting' || item.status === 'attacking';
+			return item.status === filter;
+		});
+	});
+
+	const totalPages = $derived(Math.max(1, Math.ceil(filteredItems.length / pageSize)));
+	const pagedItems = $derived(
+		filteredItems.slice((page - 1) * pageSize, (page - 1) * pageSize + pageSize)
+	);
+
+	function pushLog(level: LogLevel, message: string) {
+		logEntries = [
+			...logEntries,
+			{
+				id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+				time: formatTimestamp(),
+				level,
+				message
+			}
+		].slice(-140);
+	}
+
+	function setFilter(next: QueueFilter) {
+		filter = next;
+		page = 1;
+	}
+
+	function onSearchInput(event: Event) {
+		searchTerm = (event.currentTarget as HTMLInputElement).value;
+		page = 1;
+	}
+
+	function onSessionChange(event: Event) {
+		selectedSession = (event.currentTarget as HTMLSelectElement).value;
+	}
+
+	function onDelayInput(event: Event) {
+		const value = Number((event.currentTarget as HTMLInputElement).value);
+		delayMs = Number.isFinite(value) ? Math.max(0, Math.min(10000, value)) : 750;
+	}
+
+	function onTimeoutInput(event: Event) {
+		const value = Number((event.currentTarget as HTMLInputElement).value);
+		timeoutMs = Number.isFinite(value) ? Math.max(1000, Math.min(60000, value)) : 20000;
+	}
+
+	function recordResult(item: AttackQueueItem) {
+		if (!clientIp) return;
+		if (
+			item.status !== 'success' &&
+			item.status !== 'blocked' &&
+			item.status !== 'failed'
+		) {
+			return;
+		}
+		storedResults = {
+			...storedResults,
+			[item.canonical]: {
+				status: item.status,
+				verdict: item.verdict ?? 'network',
+				finishedAt: item.finishedAt ?? new Date().toISOString(),
+				result: item.result,
+				error: item.error
+			}
+		};
+		schedulePersist();
+	}
+
+	function schedulePersist() {
+		if (!clientIp) return;
+		if (persistTimer) clearTimeout(persistTimer);
+		persistTimer = setTimeout(() => {
+			persistTimer = null;
+			saveStoredAttackResults(clientIp, storedResults);
+		}, 180);
+	}
+
+	function buildQueue(targets: AttackTargetInfo[], ip: string): AttackQueueItem[] {
+		const saved = loadStoredAttackResults(ip);
+		storedResults = saved;
+
+		return targets.map((target) => {
+			const record = saved[target.canonical];
+			if (record) {
+				return {
+					...target,
+					status: record.status,
+					progress: 100,
+					finishedAt: record.finishedAt,
+					result: record.result,
+					verdict: record.verdict,
+					error: record.error
+				};
+			}
+			return {
+				...target,
+				status: 'queued',
+				progress: 0
+			};
+		});
+	}
+
+	async function loadSessions() {
+		try {
+			const media: MediaListResponse = await fetchMediaList({ ip: 'mine', limit: 1 });
+			clientIp = media.client_ip;
+			mediaSessions = media.sessions;
+		} catch (err) {
+			const message = err instanceof Error ? err.message : 'Failed loading media sessions';
+			pushLog('WARN', `Session inventory unavailable: ${message}`);
+		}
+	}
+
+	async function loadTargets(options?: { silent?: boolean }) {
+		if (isRunning) {
+			notify('info', 'ATTACK RUNNING', 'Stop the current queue before rescanning targets.');
+			return;
+		}
+
+		loadController?.abort();
+		if (clientIp && items.length > 0) {
+			if (persistTimer) {
+				clearTimeout(persistTimer);
+				persistTimer = null;
+			}
+			saveStoredAttackResults(clientIp, storedResults);
+		}
+		const controller = new AbortController();
+		loadController = controller;
+		scanning = true;
+		scanError = null;
+
+		try {
+			const response = await fetchAttackTargets(
+				{
+					session: selectedSession === 'all' ? undefined : selectedSession,
+					include_merged: includeMerged,
+					limit: 5000
+				},
+				controller.signal
+			);
+
+			clientIp = response.client_ip;
+			sourceFiles = response.source_files;
+			skippedFiles = response.skipped_files;
+			totalCandidates = response.total_candidates;
+			invalidCandidates = response.invalid_candidates;
+			truncated = response.truncated;
+
+			const nextItems = buildQueue(response.targets, response.client_ip);
+			items = nextItems;
+			page = 1;
+			currentUrl = '';
+
+			pushLog(
+				'SCAN',
+				`${response.targets.length} unique target dari ${response.scanned_files} file · IP ${response.client_ip}`
+			);
+			if (response.skipped_files.length > 0) {
+				pushLog('WARN', `${response.skipped_files.length} file dilewati saat ekstraksi target.`);
+			}
+			if (response.truncated) {
+				pushLog('WARN', 'Target dipotong pada batas 5.000 URL untuk menjaga antrian tetap ringan.');
+			}
+
+			if (!options?.silent) {
+				notify(
+					response.targets.length > 0 ? 'success' : 'info',
+					'TARGET SCAN COMPLETE',
+					response.targets.length > 0
+						? `${response.targets.length} link siap masuk antrian serang.`
+						: 'Belum ada link pada file upload untuk scope ini.'
+				);
+			}
+		} catch (err) {
+			if (err instanceof DOMException && err.name === 'AbortError') return;
+			const message = err instanceof Error ? err.message : 'Failed scanning attack targets';
+			scanError = message;
+			pushLog('ERR', `Target scan gagal: ${message}`);
+			notify('error', 'TARGET SCAN FAILED', message, 5200);
+		} finally {
+			if (loadController === controller) {
+				loadController = null;
+				scanning = false;
+			}
+		}
+	}
+
+	function abortableSleep(ms: number, token: number, signal: AbortSignal): Promise<void> {
+		return new Promise((resolve) => {
+			if (ms <= 0 || signal.aborted || token !== runToken) {
+				resolve();
+				return;
+			}
+			const timer = setTimeout(done, ms);
+			function done() {
+				clearTimeout(timer);
+				signal.removeEventListener('abort', done);
+				resolve();
+			}
+			signal.addEventListener('abort', done, { once: true });
+		});
+	}
+
+	async function waitWhilePaused(token: number, signal: AbortSignal) {
+		while (isPaused && token === runToken && !signal.aborted) {
+			await abortableSleep(150, token, signal);
+		}
+	}
+
+	function patchItem(id: string, patch: Partial<AttackQueueItem>) {
+		items = items.map((item) => (item.id === id ? { ...item, ...patch } : item));
+	}
+
+	async function attackOne(index: number, token: number, signal: AbortSignal) {
+		const item = items[index];
+		if (!item || item.status !== 'queued') return;
+
+		const id = item.id;
+		currentUrl = item.url;
+		patchItem(id, {
+			status: 'waiting',
+			progress: 1,
+			startedAt: Date.now(),
+			error: undefined
+		});
+		await tick();
+
+		if (token !== runToken || signal.aborted) {
+			patchItem(id, { status: 'queued', progress: 0 });
+			return;
+		}
+
+		patchItem(id, { status: 'attacking', progress: 3 });
+		pushLog('HIT', `→ ${item.url}`);
+		const startedAt = Date.now();
+		const timer = setInterval(() => {
+			if (token !== runToken || signal.aborted) return;
+			const elapsed = Date.now() - startedAt;
+			const pct = Math.min(92, 3 + (elapsed / Math.max(timeoutMs, 1000)) * 89);
+			items = items.map((current) =>
+				current.id === id && current.status === 'attacking'
+					? { ...current, progress: Math.max(current.progress, pct) }
+					: current
+			);
+		}, 180);
+
+		try {
+			const result = await probeAttackTarget(item.url, timeoutMs, signal);
+			clearInterval(timer);
+			const status = statusFromProbe(result);
+			const verdict = verdictFromProbe(result);
+			const finishedAt = new Date().toISOString();
+
+			const updated: AttackQueueItem = {
+				...item,
+				status,
+				progress: 100,
+				result,
+				verdict,
+				finishedAt,
+				error: result.error ?? undefined
+			};
+			patchItem(id, updated);
+			recordResult(updated);
+
+			const statusLabel = result.status ? `HTTP ${result.status}` : (result.error_kind ?? 'NO RESPONSE');
+			pushLog(
+				status === 'success' ? 'HIT' : status === 'blocked' ? 'WARN' : 'ERR',
+				`${status === 'success' ? 'ALIVE' : status === 'blocked' ? 'BLOCKED' : 'FAILED'} · ${statusLabel} · ${result.latency_ms}ms · ${item.url}`
+			);
+		} catch (err) {
+			clearInterval(timer);
+			if (err instanceof DOMException && err.name === 'AbortError') {
+				patchItem(id, { status: 'queued', progress: 0 });
+				pushLog('WARN', `Ditahan: ${item.url}`);
+				return;
+			}
+			const message = err instanceof Error ? err.message : 'Network error during attack';
+			const updated: AttackQueueItem = {
+				...item,
+				status: 'failed',
+				progress: 100,
+				error: message,
+				verdict: 'network',
+				finishedAt: new Date().toISOString()
+			};
+			patchItem(id, updated);
+			recordResult(updated);
+			pushLog('ERR', `FAILED · ${message.slice(0, 160)} · ${item.url}`);
+		}
+	}
+
+	async function startAttack() {
+		if (isRunning) return;
+		const nextIndex = items.findIndex((item) => item.status === 'queued');
+		if (nextIndex === -1) {
+			notify('info', 'QUEUE EMPTY', 'Semua target sudah diserang. Reset hasil atau retry yang gagal.');
+			return;
+		}
+
+		runError = null;
+		isRunning = true;
+		isPaused = false;
+		const token = ++runToken;
+		const controller = new AbortController();
+		abortController = controller;
+		pushLog(
+			'QUEUE',
+			`Antrian dimulai · ${counts.queued} target · delay ${delayMs}ms · timeout ${Math.round(timeoutMs / 1000)}s`
+		);
+		notify('info', 'ATTACK QUEUE STARTED', `${counts.queued} link akan diserang bertahap.`, 3000);
+
+		try {
+			while (token === runToken && !controller.signal.aborted) {
+				await waitWhilePaused(token, controller.signal);
+				if (token !== runToken || controller.signal.aborted) break;
+
+				const index = items.findIndex((item) => item.status === 'queued');
+				if (index === -1) break;
+
+				await attackOne(index, token, controller.signal);
+				if (token !== runToken || controller.signal.aborted) break;
+				if (delayMs > 0) {
+					await abortableSleep(delayMs, token, controller.signal);
+				}
+			}
+		} catch (err) {
+			if (!(err instanceof DOMException && err.name === 'AbortError')) {
+				runError = err instanceof Error ? err.message : 'Attack queue failed';
+				pushLog('ERR', `Queue error: ${runError}`);
+			}
+		} finally {
+			if (token === runToken) {
+				isRunning = false;
+				isPaused = false;
+				abortController = null;
+				currentUrl = '';
+				pushLog('SYS', `Antrian berhenti · ${finishedCount}/${counts.total} selesai.`);
+			}
+		}
+	}
+
+	function pauseAttack() {
+		if (!isRunning) return;
+		isPaused = true;
+		pushLog('QUEUE', 'Antrian dijeda. Target aktif tetap diselesaikan.');
+	}
+
+	function resumeAttack() {
+		if (!isRunning) return;
+		isPaused = false;
+		pushLog('QUEUE', 'Antrian dilanjutkan.');
+	}
+
+	function stopAttack() {
+		if (!isRunning && !scanning) return;
+		runToken++;
+		abortController?.abort();
+		abortController = null;
+		loadController?.abort();
+		isRunning = false;
+		isPaused = false;
+		currentUrl = '';
+		items = items.map((item) =>
+			item.status === 'waiting' || item.status === 'attacking'
+				? { ...item, status: 'queued', progress: 0 }
+				: item
+		);
+		pushLog('WARN', 'Antrian dihentikan oleh operator.');
+	}
+
+	function retryFailed() {
+		if (isRunning) return;
+		let retried = 0;
+		const nextStored = { ...storedResults };
+		items = items.map((item) => {
+			if (item.status === 'failed' || item.status === 'blocked') {
+				retried++;
+				delete nextStored[item.canonical];
+				return {
+					...item,
+					status: 'queued',
+					progress: 0,
+					result: undefined,
+					verdict: undefined,
+					error: undefined,
+					finishedAt: undefined
+				};
+			}
+			return item;
+		});
+		if (retried > 0) {
+			storedResults = nextStored;
+			schedulePersist();
+			pushLog('QUEUE', `${retried} target gagal/blocked dimasukkan kembali ke antrian.`);
+		}
+	}
+
+	function resetResults() {
+		if (isRunning) return;
+		items = items.map((item) => ({
+			...item,
+			status: 'queued',
+			progress: 0,
+			result: undefined,
+			verdict: undefined,
+			error: undefined,
+			finishedAt: undefined,
+			startedAt: undefined
+		}));
+		storedResults = {};
+		clearStoredAttackResults(clientIp);
+		pushLog('SYS', 'Hasil serangan direset untuk IP ini.');
+	}
+
+	onMount(() => {
+		void loadSessions().then(() => loadTargets({ silent: true }));
+	});
+
+	onDestroy(() => {
+		runToken++;
+		abortController?.abort();
+		loadController?.abort();
+		if (persistTimer) clearTimeout(persistTimer);
+	});
+</script>
+
+<svelte:head>
+	<title>JUTAK // Attack Console</title>
+	<meta
+		name="description"
+		content="Antrian serangan langsung ke target dari dokumen yang diunggah, terisolasi per alamat IP."
+	/>
+</svelte:head>
+
+<section class="attack-wrap">
+	<div class="cyber-panel attack-hero">
+		<div class="cyber-panel-header">
+			<div class="terminal-label">
+				<CyberIcon name="send" size={16} />
+				<span>Attack Console</span>
+			</div>
+			<div class="hero-badges">
+				<span class="cyber-badge cyber-badge-cyan mono">GET / QUEUE</span>
+				<span class="ip-badge mono" title="Setiap IP hanya dapat melihat dan menyerang target miliknya">
+					<CyberIcon name="lock" size={12} />
+					<span>{clientIp || 'detecting…'}</span>
+				</span>
+			</div>
+		</div>
+
+		<div class="hero-body">
+			<div>
+				<p class="prompt-line mono">
+					<span class="prompt-host">target</span>:<span class="prompt-path">~/media/{clientIp || '<ip>'}</span>$
+					isolated attack queue <span class="terminal-cursor" aria-hidden="true"></span>
+				</p>
+				<h1 class="hero-title display-font">Direct Target Attack</h1>
+				<p class="hero-desc">
+					Link diekstrak dari file CSV/JSON yang sudah diunggah. Setiap IP punya workspace,
+					dashboard, dan antrian sendiri. Serangan dijalankan bertahap satu per satu lewat Rust
+					backend agar tidak kena CORS dan tidak membanjiri target.
+				</p>
+			</div>
+
+			<div class="hero-stats">
+				<div class="stat-cell">
+					<span class="stat-label mono">TARGETS</span>
+					<strong class="stat-value mono">{counts.total}</strong>
+				</div>
+				<div class="stat-cell">
+					<span class="stat-label mono">ALIVE</span>
+					<strong class="stat-value mono status-success">{counts.success}</strong>
+				</div>
+				<div class="stat-cell">
+					<span class="stat-label mono">BLOCKED</span>
+					<strong class="stat-value mono status-blocked">{counts.blocked}</strong>
+				</div>
+				<div class="stat-cell">
+					<span class="stat-label mono">FAILED</span>
+					<strong class="stat-value mono status-failed">{counts.failed}</strong>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<div class="attack-grid">
+		<div class="cyber-panel">
+			<div class="cyber-panel-header">
+				<div class="terminal-label">
+					<CyberIcon name="database" size={15} />
+					<span>Source & Scope</span>
+				</div>
+				<span class="micro-pill mono">{sourceFiles.length} FILE</span>
+			</div>
+			<div class="panel-body">
+				<label class="field">
+					<span class="field-label mono">SESI UPLOAD</span>
+					<select class="cyber-input mono" value={selectedSession} onchange={onSessionChange}>
+						<option value="all">SEMUA SESI (IP INI)</option>
+						{#each mediaSessions as session (session.session)}
+							<option value={session.session}>
+								{session.session} · {session.csv_count + session.json_count} source · {session.merged_count} merged
+							</option>
+						{/each}
+					</select>
+				</label>
+
+				<label class="toggle-row">
+					<input
+						type="checkbox"
+						bind:checked={includeMerged}
+						disabled={isRunning || scanning}
+					/>
+					<span>Sertakan file hasil merge (<code>merged/</code>)</span>
+				</label>
+
+				<div class="source-actions">
+					<button
+						type="button"
+						class="cyber-btn cyber-btn-primary"
+						onclick={() => loadTargets()}
+						disabled={scanning || isRunning}
+					>
+						<CyberIcon name="refresh" size={14} />
+						<span>{scanning ? 'SCANNING…' : 'SCAN TARGETS'}</span>
+					</button>
+					<span class="source-note mono">
+						{totalCandidates} kandidat · {invalidCandidates} invalid
+					</span>
+				</div>
+
+				{#if scanError}
+					<div class="inline-alert error">
+						<CyberIcon name="alert" size={14} />
+						<span>{scanError}</span>
+					</div>
+				{/if}
+
+				{#if truncated}
+					<div class="inline-alert warn">
+						<CyberIcon name="info" size={14} />
+						<span>Target dibatasi 5.000 URL agar antrian tetap responsif.</span>
+					</div>
+				{/if}
+
+				<div class="file-list">
+					{#if scanning}
+						<div class="empty-state mono">MEMBACA DOKUMEN DAN MENGEKSTRAK LINK…</div>
+					{:else if sourceFiles.length === 0}
+						<div class="empty-state">
+							<strong>Belum ada source file.</strong>
+							<span>Upload CSV/JSON di halaman Preprocessing terlebih dahulu.</span>
+						</div>
+					{:else}
+						{#each sourceFiles.slice(0, 12) as file (file.relative_path)}
+							<div class="file-row">
+								<div class="file-main">
+									<span class="file-name mono" title={file.relative_path}>{file.filename}</span>
+									<span class="file-path mono">{file.relative_path}</span>
+								</div>
+								<div class="file-meta mono">
+									<span>{file.target_count} link</span>
+									<span>{formatBytes(file.size)}</span>
+								</div>
+							</div>
+						{/each}
+						{#if sourceFiles.length > 12}
+							<div class="more-files mono">+{sourceFiles.length - 12} file lainnya</div>
+						{/if}
+					{/if}
+				</div>
+
+				{#if skippedFiles.length > 0}
+					<details class="skipped-details">
+						<summary class="mono">{skippedFiles.length} file dilewati</summary>
+						<ul>
+							{#each skippedFiles.slice(0, 12) as reason}
+								<li class="mono">{reason}</li>
+							{/each}
+						</ul>
+					</details>
+				{/if}
+			</div>
+		</div>
+
+		<div class="cyber-panel">
+			<div class="cyber-panel-header">
+				<div class="terminal-label">
+					<CyberIcon name="play" size={15} />
+					<span>Attack Control</span>
+				</div>
+				<span class="micro-pill mono">{isRunning ? (isPaused ? 'PAUSED' : 'RUNNING') : 'IDLE'}</span>
+			</div>
+			<div class="panel-body">
+				<div class="control-pair">
+					<label class="field">
+						<span class="field-label mono">JEDA ANTAR TARGET (MS)</span>
+						<input
+							class="cyber-input mono"
+							type="number"
+							min="0"
+							max="10000"
+							step="50"
+							value={delayMs}
+							oninput={onDelayInput}
+							disabled={isRunning}
+						/>
+					</label>
+					<label class="field">
+						<span class="field-label mono">TIMEOUT PROBE (MS)</span>
+						<input
+							class="cyber-input mono"
+							type="number"
+							min="1000"
+							max="60000"
+							step="1000"
+							value={timeoutMs}
+							oninput={onTimeoutInput}
+							disabled={isRunning}
+						/>
+					</label>
+				</div>
+
+				<div class="linear-note mono">
+					<CyberIcon name="lock" size={12} />
+					<span>Satu request aktif per IP. Queue terserialisasi di backend.</span>
+				</div>
+
+				<div class="control-actions">
+					{#if !isRunning}
+						<button
+							type="button"
+							class="cyber-btn cyber-btn-primary"
+							onclick={startAttack}
+							disabled={counts.queued === 0 || scanning}
+						>
+							<CyberIcon name="play" size={14} />
+							<span>START QUEUE</span>
+						</button>
+					{:else if isPaused}
+						<button type="button" class="cyber-btn cyber-btn-primary" onclick={resumeAttack}>
+							<CyberIcon name="play" size={14} />
+							<span>RESUME</span>
+						</button>
+					{:else}
+						<button type="button" class="cyber-btn" onclick={pauseAttack}>
+							<CyberIcon name="minimize" size={14} />
+							<span>PAUSE</span>
+						</button>
+					{/if}
+
+					<button
+						type="button"
+						class="cyber-btn cyber-btn-danger"
+						onclick={stopAttack}
+						disabled={!isRunning && !scanning}
+					>
+						<CyberIcon name="x" size={14} />
+						<span>STOP</span>
+					</button>
+					<button
+						type="button"
+						class="cyber-btn cyber-btn-ghost"
+						onclick={retryFailed}
+						disabled={isRunning || counts.failed + counts.blocked === 0}
+					>
+						<CyberIcon name="refresh" size={14} />
+						<span>RETRY FAILED</span>
+					</button>
+					<button
+						type="button"
+						class="cyber-btn cyber-btn-ghost"
+						onclick={resetResults}
+						disabled={isRunning || counts.total === 0}
+					>
+						<CyberIcon name="eraser" size={14} />
+						<span>RESET</span>
+					</button>
+				</div>
+
+				{#if runError}
+					<div class="inline-alert error">
+						<CyberIcon name="alert" size={14} />
+						<span>{runError}</span>
+					</div>
+				{/if}
+
+				<div class="overall-block">
+					<div class="overall-head mono">
+						<span>OVERALL ATTACK PROGRESS</span>
+						<strong>{overallProgress}%</strong>
+					</div>
+					<div
+						class="overall-track"
+						role="progressbar"
+						aria-valuemin="0"
+						aria-valuemax="100"
+						aria-valuenow={overallProgress}
+					>
+						<span style={`width: ${overallProgress}%`}></span>
+					</div>
+					<div class="overall-foot mono">
+						<span>{finishedCount}/{counts.total} selesai · {counts.running} aktif · {counts.queued} antri</span>
+						<span>alive rate {aliveRate}%</span>
+					</div>
+				</div>
+
+				{#if currentUrl}
+					<div class="current-target">
+						<span class="current-label mono">CURRENT TARGET</span>
+						<span class="current-url mono">{currentUrl}</span>
+					</div>
+				{/if}
+			</div>
+		</div>
+	</div>
+
+	<div class="cyber-panel queue-panel">
+		<div class="cyber-panel-header">
+			<div class="terminal-label">
+				<CyberIcon name="layers" size={15} />
+				<span>Attack Queue</span>
+			</div>
+			<div class="queue-header-right">
+				<span class="micro-pill mono">{filteredItems.length} LINK</span>
+				<span class="isolation-pill mono">
+					<CyberIcon name="lock" size={11} />
+					ISOLATED {clientIp || '—'}
+				</span>
+			</div>
+		</div>
+
+		<div class="queue-toolbar">
+			<div class="filter-tabs" role="tablist" aria-label="Filter antrian">
+				<button
+					type="button"
+					class:active={filter === 'all'}
+					onclick={() => setFilter('all')}
+				>ALL {counts.total}</button>
+				<button
+					type="button"
+					class:active={filter === 'queued'}
+					onclick={() => setFilter('queued')}
+				>QUEUED {counts.queued}</button>
+				<button
+					type="button"
+					class:active={filter === 'running'}
+					onclick={() => setFilter('running')}
+				>RUNNING {counts.running}</button>
+				<button
+					type="button"
+					class:active={filter === 'success'}
+					onclick={() => setFilter('success')}
+				>ALIVE {counts.success}</button>
+				<button
+					type="button"
+					class:active={filter === 'blocked'}
+					onclick={() => setFilter('blocked')}
+				>BLOCKED {counts.blocked}</button>
+				<button
+					type="button"
+					class:active={filter === 'failed'}
+					onclick={() => setFilter('failed')}
+				>FAILED {counts.failed}</button>
+			</div>
+
+			<div class="search-box">
+				<CyberIcon name="search" size={14} />
+				<input
+					class="mono"
+					type="search"
+					placeholder="Cari URL, domain, atau file…"
+					value={searchTerm}
+					oninput={onSearchInput}
+				/>
+			</div>
+		</div>
+
+		<div class="queue-body">
+			{#if items.length === 0}
+				<div class="empty-state large">
+					<CyberIcon name="send" size={28} />
+					<strong>Belum ada target di antrian.</strong>
+					<span>Scan dokumen CSV/JSON yang sudah diunggah untuk mulai menyerang.</span>
+				</div>
+			{:else if filteredItems.length === 0}
+				<div class="empty-state large">
+					<strong>Tidak ada link pada filter ini.</strong>
+					<span>Ganti filter atau kata kunci pencarian.</span>
+				</div>
+			{:else}
+				<div class="target-list">
+					{#each pagedItems as item, index (item.id)}
+						{@const meta = STATUS_META[item.status]}
+						{@const statusLabel = item.result?.status
+							? `HTTP ${item.result.status}`
+							: item.result?.error_kind ?? ''}
+						<article class="target-row" class:active={item.status === 'attacking'}>
+							<div class="target-top">
+								<span class="target-index mono">
+									{String((page - 1) * pageSize + index + 1).padStart(4, '0')}
+								</span>
+								<div class="target-main">
+									<div class="target-url mono" title={item.url}>{item.url}</div>
+									<div class="target-meta mono">
+										<span>{item.registered_domain || 'unknown-domain'}</span>
+										<span>·</span>
+										<span title={item.source_path}>{item.source_name}</span>
+										{#if item.source_row}
+											<span>· row {item.source_row}</span>
+										{/if}
+										{#if item.source_kind}
+											<span>· {item.source_kind.toUpperCase()}</span>
+										{/if}
+									</div>
+								</div>
+								<span class="status-badge {meta.className} mono">{meta.label}</span>
+							</div>
+
+							<div
+								class="attack-progress {meta.className}"
+								role="progressbar"
+								aria-label={`Progress ${item.url}`}
+								aria-valuemin="0"
+								aria-valuemax="100"
+								aria-valuenow={Math.round(item.progress)}
+							>
+								<span style={`width: ${Math.max(0, Math.min(100, item.progress))}%`}></span>
+							</div>
+
+							<div class="target-foot">
+								<div class="result-line mono">
+									{#if item.result}
+										<span class:status-success={item.status === 'success'} class:status-blocked={item.status === 'blocked'} class:status-failed={item.status === 'failed'}>
+											{statusLabel || 'RESPONSE'}
+										</span>
+										<span>· {item.result.latency_ms}ms</span>
+										{#if item.result.queue_wait_ms > 0}
+											<span>· queue {item.result.queue_wait_ms}ms</span>
+										{/if}
+										{#if item.result.final_url && item.result.final_url !== item.url}
+											<span class="redirect-detail" title={item.result.final_url}>
+												· redirected {item.result.final_url}
+											</span>
+										{/if}
+									{:else if item.error}
+										<span class="status-failed">{item.error.slice(0, 190)}</span>
+									{:else if item.status === 'attacking'}
+										<span>Menyerang target…</span>
+									{:else if item.status === 'waiting'}
+										<span>Menunggu giliran…</span>
+									{:else}
+										<span>Belum diserang</span>
+									{/if}
+								</div>
+								<div class="target-actions">
+									{#if item.finishedAt}
+										<span class="finish-time mono">{formatTimestamp(new Date(item.finishedAt))}</span>
+									{/if}
+									<a
+										class="open-link mono"
+										href={item.url}
+										target="_blank"
+										rel="noreferrer noopener"
+										title="Buka target di tab baru"
+									>
+										<CyberIcon name="chevron-right" size={12} />
+										OPEN
+									</a>
+								</div>
+							</div>
+						</article>
+					{/each}
+				</div>
+
+				{#if totalPages > 1}
+					<div class="pagination mono">
+						<button type="button" onclick={() => (page = Math.max(1, page - 1))} disabled={page <= 1}>
+							<CyberIcon name="chevron-left" size={13} />
+							PREV
+						</button>
+						<span>PAGE {page} / {totalPages}</span>
+						<button
+							type="button"
+							onclick={() => (page = Math.min(totalPages, page + 1))}
+							disabled={page >= totalPages}
+						>
+							NEXT
+							<CyberIcon name="chevron-right" size={13} />
+						</button>
+					</div>
+				{/if}
+			{/if}
+		</div>
+	</div>
+
+	<div class="cyber-panel log-panel">
+		<div class="cyber-panel-header">
+			<div class="terminal-label">
+				<CyberIcon name="terminal" size={15} />
+				<span>Attack Log</span>
+			</div>
+			<span class="micro-pill mono">{logEntries.length} EVENT</span>
+		</div>
+		<div class="log-body">
+			{#if logEntries.length === 0}
+				<div class="log-empty mono">// waiting for first target scan…</div>
+			{:else}
+				{#each [...logEntries].reverse() as entry (entry.id)}
+					<div class="log-line mono">
+						<span class="log-time">{entry.time}</span>
+						<span class="log-level level-{entry.level.toLowerCase()}">[{entry.level}]</span>
+						<span class="log-message">{entry.message}</span>
+					</div>
+				{/each}
+			{/if}
+		</div>
+	</div>
+</section>
+
+<style>
+	.attack-wrap {
+		display: flex;
+		flex-direction: column;
+		gap: 0.85rem;
+		padding-bottom: 1rem;
+	}
+
+	.attack-hero {
+		overflow: hidden;
+	}
+
+	.hero-badges,
+	.queue-header-right,
+	.target-actions,
+	.control-actions,
+	.source-actions,
+	.overall-head,
+	.overall-foot,
+	.current-target,
+	.linear-note {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+	}
+
+	.hero-badges,
+	.queue-header-right {
+		gap: 0.45rem;
+	}
+
+	.ip-badge,
+	.isolation-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.32rem;
+		padding: 0.25rem 0.55rem;
+		border-radius: 999px;
+		border: 1px solid var(--csv-border);
+		background: var(--csv-bg);
+		color: var(--csv-accent);
+		font-size: 0.68rem;
+		font-weight: 700;
+	}
+
+	.hero-body {
+		padding: 1.15rem 1.25rem 1.25rem;
+		display: grid;
+		grid-template-columns: minmax(0, 1.4fr) minmax(310px, 0.8fr);
+		gap: 1.1rem;
+		align-items: end;
+	}
+
+	.prompt-line {
+		margin: 0 0 0.42rem;
+		font-size: 0.76rem;
+		color: var(--text-secondary);
+	}
+
+	.prompt-host {
+		color: var(--cyber-cyan);
+		font-weight: 700;
+	}
+
+	.prompt-path {
+		color: var(--cyber-sky);
+	}
+
+	.hero-title {
+		margin: 0;
+		font-size: clamp(1.5rem, 2.8vw, 2.25rem);
+		line-height: 1.06;
+		letter-spacing: 0.03em;
+		text-transform: uppercase;
+		color: var(--text-heading);
+	}
+
+	.hero-desc {
+		margin: 0.6rem 0 0;
+		max-width: 72ch;
+		font-size: 0.87rem;
+		color: var(--text-secondary);
+	}
+
+	.hero-stats {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 0.45rem;
+	}
+
+	.stat-cell {
+		padding: 0.62rem 0.7rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+		display: flex;
+		flex-direction: column;
+		gap: 0.2rem;
+	}
+
+	.stat-label {
+		font-size: 0.6rem;
+		letter-spacing: 0.09em;
+		color: var(--text-muted);
+	}
+
+	.stat-value {
+		font-size: 1.22rem;
+		line-height: 1;
+		color: var(--text-heading);
+	}
+
+	.attack-grid {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		gap: 0.85rem;
+	}
+
+	.panel-body {
+		padding: 0.95rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.72rem;
+	}
+
+	.field {
+		display: flex;
+		flex-direction: column;
+		gap: 0.28rem;
+		min-width: 0;
+	}
+
+	.field-label {
+		font-size: 0.62rem;
+		letter-spacing: 0.075em;
+		color: var(--text-muted);
+	}
+
+	.toggle-row {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.45rem;
+		font-size: 0.78rem;
+		color: var(--text-secondary);
+		line-height: 1.35;
+	}
+
+	.toggle-row input {
+		margin-top: 0.14rem;
+		accent-color: var(--cyber-blue);
+	}
+
+	.toggle-row code {
+		font-family: var(--font-mono);
+		color: var(--cyber-sky);
+		font-size: 0.72rem;
+	}
+
+	.source-actions {
+		gap: 0.55rem;
+		justify-content: space-between;
+	}
+
+	.source-note,
+	.micro-pill {
+		font-size: 0.63rem;
+		color: var(--text-muted);
+	}
+
+	.micro-pill {
+		padding: 0.18rem 0.45rem;
+		border-radius: 999px;
+		border: 1px solid var(--border-dim);
+		background: var(--bg-toolbar);
+	}
+
+	.file-list {
+		border: 1px solid var(--border-dim);
+		border-radius: var(--radius-sm);
+		background: var(--bg-log);
+		overflow: hidden;
+		max-height: 220px;
+		overflow-y: auto;
+	}
+
+	.file-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.65rem;
+		padding: 0.46rem 0.58rem;
+		border-bottom: 1px solid var(--border-subtle);
+	}
+
+	.file-row:last-child {
+		border-bottom: none;
+	}
+
+	.file-main {
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 0.1rem;
+	}
+
+	.file-name {
+		font-size: 0.72rem;
+		color: var(--text-primary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.file-path {
+		font-size: 0.59rem;
+		color: var(--text-muted);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.file-meta {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		font-size: 0.6rem;
+		color: var(--text-muted);
+		white-space: nowrap;
+	}
+
+	.more-files {
+		padding: 0.4rem 0.58rem;
+		font-size: 0.62rem;
+		color: var(--text-muted);
+	}
+
+	.empty-state {
+		padding: 0.85rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.24rem;
+		font-size: 0.75rem;
+		color: var(--text-secondary);
+	}
+
+	.empty-state.large {
+		padding: 2.2rem 1rem;
+		align-items: center;
+		text-align: center;
+		gap: 0.4rem;
+	}
+
+	.empty-state.large :global(svg) {
+		color: var(--cyber-cyan);
+		margin-bottom: 0.25rem;
+	}
+
+	.inline-alert {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.42rem;
+		padding: 0.5rem 0.6rem;
+		border-radius: var(--radius-sm);
+		font-size: 0.74rem;
+		line-height: 1.35;
+	}
+
+	.inline-alert.error {
+		border: 1px solid var(--btn-danger-border);
+		background: var(--btn-danger-bg);
+		color: var(--btn-danger-text);
+	}
+
+	.inline-alert.warn {
+		border: 1px solid var(--notice-border);
+		background: var(--notice-bg);
+		color: var(--notice-text);
+	}
+
+	.skipped-details {
+		font-size: 0.68rem;
+		color: var(--text-muted);
+	}
+
+	.skipped-details summary {
+		cursor: pointer;
+	}
+
+	.skipped-details ul {
+		margin: 0.35rem 0 0;
+		padding-left: 1rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.2rem;
+		word-break: break-word;
+	}
+
+	.control-pair {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 0.55rem;
+	}
+
+	.linear-note {
+		gap: 0.35rem;
+		font-size: 0.66rem;
+		color: var(--text-muted);
+	}
+
+	.control-actions {
+		gap: 0.4rem;
+	}
+
+	.overall-block {
+		margin-top: 0.2rem;
+		padding: 0.62rem;
+		border: 1px solid var(--border-dim);
+		border-radius: var(--radius-sm);
+		background: var(--bg-subpanel);
+		display: flex;
+		flex-direction: column;
+		gap: 0.4rem;
+	}
+
+	.overall-head,
+	.overall-foot {
+		justify-content: space-between;
+		gap: 0.6rem;
+		font-size: 0.62rem;
+		color: var(--text-muted);
+	}
+
+	.overall-head strong {
+		color: var(--cyber-cyan);
+		font-size: 0.8rem;
+	}
+
+	.overall-track {
+		height: 10px;
+		border-radius: 999px;
+		background: var(--bg-log);
+		border: 1px solid var(--border-subtle);
+		overflow: hidden;
+	}
+
+	.overall-track span {
+		display: block;
+		height: 100%;
+		background: linear-gradient(90deg, #0284c7, #22d3ee, #34d399);
+		transition: width 180ms ease;
+	}
+
+	.overall-foot {
+		font-size: 0.58rem;
+	}
+
+	.current-target {
+		gap: 0.45rem;
+		padding: 0.42rem 0.55rem;
+		border-radius: var(--radius-sm);
+		background: var(--csv-bg);
+		border: 1px solid var(--csv-border);
+	}
+
+	.current-label {
+		font-size: 0.58rem;
+		font-weight: 700;
+		color: var(--csv-accent);
+	}
+
+	.current-url {
+		min-width: 0;
+		font-size: 0.66rem;
+		color: var(--text-secondary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.queue-panel {
+		overflow: hidden;
+	}
+
+	.queue-toolbar {
+		padding: 0.6rem 0.7rem;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.55rem;
+		border-bottom: 1px solid var(--border-dim);
+		background: var(--bg-toolbar);
+	}
+
+	.filter-tabs {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.24rem;
+	}
+
+	.filter-tabs button {
+		padding: 0.24rem 0.5rem;
+		border-radius: 999px;
+		border: 1px solid var(--border-dim);
+		background: transparent;
+		color: var(--text-muted);
+		font-family: var(--font-mono);
+		font-size: 0.58rem;
+		font-weight: 700;
+		cursor: pointer;
+	}
+
+	.filter-tabs button:hover,
+	.filter-tabs button.active {
+		color: var(--text-heading);
+		border-color: var(--border-mid);
+		background: var(--bg-hover);
+	}
+
+	.filter-tabs button.active {
+		color: var(--cyber-cyan);
+	}
+
+	.search-box {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		padding: 0.28rem 0.5rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-input);
+		color: var(--text-muted);
+		min-width: min(330px, 38vw);
+	}
+
+	.search-box input {
+		border: none;
+		outline: none;
+		background: transparent;
+		color: var(--text-primary);
+		font-size: 0.68rem;
+		width: 100%;
+	}
+
+	.queue-body {
+		padding: 0.6rem;
+	}
+
+	.target-list {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+	}
+
+	.target-row {
+		border: 1px solid var(--border-dim);
+		border-radius: var(--radius-sm);
+		background: var(--bg-subpanel);
+		padding: 0.5rem 0.58rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.34rem;
+		transition: border-color 120ms ease, background 120ms ease;
+	}
+
+	.target-row.active {
+		border-color: var(--border-glow);
+		background: var(--bg-hover);
+		box-shadow: var(--shadow-glow);
+	}
+
+	.target-top {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.5rem;
+	}
+
+	.target-index {
+		flex-shrink: 0;
+		font-size: 0.6rem;
+		color: var(--text-muted);
+		padding-top: 0.14rem;
+	}
+
+	.target-main {
+		min-width: 0;
+		flex: 1;
+	}
+
+	.target-url {
+		font-size: 0.72rem;
+		color: var(--text-primary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.target-meta {
+		margin-top: 0.1rem;
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.25rem;
+		font-size: 0.58rem;
+		color: var(--text-muted);
+	}
+
+	.status-badge {
+		flex-shrink: 0;
+		padding: 0.18rem 0.46rem;
+		border-radius: 999px;
+		border: 1px solid var(--border-dim);
+		font-size: 0.56rem;
+		font-weight: 700;
+		letter-spacing: 0.04em;
+	}
+
+	.status-queued {
+		color: var(--text-muted);
+		background: var(--bg-toolbar);
+	}
+
+	.status-waiting {
+		color: var(--status-warn);
+		background: var(--notice-bg);
+		border-color: var(--notice-border);
+	}
+
+	.status-attacking {
+		color: var(--cyber-cyan);
+		background: var(--badge-cyan-bg);
+		border-color: var(--badge-cyan-border);
+	}
+
+	.status-success {
+		color: var(--status-ok);
+	}
+
+	.status-badge.status-success {
+		background: var(--csv-bg);
+		border-color: var(--csv-border);
+	}
+
+	.status-blocked {
+		color: var(--status-warn);
+	}
+
+	.status-badge.status-blocked {
+		background: var(--notice-bg);
+		border-color: var(--notice-border);
+	}
+
+	.status-failed {
+		color: var(--status-danger);
+	}
+
+	.status-badge.status-failed {
+		background: var(--btn-danger-bg);
+		border-color: var(--btn-danger-border);
+	}
+
+	.attack-progress {
+		height: 6px;
+		border-radius: 999px;
+		background: var(--bg-log);
+		border: 1px solid var(--border-subtle);
+		overflow: hidden;
+	}
+
+	.attack-progress span {
+		display: block;
+		height: 100%;
+		background: var(--text-muted);
+		transition: width 160ms linear;
+	}
+
+	.attack-progress.status-waiting span {
+		background: var(--status-warn);
+	}
+
+	.attack-progress.status-attacking span {
+		background: linear-gradient(90deg, #0284c7, #22d3ee);
+		animation: pulse-stripe 900ms ease-in-out infinite alternate;
+	}
+
+	.attack-progress.status-success span {
+		background: var(--status-ok);
+	}
+
+	.attack-progress.status-blocked span {
+		background: var(--status-warn);
+	}
+
+	.attack-progress.status-failed span {
+		background: var(--status-danger);
+	}
+
+	@keyframes pulse-stripe {
+		from {
+			opacity: 0.62;
+		}
+		to {
+			opacity: 1;
+		}
+	}
+
+	.target-foot {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.55rem;
+	}
+
+	.result-line {
+		min-width: 0;
+		font-size: 0.6rem;
+		color: var(--text-muted);
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.28rem;
+	}
+
+	.result-line .redirect-detail {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 42ch;
+	}
+
+	.target-actions {
+		gap: 0.45rem;
+		flex-shrink: 0;
+	}
+
+	.finish-time {
+		font-size: 0.58rem;
+		color: var(--text-muted);
+	}
+
+	.open-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.12rem;
+		font-size: 0.58rem;
+		font-weight: 700;
+		color: var(--cyber-sky);
+		text-decoration: none;
+	}
+
+	.open-link:hover {
+		color: var(--cyber-cyan);
+	}
+
+	.pagination {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.7rem;
+		padding: 0.7rem 0.4rem 0.2rem;
+		font-size: 0.62rem;
+		color: var(--text-muted);
+	}
+
+	.pagination button {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.2rem;
+		padding: 0.26rem 0.5rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--btn-bg);
+		color: var(--text-primary);
+		font-family: var(--font-mono);
+		font-size: 0.6rem;
+		cursor: pointer;
+	}
+
+	.pagination button:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.log-panel {
+		overflow: hidden;
+	}
+
+	.log-body {
+		max-height: 240px;
+		overflow-y: auto;
+		padding: 0.55rem 0.7rem;
+		background: var(--bg-log);
+		font-size: 0.62rem;
+	}
+
+	.log-empty {
+		color: var(--text-muted);
+	}
+
+	.log-line {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.36rem;
+		padding: 0.18rem 0;
+		border-bottom: 1px solid var(--border-subtle);
+		line-height: 1.35;
+	}
+
+	.log-time {
+		flex-shrink: 0;
+		color: var(--text-muted);
+	}
+
+	.log-level {
+		flex-shrink: 0;
+		font-weight: 700;
+	}
+
+	.level-sys {
+		color: var(--cyber-sky);
+	}
+
+	.level-scan {
+		color: var(--status-ok);
+	}
+
+	.level-queue {
+		color: var(--status-warn);
+	}
+
+	.level-hit {
+		color: var(--text-primary);
+	}
+
+	.level-warn {
+		color: var(--status-warn);
+	}
+
+	.level-err {
+		color: var(--status-danger);
+	}
+
+	.log-message {
+		min-width: 0;
+		color: var(--text-secondary);
+		word-break: break-word;
+	}
+
+	@media (max-width: 980px) {
+		.hero-body,
+		.attack-grid {
+			grid-template-columns: 1fr;
+		}
+		.hero-stats {
+			grid-template-columns: repeat(4, minmax(0, 1fr));
+		}
+	}
+
+	@media (max-width: 720px) {
+		.hero-stats {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+		.queue-toolbar {
+			flex-direction: column;
+			align-items: stretch;
+		}
+		.search-box {
+			min-width: 0;
+			width: 100%;
+		}
+		.target-foot {
+			flex-direction: column;
+			align-items: flex-start;
+		}
+		.control-pair {
+			grid-template-columns: 1fr;
+		}
+		.control-actions .cyber-btn {
+			flex: 1;
+			justify-content: center;
+		}
+	}
+
+	@media (max-width: 520px) {
+		.target-url {
+			font-size: 0.66rem;
+		}
+		.status-badge {
+			font-size: 0.52rem;
+			padding: 0.15rem 0.35rem;
+		}
+		.hero-body,
+		.panel-body {
+			padding: 0.8rem;
+		}
+	}
+</style>
