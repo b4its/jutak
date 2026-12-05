@@ -1603,7 +1603,19 @@ export function escapeHtml(raw: string): string {
 		.replaceAll("'", '&#39;');
 }
 
-function renderCsvPreviewHtml(csv: string, isTruncated = false): string {
+export interface PreviewRenderOptions {
+	rowOffset?: number;
+	maxRows?: number;
+	maxTreeItems?: number;
+}
+
+const DEFAULT_PREVIEW_MAX_ROWS = 1000;
+const DEFAULT_PREVIEW_TREE_ITEMS = 500;
+
+function prepareCsvPreviewRows(
+	csv: string,
+	isTruncated: boolean
+): { headers: string[]; bodyAll: string[][] } {
 	let sourceCsv = csv;
 	if (isTruncated) {
 		const lastNl = csv.lastIndexOf('\n');
@@ -1613,17 +1625,81 @@ function renderCsvPreviewHtml(csv: string, isTruncated = false): string {
 	}
 	const rows = parseCsvRows(sourceCsv);
 	if (rows.length === 0) {
+		return { headers: [], bodyAll: [] };
+	}
+	return { headers: rows[0], bodyAll: rows.slice(1) };
+}
+
+function parseJsonPreviewData(
+	raw: string,
+	isTruncated: boolean
+): { ok: true; parsed: unknown; recoveredFromTruncated: boolean } | { ok: false; error: string; recoveredTruncated: boolean } {
+	try {
+		const parsed = JSON.parse(stripUtf8Bom(raw)) as unknown;
+		return { ok: true, parsed, recoveredFromTruncated: false };
+	} catch (err) {
+		if (isTruncated) {
+			const recovered = extractCompleteJsonArrayPrefix(raw);
+			if (recovered && recovered.length > 0) {
+				return { ok: true, parsed: recovered, recoveredFromTruncated: true };
+			}
+			return {
+				ok: false,
+				error: 'Preview truncated at 512 KB — click Load Full Preview or Download for complete JSON.',
+				recoveredTruncated: true
+			};
+		}
+		return {
+			ok: false,
+			error: err instanceof Error ? err.message : 'Syntax error',
+			recoveredTruncated: false
+		};
+	}
+}
+
+export function countLoadedPreviewRecords(
+	content: string,
+	formatKind: FormatKind,
+	isTruncated = false
+): { loadedRows: number; recoveredFromTruncated: boolean } {
+	if (!content.trim()) {
+		return { loadedRows: 0, recoveredFromTruncated: isTruncated };
+	}
+	if (formatKind === 'csv') {
+		const { bodyAll } = prepareCsvPreviewRows(content, isTruncated);
+		return { loadedRows: bodyAll.length, recoveredFromTruncated: isTruncated };
+	}
+	const parsedRes = parseJsonPreviewData(content, isTruncated);
+	if (!parsedRes.ok) {
+		return { loadedRows: 0, recoveredFromTruncated: isTruncated };
+	}
+	const loadedRows = Array.isArray(parsedRes.parsed) ? parsedRes.parsed.length : 1;
+	return {
+		loadedRows,
+		recoveredFromTruncated: isTruncated || parsedRes.recoveredFromTruncated
+	};
+}
+
+function renderCsvPreviewHtml(
+	csv: string,
+	isTruncated = false,
+	options?: PreviewRenderOptions
+): string {
+	const { headers, bodyAll } = prepareCsvPreviewRows(csv, isTruncated);
+	if (headers.length === 0) {
 		return '<p class="empty-msg">Empty CSV dataset</p>';
 	}
-	const headers = rows[0];
-	const bodyAll = rows.slice(1);
-	const body = bodyAll.slice(0, 150);
+	const maxRows = Math.max(1, options?.maxRows ?? DEFAULT_PREVIEW_MAX_ROWS);
+	const start = Math.min(Math.max(0, options?.rowOffset ?? 0), bodyAll.length);
+	const end = Math.min(bodyAll.length, start + maxRows);
+	const body = bodyAll.slice(start, end);
+
 	const noteParts: string[] = [];
-	if (bodyAll.length > body.length) {
-		noteParts.push(`Showing first ${body.length} of ${bodyAll.length} loaded rows`);
+	if (start > 0 || end < bodyAll.length) {
+		noteParts.push(`Showing rows ${start + 1}–${end} of ${bodyAll.length} loaded rows`);
 	}
 	if (isTruncated) {
-		noteParts.push('Preview truncated at 512 KB — click Download for the complete CSV');
+		noteParts.push('Preview truncated at 512 KB — load full preview or Download for complete CSV');
 	}
 	const truncatedNote =
 		noteParts.length > 0
@@ -1635,7 +1711,7 @@ function renderCsvPreviewHtml(csv: string, isTruncated = false): string {
 	const tbody = `<tbody>${body
 		.map(
 			(r, idx) =>
-				`<tr><td class="row-idx">${idx + 1}</td>${headers.map((_, colIdx) => `<td><div class="cell-clip">${escapeHtml(r[colIdx] ?? '')}</div></td>`).join('')}</tr>`
+				`<tr><td class="row-idx">${start + idx + 1}</td>${headers.map((_, colIdx) => `<td><div class="cell-clip">${escapeHtml(r[colIdx] ?? '')}</div></td>`).join('')}</tr>`
 		)
 		.join('')}</tbody>`;
 	return `${summary}<div class="table-wrap"><table>${thead}${tbody}</table></div>${truncatedNote}`;
@@ -1649,22 +1725,34 @@ function renderJsonScalar(val: unknown): string {
 	return `<span>${escapeHtml(String(val))}</span>`;
 }
 
-function renderJsonTreeNode(val: unknown, label?: string, depth = 0): string {
+function renderJsonTreeNode(
+	val: unknown,
+	label?: string,
+	depth = 0,
+	maxTreeItems = DEFAULT_PREVIEW_TREE_ITEMS,
+	rootArrayOffset = 0
+): string {
 	const keyPart =
 		label !== undefined ? `<span class="j-key">${escapeHtml(label)}</span><span class="j-sep">:</span>` : '';
 
 	if (Array.isArray(val)) {
+		const start = depth === 0 ? Math.min(Math.max(0, rootArrayOffset), val.length) : 0;
+		const end = Math.min(val.length, start + maxTreeItems);
 		const preview = val
-			.slice(0, 100)
-			.map((item, idx) => renderJsonTreeNode(item, `[${idx}]`, depth + 1))
+			.slice(start, end)
+			.map((item, idx) =>
+				renderJsonTreeNode(item, `[${start + idx}]`, depth + 1, maxTreeItems, 0)
+			)
 			.join('');
+		const leadNote =
+			start > 0 ? `<div class="j-leaf muted">... ${start} earlier item(s)</div>` : '';
 		const tail =
-			val.length > 100
-				? `<div class="j-leaf muted">... ${val.length - 100} more item(s)</div>`
+			end < val.length
+				? `<div class="j-leaf muted">... ${val.length - end} more item(s)</div>`
 				: '';
 		return `<details ${depth < 2 ? 'open' : ''} class="j-node">
 			<summary class="j-summary">${keyPart}<span class="type-tag tag-arr">ARR · ${val.length}</span></summary>
-			<div class="j-children">${preview}${tail}</div>
+			<div class="j-children">${leadNote}${preview}${tail}</div>
 		</details>`;
 	}
 
@@ -1672,7 +1760,7 @@ function renderJsonTreeNode(val: unknown, label?: string, depth = 0): string {
 		const entries = Object.entries(val as Record<string, unknown>);
 		const body = entries
 			.slice(0, 120)
-			.map(([k, v]) => renderJsonTreeNode(v, k, depth + 1))
+			.map(([k, v]) => renderJsonTreeNode(v, k, depth + 1, maxTreeItems, 0))
 			.join('');
 		const tail =
 			entries.length > 120
@@ -1687,13 +1775,21 @@ function renderJsonTreeNode(val: unknown, label?: string, depth = 0): string {
 	return `<div class="j-leaf">${keyPart}${renderJsonScalar(val)}</div>`;
 }
 
-function renderJsonArrayTable(items: Record<string, unknown>[]): string {
-	const shown = items.slice(0, 100);
+function renderJsonArrayTable(
+	items: Record<string, unknown>[],
+	options?: PreviewRenderOptions
+): string {
+	const maxRows = Math.max(1, options?.maxRows ?? DEFAULT_PREVIEW_MAX_ROWS);
+	const start = Math.min(Math.max(0, options?.rowOffset ?? 0), items.length);
+	const end = Math.min(items.length, start + maxRows);
+	const shown = items.slice(start, end);
+
 	const colSet = new Set<string>();
+	for (const row of items.slice(0, 20)) {
+		for (const k of Object.keys(row)) colSet.add(k);
+	}
 	for (const row of shown) {
-		for (const k of Object.keys(row)) {
-			colSet.add(k);
-		}
+		for (const k of Object.keys(row)) colSet.add(k);
 	}
 	const cols = Array.from(colSet).slice(0, 64);
 	if (cols.length === 0) return '';
@@ -1702,7 +1798,7 @@ function renderJsonArrayTable(items: Record<string, unknown>[]): string {
 	const tbody = `<tbody>${shown
 		.map(
 			(row, idx) =>
-				`<tr><td class="row-idx">${idx + 1}</td>${cols
+				`<tr><td class="row-idx">${start + idx + 1}</td>${cols
 					.map((c) => {
 						const cell = row[c];
 						if (cell === undefined) return '<td class="muted">—</td>';
@@ -1714,11 +1810,17 @@ function renderJsonArrayTable(items: Record<string, unknown>[]): string {
 					.join('')}</tr>`
 		)
 		.join('')}</tbody>`;
-	const colNote =
-		colSet.size > cols.length
-			? `<div class="truncate-note">Showing first ${cols.length} of ${colSet.size} columns in table — expand the JSON tree below for all fields</div>`
-			: '';
-	return `<div class="table-wrap">${`<table>${thead}${tbody}</table>`}</div>${colNote}`;
+
+	const notes: string[] = [];
+	if (start > 0 || end < items.length) {
+		notes.push(`Showing rows ${start + 1}–${end} of ${items.length} loaded record(s)`);
+	}
+	if (colSet.size > cols.length) {
+		notes.push(`Showing first ${cols.length} of ${colSet.size} columns in table — expand the JSON tree below for all fields`);
+	}
+	const noteHtml =
+		notes.length > 0 ? `<div class="truncate-note">${escapeHtml(notes.join(' · '))}</div>` : '';
+	return `<div class="table-wrap">${`<table>${thead}${tbody}</table>`}</div>${noteHtml}`;
 }
 
 function extractCompleteJsonArrayPrefix(raw: string): unknown[] | null {
@@ -1780,7 +1882,11 @@ function extractCompleteJsonArrayPrefix(raw: string): unknown[] | null {
 	}
 }
 
-function renderJsonPayloadHtml(parsed: unknown, recoveredFromTruncated = false): string {
+function renderJsonPayloadHtml(
+	parsed: unknown,
+	recoveredFromTruncated = false,
+	options?: PreviewRenderOptions
+): string {
 	const summaryText = Array.isArray(parsed)
 		? `ARRAY · ${parsed.length}${recoveredFromTruncated ? '+' : ''} record(s)`
 		: typeof parsed === 'object' && parsed !== null
@@ -1793,15 +1899,17 @@ function renderJsonPayloadHtml(parsed: unknown, recoveredFromTruncated = false):
 		parsed.every((item) => item && typeof item === 'object' && !Array.isArray(item));
 
 	const tableBlock = isObjArray
-		? renderJsonArrayTable(parsed as Record<string, unknown>[])
+		? renderJsonArrayTable(parsed as Record<string, unknown>[], options)
 		: '';
-	const treeHtml = renderJsonTreeNode(parsed);
+	const maxTreeItems = Math.max(1, options?.maxTreeItems ?? DEFAULT_PREVIEW_TREE_ITEMS);
+	const rootOffset = Math.max(0, options?.rowOffset ?? 0);
+	const treeHtml = renderJsonTreeNode(parsed, undefined, 0, maxTreeItems, rootOffset);
 
 	const pillLabel = recoveredFromTruncated ? 'TRUNCATED PREVIEW' : 'VALID JSON';
 	const pillClass = recoveredFromTruncated ? 'csv-pill' : 'json-pill';
 	const header = `<div class="preview-header"><span class="preview-pill ${pillClass}">${pillLabel}</span><span class="meta-text">${summaryText}</span></div>`;
 	const truncatedNote = recoveredFromTruncated
-		? `<div class="truncate-note">Showing first ${Array.isArray(parsed) ? parsed.length : 1} complete record(s) from the 512 KB preview — click Download for the complete JSON file.</div>`
+		? `<div class="truncate-note">Loaded ${Array.isArray(parsed) ? parsed.length : 1} complete record(s) from the 512 KB initial slice — load full preview or Download for the complete JSON file.</div>`
 		: '';
 
 	if (tableBlock) {
@@ -1810,28 +1918,27 @@ function renderJsonPayloadHtml(parsed: unknown, recoveredFromTruncated = false):
 	return `${header}<div class="tree-box">${treeHtml}</div>${truncatedNote}`;
 }
 
-function renderJsonPreviewHtml(raw: string, isTruncated = false): string {
-	try {
-		const parsed = JSON.parse(stripUtf8Bom(raw)) as unknown;
-		return renderJsonPayloadHtml(parsed, isTruncated);
-	} catch (err) {
-		if (isTruncated) {
-			const recovered = extractCompleteJsonArrayPrefix(raw);
-			if (recovered && recovered.length > 0) {
-				return renderJsonPayloadHtml(recovered, true);
-			}
-			return `<div class="preview-header"><span class="preview-pill csv-pill">TRUNCATED PREVIEW</span><span class="meta-text">Preview truncated at 512 KB — switch to Raw or click Download for complete JSON.</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
-		}
-		const reason = err instanceof Error ? err.message : 'Syntax error';
-		return `<div class="preview-header"><span class="preview-pill err-pill">INVALID JSON</span><span class="meta-text err-text">${escapeHtml(reason)}</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
+function renderJsonPreviewHtml(
+	raw: string,
+	isTruncated = false,
+	options?: PreviewRenderOptions
+): string {
+	const parsedRes = parseJsonPreviewData(raw, isTruncated);
+	if (parsedRes.ok) {
+		return renderJsonPayloadHtml(parsedRes.parsed, parsedRes.recoveredFromTruncated, options);
 	}
+	if (parsedRes.recoveredTruncated) {
+		return `<div class="preview-header"><span class="preview-pill csv-pill">TRUNCATED PREVIEW</span><span class="meta-text">${escapeHtml(parsedRes.error)}</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
+	}
+	return `<div class="preview-header"><span class="preview-pill err-pill">INVALID JSON</span><span class="meta-text err-text">${escapeHtml(parsedRes.error)}</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
 }
 
 export function buildPreviewSrcDoc(
 	content: string,
 	darkCanvas: boolean,
 	forcedFormat: FormatSelector = 'auto',
-	isTruncated = false
+	isTruncated = false,
+	options?: PreviewRenderOptions
 ): string {
 	const format = detectContentFormat(content, forcedFormat);
 	const analysis = analyzeCsvJsonContent(content, forcedFormat);
@@ -2053,10 +2160,10 @@ export function buildPreviewSrcDoc(
 	}
 
 	if (format.kind === 'csv') {
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderCsvPreviewHtml(content, isTruncated)}</body></html>`;
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderCsvPreviewHtml(content, isTruncated, options)}</body></html>`;
 	}
 
-	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderJsonPreviewHtml(content, isTruncated)}</body></html>`;
+	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderJsonPreviewHtml(content, isTruncated, options)}</body></html>`;
 }
 
 export function formatTimestamp(date = new Date()): string {
