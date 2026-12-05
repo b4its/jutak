@@ -26,7 +26,7 @@
 
 			<h1 class="hub-title display-font">High-Speed CSV &amp; JSON Workspace</h1>
 			<p class="hub-desc">
-				Open the <code>Data Console</code> to author, inspect, and stream <strong>.csv</strong> &amp; <strong>.json</strong> datasets directly into organized <code>media/csv/</code> and <code>media/json/</code> folders.
+				Open the <code>Data Console</code> to author, inspect, and stream <strong>.csv</strong> &amp; <strong>.json</strong> datasets directly into organized <code>media/&lt;ip&gt;/sesi1, sesi2/</code> folders with automatic unified merging.
 			</p>
 
 			<div class="hub-features">
@@ -47,8 +47,8 @@
 				<div class="feature-chip chip-csv">
 					<CyberIcon name="layers" size={18} />
 					<div>
-						<div class="feat-title">Merge Uploaded Datasets</div>
-						<div class="feat-sub">After uploading to <code>media/</code>, unify all CSV or JSON files into one clean, downloadable dataset.</div>
+						<div class="feat-title">Auto-Merge Mixed Datasets</div>
+						<div class="feat-sub">Automatically merges all uploaded CSV &amp; JSON files into 1 unified CSV or JSON file under <code>sesiN/merged/</code>.</div>
 					</div>
 				</div>
 				<div class="feature-chip">

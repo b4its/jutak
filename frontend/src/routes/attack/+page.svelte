@@ -27,13 +27,16 @@
 		type AttackSessionMode,
 		type AttachedFileItem,
 		type DroppedFileEntry,
+		type FormatKind,
 		type FormatSelector,
 		type MediaEntryInfo,
 		type MergeMode,
 		type MergeRequest,
 		type MergeResponse,
+		type MergeScope,
 		type ParallelUploadProgress,
 		type RustHealthStatus,
+		type SessionInventoryInfo,
 		type SessionSubmissionReceipt
 	} from '#lib/utils/attackHelpers.ts';
 
@@ -57,7 +60,14 @@
 
 	// Tri-session workspace state: 'editor' | 'uploader' | 'merge'
 	let activeSession: AttackSessionMode = $state('editor');
-	let targetLabel = $state('session-alpha-01');
+
+	// Client IP + Incremental Session + Auto-Merge configuration
+	let clientIp = $state('127.0.0.1');
+	let nextSession = $state('sesi1');
+	let mediaSessions: SessionInventoryInfo[] = $state([]);
+	let desiredMergeFormat: FormatKind = $state('json');
+	let autoMergeEnabled = $state(true);
+	let autoMergeScope: Exclude<MergeScope, 'all'> = $state('ip');
 
 	// Session A: Text Editor state
 	let editorContent = $state(EDITOR_PRESETS[0].content);
@@ -167,7 +177,10 @@
 	async function refreshMediaInventory(silent = true) {
 		isLoadingMedia = true;
 		try {
-			const res = await fetchMediaList({ limit: 500 });
+			const res = await fetchMediaList({ ip: 'mine', limit: 500 });
+			if (res.client_ip) clientIp = res.client_ip;
+			if (res.next_session) nextSession = res.next_session;
+			mediaSessions = res.sessions ?? [];
 			mediaEntries = res.entries;
 			mediaCsvCount = res.csv_count ?? 0;
 			mediaJsonCount = res.json_count ?? 0;
@@ -526,6 +539,20 @@
 		return typeDirs.length > 4 ? `${shown.join(', ')} (+${typeDirs.length - 4} more)` : shown.join(', ');
 	}
 
+	async function runAutoMergeAfterUpload(targetIp: string, sessionName: string) {
+		const mode: MergeMode = desiredMergeFormat === 'csv' ? 'all_to_csv' : 'all_to_json';
+		await handleRunMerge({
+			mode,
+			scope: autoMergeScope,
+			session: sessionName,
+			client_ip: targetIp,
+			include_source: false,
+			deduplicate: false,
+			skip_invalid: true,
+			pretty_json: true
+		});
+	}
+
 	async function handleSubmitTextEditor() {
 		if (!editorContent.trim() || isSubmittingEditor) return;
 		if (!editorDataAnalysis.valid) {
@@ -539,7 +566,6 @@
 		}
 		if (!(await ensureRustReady('editor'))) return;
 
-		const target = targetLabel.trim() || 'session-alpha-01';
 		isSubmittingEditor = true;
 		editorErrorMsg = null;
 
@@ -547,14 +573,16 @@
 			const fallbackDigest = await computeSha256(editorContent);
 			const { filename, format, response } = await uploadTextEditorPayload(
 				editorContent,
-				target,
 				editorFormatSelector
 			);
 			const savedMeta = response.files?.[0];
-			const savedRel = savedMeta?.relative_path || `${format.ext}/${filename}`;
+			const savedIp = response.client_ip || savedMeta?.client_ip || clientIp;
+			const savedSession = response.session || savedMeta?.session || nextSession;
+			const savedRel = savedMeta?.relative_path || `${savedIp}/${savedSession}/${format.ext}/${filename}`;
 			const digest = savedMeta?.sha256 || fallbackDigest;
 			const summary = `${format.label} · ${formatBytes(savedMeta?.bytes ?? editorByteSize)} · ${editorDataAnalysis.recordCount} rec -> media/${savedRel}`;
 
+			clientIp = savedIp;
 			sessionOriginalNames = {
 				...sessionOriginalNames,
 				[savedRel]: editorLoadedFilename || filename
@@ -564,7 +592,7 @@
 			editorReceipt = {
 				id: `ed-${Date.now()}`,
 				session: 'editor',
-				target,
+				target: `${savedIp}/${savedSession}`,
 				summary,
 				digest,
 				submittedAt: formatTimestamp()
@@ -572,16 +600,20 @@
 
 			appendLog(
 				'SUBMIT',
-				`[TEXT EDITOR UPLOADED] ${filename} -> media/${savedRel} · SHA256:${digest.slice(0, 12)}`
+				`[TEXT EDITOR SUBMITTED] ${savedIp}/${savedSession}: ${filename} -> media/${savedRel}`
 			);
 			notify(
 				'success',
-				'TEXT EDITOR SUBMITTED',
+				`SAVED TO ${savedSession.toUpperCase()}`,
 				`Saved ${filename} -> media/${savedRel} (${format.label}).`,
-				5200
+				5000
 			);
 			await refreshRustHealth(false);
 			await refreshMediaInventory(true);
+
+			if (autoMergeEnabled) {
+				await runAutoMergeAfterUpload(savedIp, savedSession);
+			}
 		} catch (err) {
 			editorReceipt = null;
 			const msg = err instanceof Error ? err.message : 'Unable to upload editor buffer to Rust';
@@ -597,12 +629,14 @@
 		if (attachedFiles.length === 0 || isUploadingToRust) return;
 		if (!(await ensureRustReady('uploader'))) return;
 
-		const target = targetLabel.trim() || 'session-alpha-01';
 		const controller = new AbortController();
 		uploadAbortController = controller;
 		isUploadingToRust = true;
 		uploadErrorMsg = null;
 		uploadProgress = {
+			clientIp,
+			session: nextSession,
+			sessionNumber: 0,
 			uploadedFiles: 0,
 			failedFiles: 0,
 			uploadedBytes: 0,
@@ -620,11 +654,11 @@
 
 		appendLog(
 			'SUBMIT',
-			`Streaming ${attachedFiles.length} file(s) (${formatBytes(uploaderStats.totalBytes)}) to Rust engine -> media/<type>/`
+			`Streaming ${attachedFiles.length} file(s) (${formatBytes(uploaderStats.totalBytes)}) -> media/${clientIp}/${nextSession}/`
 		);
 
 		try {
-			const result = await uploadFilesInParallel(attachedFiles, target, {
+			const result = await uploadFilesInParallel(attachedFiles, undefined, {
 				concurrency: 6,
 				signal: controller.signal,
 				onProgress: (prog) => {
@@ -633,6 +667,8 @@
 			});
 
 			uploadProgress = result;
+			if (result.clientIp) clientIp = result.clientIp;
+			const activeUploadSession = result.session || nextSession;
 
 			if (result.uploadedFiles === 0 && result.failedFiles > 0) {
 				const reason = result.errors[0] ?? 'Rust backend server is unreachable';
@@ -648,7 +684,7 @@
 			} else {
 				const manifestSeed = `${result.uploadedFiles}:${result.uploadedBytes}:${result.typeDirs.join(',')}:${result.savedPaths.join(',')}`;
 				const digest = await computeSha256(manifestSeed);
-				const destFolders = formatMediaTypeFolders(result.typeDirs);
+				const destLabel = `media/${clientIp}/${activeUploadSession}/`;
 				const sampleNames =
 					result.savedPaths.length > 0
 						? ` · ${result.savedPaths
@@ -656,12 +692,12 @@
 								.map((p) => `media/${p}`)
 								.join(', ')}${result.uploadedFiles > 2 ? ` (+${result.uploadedFiles - 2} hashed)` : ''}`
 						: '';
-				const summary = `${result.uploadedFiles}/${result.totalFiles} saved (${formatBytes(result.uploadedBytes)}) · ${result.throughputMbS} MB/s -> ${destFolders}${sampleNames}`;
+				const summary = `${result.uploadedFiles}/${result.totalFiles} saved (${formatBytes(result.uploadedBytes)}) · ${result.throughputMbS} MB/s -> ${destLabel}${sampleNames}`;
 
 				uploaderReceipt = {
 					id: `up-${Date.now()}`,
 					session: 'uploader',
-					target,
+					target: `${clientIp}/${activeUploadSession}`,
 					summary,
 					digest,
 					submittedAt: formatTimestamp()
@@ -693,26 +729,30 @@
 				if (result.failedFiles > 0) {
 					const reason = result.errors[0] ?? 'check server log';
 					uploadErrorMsg = `${result.failedFiles} file(s) failed: ${reason}`;
-					appendLog('WARN', `Rust upload partial: ${result.uploadedFiles}/${result.totalFiles} saved, ${result.failedFiles} failed`);
+					appendLog('WARN', `Rust upload partial: ${result.uploadedFiles}/${result.totalFiles} saved into ${destLabel}, ${result.failedFiles} failed`);
 					notify(
 						'warning',
-						'UPLOAD PARTIAL',
-						`Saved ${result.uploadedFiles}/${result.totalFiles} hashed file(s) -> ${destFolders}, ${result.failedFiles} failed.`,
+						`UPLOAD PARTIAL (${activeUploadSession.toUpperCase()})`,
+						`Saved ${result.uploadedFiles}/${result.totalFiles} file(s) -> ${destLabel}, ${result.failedFiles} failed.`,
 						5500
 					);
 				} else {
 					appendLog('SUBMIT', `[RUST MEDIA UPLOADED] ${summary}`);
 					notify(
 						'success',
-						'UPLOAD TO MEDIA COMPLETE',
-						`Saved ${result.uploadedFiles} file(s) with hashed names (${formatBytes(result.uploadedBytes)}) -> ${destFolders}${sampleNames} at ${result.throughputMbS} MB/s.`,
-						5200
+						`UPLOADED TO ${activeUploadSession.toUpperCase()}`,
+						`Saved ${result.uploadedFiles} file(s) -> ${destLabel} (${result.throughputMbS} MB/s).`,
+						4500
 					);
 				}
-			}
 
-			await refreshRustHealth(false);
-			await refreshMediaInventory(true);
+				await refreshRustHealth(false);
+				await refreshMediaInventory(true);
+
+				if (autoMergeEnabled && result.uploadedFiles > 0) {
+					await runAutoMergeAfterUpload(clientIp, activeUploadSession);
+				}
+			}
 		} catch (err) {
 			uploaderReceipt = null;
 			if (err instanceof DOMException && err.name === 'AbortError') {
@@ -793,6 +833,8 @@
 		await handleRunMerge({
 			mode,
 			paths: targetPaths,
+			scope: scope === 'all' ? 'ip' : undefined,
+			client_ip: clientIp,
 			include_source: false,
 			deduplicate: false,
 			skip_invalid: true,
@@ -848,7 +890,7 @@
 				</div>
 			</div>
 			<p class="page-subtitle">
-				Create or upload datasets stored into <code>media/csv/</code> &amp; <code>media/json/</code>.
+				Files save under <code>media/{clientIp}/{nextSession}/</code> and auto-merge into unified <strong>CSV</strong> or <strong>JSON</strong>.
 			</p>
 		</div>
 
@@ -896,15 +938,35 @@
 			</button>
 		</div>
 
-		<div class="session-field">
-			<label for="session-tag" class="field-label">Session Tag</label>
-			<input
-				id="session-tag"
-				type="text"
-				class="cyber-input tag-input mono"
-				bind:value={targetLabel}
-				placeholder="e.g. session-alpha-01"
-			/>
+		<div class="session-identity-cluster">
+			<div class="ip-session-badge mono" title={`Storage root: media/${clientIp}/${nextSession}/`}>
+				<span class="id-label">IP</span>
+				<span class="id-val">{clientIp}</span>
+				<span class="id-sep">·</span>
+				<span class="id-sesi">{nextSession}</span>
+			</div>
+
+			<div class="merge-format-switch" role="group" aria-label="Desired unified merge output format">
+				<span class="mf-label">Merge Output:</span>
+				<button
+					type="button"
+					class="mf-btn"
+					class:mf-active-json={desiredMergeFormat === 'json'}
+					onclick={() => (desiredMergeFormat = 'json')}
+					title="Unify all uploaded CSV & JSON files into 1 .json file"
+				>
+					JSON
+				</button>
+				<button
+					type="button"
+					class="mf-btn"
+					class:mf-active-csv={desiredMergeFormat === 'csv'}
+					onclick={() => (desiredMergeFormat = 'csv')}
+					title="Unify all uploaded CSV & JSON files into 1 .csv file"
+				>
+					CSV
+				</button>
+			</div>
 		</div>
 	</section>
 
@@ -917,21 +979,25 @@
 		<span class="wf-arrow" aria-hidden="true">-&gt;</span>
 		<span class="wf-step" class:wf-active={isUploadingToRust || isSubmittingEditor} class:wf-done={uploadedSourceTotal > 0}>
 			<span class="wf-num">2</span>
-			<span>Upload to media/ ({uploadedSourceTotal} saved)</span>
+			<span>Upload -&gt; media/{clientIp}/{nextSession}/ ({uploadedSourceTotal})</span>
 		</span>
 		<span class="wf-arrow" aria-hidden="true">-&gt;</span>
 		<button
 			type="button"
 			class="wf-step wf-step-btn"
-			class:wf-active={activeSession === 'merge'}
+			class:wf-active={activeSession === 'merge' || isMerging}
 			class:wf-done={mediaMergedCount > 0}
 			onclick={() => setSession('merge')}
 			title={uploadedSourceTotal > 0
-				? 'Open Merge & Vault to combine uploaded files into one'
-				: 'Upload files first to unlock merging'}
+				? 'Open Merge & Vault to inspect or export unified file'
+				: 'Upload files first to auto-merge into 1 CSV/JSON'}
 		>
 			<span class="wf-num">3</span>
-			<span>Merge into 1 Unified File ({mediaMergedCount})</span>
+			<span>
+				{autoMergeEnabled
+					? `Auto-Merge -> 1 ${desiredMergeFormat.toUpperCase()} (${mediaMergedCount})`
+					: `Merge into 1 ${desiredMergeFormat.toUpperCase()} (${mediaMergedCount})`}
+			</span>
 		</button>
 	</div>
 
@@ -970,6 +1036,10 @@
 			{:else}
 				<UploadedMergePanel
 					{mediaEntries}
+					{clientIp}
+					{nextSession}
+					sessions={mediaSessions}
+					desiredFormat={desiredMergeFormat}
 					csvCount={mediaCsvCount}
 					jsonCount={mediaJsonCount}
 					mergedCount={mediaMergedCount}
@@ -1061,10 +1131,40 @@
 							<div class="digest-head">
 								<span class="digest-label">Destination Path</span>
 								<span class="digest-dest mono">
-									media/{editorFormatInfo.ext}/&lt;sha256(ts:{editorFormatInfo.ext})&gt;.{editorFormatInfo.ext}
+									media/{clientIp}/{nextSession}/{editorFormatInfo.ext}/&lt;sha256(ts:{editorFormatInfo.ext})&gt;.{editorFormatInfo.ext}
 								</span>
 							</div>
 							<div class="digest-hash mono" title={editorSha256}>SHA-256: {editorSha256}</div>
+						</div>
+
+						<div class="auto-merge-box">
+							<label class="auto-merge-check">
+								<input type="checkbox" class="cyber-checkbox" bind:checked={autoMergeEnabled} />
+								<span>Auto-merge all uploaded files on submit</span>
+							</label>
+							{#if autoMergeEnabled}
+								<div class="auto-merge-row">
+									<span class="am-label">Target:</span>
+									<div class="am-pills">
+										<button
+											type="button"
+											class="am-pill"
+											class:active={desiredMergeFormat === 'json'}
+											onclick={() => (desiredMergeFormat = 'json')}
+										>
+											1 .JSON
+										</button>
+										<button
+											type="button"
+											class="am-pill"
+											class:active={desiredMergeFormat === 'csv'}
+											onclick={() => (desiredMergeFormat = 'csv')}
+										>
+											1 .CSV
+										</button>
+									</div>
+								</div>
+							{/if}
 						</div>
 
 						{#if editorDataAnalysis.fields.length > 0}
@@ -1083,14 +1183,18 @@
 								id="submit-text-editor"
 								type="button"
 								class="cyber-btn cyber-btn-primary submit-btn"
-								disabled={!editorContent.trim() || isSubmittingEditor}
+								disabled={!editorContent.trim() || isSubmittingEditor || isMerging}
 								onclick={handleSubmitTextEditor}
 							>
 								<CyberIcon name="send" size={15} />
 								<span>
 									{isSubmittingEditor
-										? 'Saving to media/...'
-										: `Save ${editorFormatInfo.ext.toUpperCase()} -> media/${editorFormatInfo.ext}/`}
+										? `Saving to ${nextSession}/...`
+										: isMerging
+											? `Auto-merging -> .${desiredMergeFormat.toUpperCase()}...`
+											: autoMergeEnabled
+												? `Submit -> ${nextSession}/ & Merge .${desiredMergeFormat.toUpperCase()}`
+												: `Submit ${editorFormatInfo.ext.toUpperCase()} -> ${nextSession}/`}
 								</span>
 							</button>
 							<button
@@ -1114,12 +1218,36 @@
 							<div class="receipt-card" role="status">
 								<div class="receipt-title">
 									<CyberIcon name="check" size={14} />
-									<span>Saved to Media</span>
+									<span>Saved ({editorReceipt.target})</span>
 									<span class="receipt-time mono">{editorReceipt.submittedAt}</span>
 								</div>
 								<div class="receipt-line mono">{editorReceipt.summary}</div>
 								<div class="receipt-hash mono">SHA-256: {editorReceipt.digest.slice(0, 24)}...</div>
-								{#if uploadedSourceTotal > 0}
+								{#if lastMergeResult}
+									<div class="auto-merged-inline">
+										<div class="ami-title">
+											<CyberIcon name="layers" size={13} />
+											<span>Auto-Merged -> {lastMergeResult.record_count} rec (.{lastMergeResult.output_format.toUpperCase()})</span>
+										</div>
+										<div class="ami-actions">
+											<a
+												href={getMediaDownloadUrl(lastMergeResult.stored_file.relative_path)}
+												download={lastMergeResult.stored_file.original_name}
+												class="cyber-btn cyber-btn-primary btn-compact"
+											>
+												<CyberIcon name="download" size={13} />
+												<span>Download .{lastMergeResult.output_format.toUpperCase()}</span>
+											</a>
+											<button
+												type="button"
+												class="cyber-btn btn-compact"
+												onclick={() => setSession('merge')}
+											>
+												<span>Inspect Merge</span>
+											</button>
+										</div>
+									</div>
+								{:else if uploadedSourceTotal > 0}
 									<button
 										type="button"
 										class="cyber-btn btn-compact merge-jump-btn"
@@ -1216,8 +1344,8 @@
 
 							<div class="digest-box">
 								<div class="digest-head">
-									<span class="digest-label">Target Directories</span>
-									<span class="digest-dest mono">media/csv/&lt;sha256(ts:csv)&gt;.csv · media/json/&lt;sha256(ts:json)&gt;.json</span>
+									<span class="digest-label">Target Directory</span>
+									<span class="digest-dest mono">media/{clientIp}/{nextSession}/&#123;csv,json&#125;/</span>
 								</div>
 								<div class="digest-hash mono" title={uploaderManifestSha256}>
 									Manifest: {uploaderManifestSha256}
@@ -1236,21 +1364,76 @@
 							{/if}
 						{/if}
 
+						<div class="auto-merge-box">
+							<label class="auto-merge-check">
+								<input type="checkbox" class="cyber-checkbox" bind:checked={autoMergeEnabled} />
+								<span>Auto-merge all uploaded files right after upload</span>
+							</label>
+							{#if autoMergeEnabled}
+								<div class="auto-merge-row">
+									<span class="am-label">Format:</span>
+									<div class="am-pills">
+										<button
+											type="button"
+											class="am-pill"
+											class:active={desiredMergeFormat === 'json'}
+											onclick={() => (desiredMergeFormat = 'json')}
+										>
+											Unified .JSON
+										</button>
+										<button
+											type="button"
+											class="am-pill"
+											class:active={desiredMergeFormat === 'csv'}
+											onclick={() => (desiredMergeFormat = 'csv')}
+										>
+											Unified .CSV
+										</button>
+									</div>
+								</div>
+								<div class="auto-merge-row">
+									<span class="am-label">Scope:</span>
+									<div class="am-pills">
+										<button
+											type="button"
+											class="am-pill"
+											class:active={autoMergeScope === 'ip'}
+											onclick={() => (autoMergeScope = 'ip')}
+										>
+											All ({clientIp})
+										</button>
+										<button
+											type="button"
+											class="am-pill"
+											class:active={autoMergeScope === 'session'}
+											onclick={() => (autoMergeScope = 'session')}
+										>
+											Only {nextSession}
+										</button>
+									</div>
+								</div>
+							{/if}
+						</div>
+
 						<div class="submit-box">
 							<button
 								id="submit-file-uploader"
 								type="button"
 								class="cyber-btn cyber-btn-primary submit-btn"
-								disabled={attachedFiles.length === 0 || isUploadingToRust}
+								disabled={attachedFiles.length === 0 || isUploadingToRust || isMerging}
 								onclick={handleSubmitFileUploader}
 							>
 								<CyberIcon name="upload" size={15} />
 								<span>
 									{isUploadingToRust
-										? `Uploading ${uploadProgress?.uploadedFiles ?? 0}/${attachedFiles.length}...`
-										: attachedFiles.length > 0
-											? `Upload ${attachedFiles.length} File(s) to media/`
-											: 'Upload Files to media/'}
+										? `Uploading ${uploadProgress?.uploadedFiles ?? 0}/${attachedFiles.length} -> ${nextSession}/...`
+										: isMerging
+											? `Auto-merging into 1 .${desiredMergeFormat.toUpperCase()}...`
+											: attachedFiles.length > 0
+												? autoMergeEnabled
+													? `Upload ${attachedFiles.length} -> ${nextSession}/ & Merge .${desiredMergeFormat.toUpperCase()}`
+													: `Upload ${attachedFiles.length} File(s) -> ${nextSession}/`
+												: `Upload Files -> ${nextSession}/`}
 								</span>
 							</button>
 							{#if isUploadingToRust}
@@ -1315,7 +1498,7 @@
 							<div class="receipt-card" role="status">
 								<div class="receipt-title">
 									<CyberIcon name="check" size={14} />
-									<span>Upload Complete</span>
+									<span>Upload Complete ({uploaderReceipt.target})</span>
 									<span class="receipt-time mono">{uploaderReceipt.submittedAt}</span>
 								</div>
 								<div class="receipt-line mono">{uploaderReceipt.summary}</div>
@@ -1323,70 +1506,79 @@
 							</div>
 						{/if}
 
-						{#if uploadedSourceTotal > 0}
+						{#if lastMergeResult}
+							<div class="post-upload-merge-card">
+								<div class="pum-head">
+									<CyberIcon name="layers" size={14} />
+									<span>Unified Output Ready</span>
+									<span
+										class="cyber-badge"
+										class:cyber-badge-csv={lastMergeResult.output_format === 'csv'}
+										class:cyber-badge-json={lastMergeResult.output_format === 'json'}
+									>
+										1 .{lastMergeResult.output_format.toUpperCase()} · {lastMergeResult.record_count} rec
+									</span>
+								</div>
+								<p class="pum-desc mono">
+									Merged {lastMergeResult.merged_file_count} uploaded file(s) -&gt; media/{lastMergeResult.stored_file.relative_path} ({formatBytes(lastMergeResult.stored_file.bytes)})
+								</p>
+								<div class="pum-actions">
+									<a
+										href={getMediaDownloadUrl(lastMergeResult.stored_file.relative_path)}
+										download={lastMergeResult.stored_file.original_name}
+										class="cyber-btn cyber-btn-primary btn-compact"
+									>
+										<CyberIcon name="download" size={13} />
+										<span>Download Unified .{lastMergeResult.output_format.toUpperCase()}</span>
+									</a>
+									<button
+										type="button"
+										class="cyber-btn btn-compact"
+										onclick={() => setSession('merge')}
+									>
+										<CyberIcon name="eye" size={13} />
+										<span>Preview Unified Result &amp; Sessions</span>
+									</button>
+								</div>
+							</div>
+						{:else if uploadedSourceTotal > 0}
 							<div class="post-upload-merge-card">
 								<div class="pum-head">
 									<CyberIcon name="layers" size={14} />
 									<span>Ready to Merge Uploaded Data</span>
-									<span class="cyber-badge cyber-badge-csv">{uploadedSourceTotal} in media/</span>
+									<span class="cyber-badge cyber-badge-csv">{uploadedSourceTotal} in media/{clientIp}/</span>
 								</div>
 								<p class="pum-desc">
-									Combine uploaded CSV or JSON files into 1 unified file right now or open Merge &amp; Vault for custom options.
+									Combine all uploaded CSV + JSON files into 1 unified CSV or JSON file.
 								</p>
 								<div class="pum-actions">
-									{#if latestCsvCount > 0}
-										<button
-											type="button"
-											class="cyber-btn cyber-btn-primary btn-compact"
-											disabled={isMerging}
-											onclick={() => handleQuickPostUploadMerge('latest', 'csv')}
-										>
-											<CyberIcon name="layers" size={13} />
-											<span>Merge Latest CSV ({latestCsvCount}) -> 1 .CSV</span>
-										</button>
-									{:else if mediaCsvCount > 0}
-										<button
-											type="button"
-											class="cyber-btn btn-compact"
-											disabled={isMerging}
-											onclick={() => handleQuickPostUploadMerge('all', 'csv')}
-										>
-											<CyberIcon name="layers" size={13} />
-											<span>Merge All CSV ({mediaCsvCount}) -> 1 .CSV</span>
-										</button>
-									{/if}
+									<button
+										type="button"
+										class="cyber-btn cyber-btn-primary btn-compact"
+										disabled={isMerging}
+										onclick={() => handleQuickPostUploadMerge('all', 'all_to_json')}
+									>
+										<CyberIcon name="layers" size={13} />
+										<span>Unify All ({uploadedSourceTotal}) -&gt; 1 .JSON</span>
+									</button>
+									<button
+										type="button"
+										class="cyber-btn btn-compact"
+										disabled={isMerging}
+										onclick={() => handleQuickPostUploadMerge('all', 'all_to_csv')}
+									>
+										<CyberIcon name="layers" size={13} />
+										<span>Unify All ({uploadedSourceTotal}) -&gt; 1 .CSV</span>
+									</button>
 
-									{#if latestJsonCount > 0}
+									{#if latestCsvCount > 0 || latestJsonCount > 0}
 										<button
 											type="button"
-											class="cyber-btn cyber-btn-primary btn-compact"
+											class="cyber-btn cyber-btn-ghost btn-compact"
 											disabled={isMerging}
-											onclick={() => handleQuickPostUploadMerge('latest', 'json')}
+											onclick={() => handleQuickPostUploadMerge('latest', desiredMergeFormat === 'csv' ? 'all_to_csv' : 'all_to_json')}
 										>
-											<CyberIcon name="layers" size={13} />
-											<span>Merge Latest JSON ({latestJsonCount}) -> 1 .JSON</span>
-										</button>
-									{:else if mediaJsonCount > 0}
-										<button
-											type="button"
-											class="cyber-btn btn-compact"
-											disabled={isMerging}
-											onclick={() => handleQuickPostUploadMerge('all', 'json')}
-										>
-											<CyberIcon name="layers" size={13} />
-											<span>Merge All JSON ({mediaJsonCount}) -> 1 .JSON</span>
-										</button>
-									{/if}
-
-									{#if mediaCsvCount > 0 && mediaJsonCount > 0}
-										<button
-											type="button"
-											class="cyber-btn btn-compact"
-											disabled={isMerging}
-											onclick={() => handleQuickPostUploadMerge('all', 'all_to_json')}
-										>
-											<CyberIcon name="layers" size={13} />
-											<span>Unify All CSV + JSON -> 1 .JSON</span>
+											<span>Merge Latest Batch ({latestCsvCount + latestJsonCount}) -&gt; .{desiredMergeFormat.toUpperCase()}</span>
 										</button>
 									{/if}
 
@@ -1435,11 +1627,11 @@
 
 						<div class="digest-box">
 							<div class="digest-head">
-								<span class="digest-label">Merged Output Folder</span>
-								<span class="digest-dest mono">media/merged/&lt;sha256(ts:ext)&gt;.csv|json</span>
+								<span class="digest-label">IP &amp; Incremental Sessions</span>
+								<span class="digest-dest mono">media/{clientIp}/sesi1..{nextSession}/merged/</span>
 							</div>
 							<div class="digest-hash mono">
-								Rule: Only uploaded source files in media/csv/ &amp; media/json/ are eligible for merging.
+								Active sessions: {mediaSessions.length} · Mixed CSV + JSON files unify into 1 CSV or 1 JSON.
 							</div>
 						</div>
 
@@ -1724,23 +1916,171 @@
 		opacity: 0.65;
 	}
 
-	.session-field {
+	.session-identity-cluster {
 		display: flex;
-		flex-direction: column;
-		gap: 0.2rem;
-		min-width: 200px;
-		flex: 0 1 235px;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.45rem;
 	}
 
-	.field-label {
+	.ip-session-badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.32rem;
+		padding: 0.34rem 0.65rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-mid);
+		background: var(--bg-subpanel);
+		font-size: 0.72rem;
+	}
+
+	.id-label {
+		color: var(--text-muted);
+		font-weight: 700;
+	}
+
+	.id-val {
+		color: var(--cyber-sky);
+		font-weight: 700;
+	}
+
+	.id-sep {
+		color: var(--text-muted);
+	}
+
+	.id-sesi {
+		color: var(--csv-accent);
+		font-weight: 700;
+	}
+
+	.merge-format-switch {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
+		padding: 0.24rem 0.35rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+	}
+
+	.mf-label {
+		font-size: 0.69rem;
+		font-weight: 600;
+		color: var(--text-muted);
+		padding: 0 0.25rem;
+	}
+
+	.mf-btn {
+		padding: 0.22rem 0.56rem;
+		border-radius: 5px;
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--text-secondary);
+		font-family: var(--font-mono);
 		font-size: 0.7rem;
+		font-weight: 700;
+		cursor: pointer;
+	}
+
+	.mf-btn.mf-active-json {
+		background: var(--json-bg);
+		border-color: var(--json-border);
+		color: var(--json-accent);
+	}
+
+	.mf-btn.mf-active-csv {
+		background: var(--csv-bg);
+		border-color: var(--csv-border);
+		color: var(--csv-accent);
+	}
+
+	.auto-merge-box {
+		display: flex;
+		flex-direction: column;
+		gap: 0.45rem;
+		padding: 0.62rem 0.72rem;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+	}
+
+	.auto-merge-check {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.74rem;
+		font-weight: 600;
+		color: var(--text-heading);
+		cursor: pointer;
+	}
+
+	.auto-merge-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+
+	.am-label {
+		font-size: 0.69rem;
 		font-weight: 600;
 		color: var(--text-muted);
 	}
 
-	.tag-input {
-		padding: 0.38rem 0.68rem;
-		font-size: 0.8rem;
+	.am-pills {
+		display: inline-flex;
+		gap: 0.25rem;
+	}
+
+	.am-pill {
+		padding: 0.18rem 0.5rem;
+		border-radius: 5px;
+		border: 1px solid var(--border-dim);
+		background: var(--bg-input);
+		color: var(--text-secondary);
+		font-family: var(--font-mono);
+		font-size: 0.67rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.am-pill.active {
+		color: #ffffff;
+		border-color: transparent;
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+	}
+
+	.auto-merged-inline {
+		margin-top: 0.4rem;
+		padding-top: 0.4rem;
+		border-top: 1px dashed var(--csv-border);
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+	}
+
+	.ami-title {
+		display: flex;
+		align-items: center;
+		gap: 0.32rem;
+		font-size: 0.72rem;
+		font-weight: 700;
+		color: var(--cyber-cyan);
+	}
+
+	.ami-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+
+	.cyber-checkbox {
+		width: 14px;
+		height: 14px;
+		accent-color: var(--cyber-cyan);
+		cursor: pointer;
+		flex-shrink: 0;
 	}
 
 	/* Main Workspace Grid */
@@ -2190,9 +2530,9 @@
 		.studio-bar {
 			padding: 0.75rem 0.9rem;
 		}
-		.session-field {
-			flex: 1 1 100%;
-			min-width: 0;
+		.session-identity-cluster {
+			width: 100%;
+			justify-content: space-between;
 		}
 		.switch-cluster {
 			width: 100%;
