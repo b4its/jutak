@@ -1,4 +1,5 @@
-export type AttackSessionMode = 'editor' | 'uploader' | 'merge';
+export type PreprocessingSessionMode = 'editor' | 'uploader' | 'merge';
+export type AttackSessionMode = PreprocessingSessionMode;
 
 export type EditorMode = 'source' | 'split';
 
@@ -264,7 +265,7 @@ export interface UploaderAggregateAnalysis {
 
 export interface SessionSubmissionReceipt {
 	id: string;
-	session: AttackSessionMode;
+	session: PreprocessingSessionMode;
 	target: string;
 	summary: string;
 	digest: string;
@@ -3117,7 +3118,7 @@ export const EDITOR_PRESETS: EditorPreset[] = [
 		format: 'json',
 		description: 'Structured JSON configuration & dataset object',
 		content: `{
-  "route": "/attack",
+  "route": "/preprocessing",
   "session": "text-editor",
   "allowedFormats": ["csv", "json"],
   "storageDirs": ["media/csv", "media/json"],
@@ -3145,8 +3146,8 @@ export const EDITOR_PRESETS: EditorPreset[] = [
 		format: 'csv',
 		description: 'Comma-separated tabular dataset rendered as live table',
 		content: `id,endpoint,format,target_dir,status
-1,/attack,json,media/json,ready
-2,/attack,csv,media/csv,ready
+1,/preprocessing,json,media/json,ready
+2,/preprocessing,csv,media/csv,ready
 3,/api/upload,json,media/json,active
 4,/api/upload,csv,media/csv,active`
 	}

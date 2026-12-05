@@ -32,7 +32,7 @@
 		renameMediaFile,
 		uploadFilesInParallel,
 		uploadTextEditorPayload,
-		type AttackSessionMode,
+		type PreprocessingSessionMode,
 		type AttachedFileItem,
 		type CanonicalClaimMatch,
 		type DroppedFileEntry,
@@ -69,7 +69,7 @@
 	}
 
 	// Tri-session workspace state: 'editor' | 'uploader' | 'merge'
-	let activeSession: AttackSessionMode = $state('editor');
+	let activeSession: PreprocessingSessionMode = $state('editor');
 
 	// Client IP + Incremental Session + Auto-Merge configuration
 	let clientIp = $state('127.0.0.1');
@@ -175,7 +175,7 @@
 			id: 'init-1',
 			time: formatTimestamp(),
 			level: 'SYS',
-			message: 'JUTAK Attack Console mounted on /attack'
+			message: 'JUTAK Preprocessing Console mounted on /preprocessing'
 		},
 		{
 			id: 'init-2',
@@ -305,7 +305,7 @@
 		logs = [...logs.slice(-79), entry];
 	}
 
-	function setSession(next: AttackSessionMode) {
+	function setSession(next: PreprocessingSessionMode) {
 		if (next === activeSession) return;
 		activeSession = next;
 		asideRenaming = false;
@@ -1054,15 +1054,15 @@
 </script>
 
 <svelte:head>
-	<title>JUTAK // Attack Console (/attack)</title>
+	<title>JUTAK // Preprocessing Console (/preprocessing)</title>
 </svelte:head>
 
-<div class="attack-page">
+<div class="preprocessing-page">
 	<!-- Compact Studio Control Header + Session Switcher -->
-	<section class="cyber-panel studio-bar" aria-label="Attack data console and session switcher">
+	<section class="cyber-panel studio-bar" aria-label="Preprocessing data console and session switcher">
 		<div class="studio-title-group">
 			<div class="studio-title-row">
-				<h1 class="page-title display-font">Attack Data Console</h1>
+				<h1 class="page-title display-font">Preprocessing Data Console</h1>
 				<div class="format-pair">
 					<span class="cyber-badge cyber-badge-csv">CSV</span>
 					<span class="cyber-badge cyber-badge-json">JSON</span>
@@ -2094,7 +2094,7 @@
 </div>
 
 <style>
-	.attack-page {
+	.preprocessing-page {
 		display: flex;
 		flex-direction: column;
 		gap: 0.9rem;
