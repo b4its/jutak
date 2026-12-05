@@ -1,4 +1,6 @@
 .env
 media/csv/
 media/json/
+media
+media/
 *.log
