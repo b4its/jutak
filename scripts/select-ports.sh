@@ -94,8 +94,10 @@ select_port() {
 
 FRONTEND_PORT="$(select_port "$PREFERRED_FRONTEND_PORT" frontend)"
 BACKEND_PORT="$(select_port "$PREFERRED_BACKEND_PORT" backend "$FRONTEND_PORT")"
+HOST_UID="${HOST_UID:-$(id -u)}"
+HOST_GID="${HOST_GID:-$(id -g)}"
 
-log "using FRONTEND_PORT=$FRONTEND_PORT BACKEND_PORT=$BACKEND_PORT"
+log "using FRONTEND_PORT=$FRONTEND_PORT BACKEND_PORT=$BACKEND_PORT HOST_UID=$HOST_UID HOST_GID=$HOST_GID"
 
 if (( UPDATE_ENV )); then
   tmp="$(mktemp)"
@@ -106,23 +108,29 @@ if (( UPDATE_ENV )); then
   fi
 
   if [[ -f "$ENV_FILE" ]]; then
-    awk -v fe="$FRONTEND_PORT" -v be="$BACKEND_PORT" '
-      BEGIN { seen_fe = 0; seen_be = 0 }
+    awk -v fe="$FRONTEND_PORT" -v be="$BACKEND_PORT" -v uid="$HOST_UID" -v gid="$HOST_GID" '
+      BEGIN { seen_fe = 0; seen_be = 0; seen_uid = 0; seen_gid = 0 }
       /^[[:space:]]*FRONTEND_PORT[[:space:]]*=/ { print "FRONTEND_PORT=" fe; seen_fe = 1; next }
       /^[[:space:]]*BACKEND_PORT[[:space:]]*=/  { print "BACKEND_PORT=" be;  seen_be = 1; next }
+      /^[[:space:]]*HOST_UID[[:space:]]*=/      { print "HOST_UID=" uid;     seen_uid = 1; next }
+      /^[[:space:]]*HOST_GID[[:space:]]*=/      { print "HOST_GID=" gid;     seen_gid = 1; next }
       { print }
       END {
         if (!seen_fe) print "FRONTEND_PORT=" fe
         if (!seen_be) print "BACKEND_PORT=" be
+        if (!seen_uid) print "HOST_UID=" uid
+        if (!seen_gid) print "HOST_GID=" gid
       }
     ' "$ENV_FILE" > "$tmp"
   else
-    printf 'FRONTEND_PORT=%s\nBACKEND_PORT=%s\n' "$FRONTEND_PORT" "$BACKEND_PORT" > "$tmp"
+    printf 'FRONTEND_PORT=%s\nBACKEND_PORT=%s\nHOST_UID=%s\nHOST_GID=%s\n' \
+      "$FRONTEND_PORT" "$BACKEND_PORT" "$HOST_UID" "$HOST_GID" > "$tmp"
   fi
 
   mv "$tmp" "$ENV_FILE"
   trap - EXIT
   log "saved ports to $ENV_FILE"
 else
-  printf 'FRONTEND_PORT=%s\nBACKEND_PORT=%s\n' "$FRONTEND_PORT" "$BACKEND_PORT"
+  printf 'FRONTEND_PORT=%s\nBACKEND_PORT=%s\nHOST_UID=%s\nHOST_GID=%s\n' \
+    "$FRONTEND_PORT" "$BACKEND_PORT" "$HOST_UID" "$HOST_GID"
 fi

@@ -3,6 +3,9 @@
 BIND_HOST     ?= 0.0.0.0
 FRONTEND_PORT ?= 3000
 BACKEND_PORT  ?= 8080
+HOST_UID      ?= $(shell id -u)
+HOST_GID      ?= $(shell id -g)
+export HOST_UID HOST_GID
 LAN_IPS        = $(shell ip -4 -o addr show scope global 2>/dev/null | awk '$$2 !~ /^(lo|docker|br-|veth|virbr)/ {split($$4,a,"/"); print a[1]}')
 
 COMPOSE := $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose")
