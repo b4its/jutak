@@ -155,6 +155,14 @@
 						<span class="nav-dot" aria-hidden="true"></span>
 						<span>Data Console</span>
 					</a>
+					<a
+						href="/playbook"
+						class="nav-link"
+						class:active={currentPath.startsWith('/playbook')}
+					>
+						<CyberIcon name="shield" size={14} />
+						<span>Playbook 303</span>
+					</a>
 				</nav>
 
 				<div class="nav-right">

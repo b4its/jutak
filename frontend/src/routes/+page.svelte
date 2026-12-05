@@ -74,6 +74,10 @@
 					<CyberIcon name="layers" size={15} />
 					<span>Merge &amp; Vault</span>
 				</a>
+				<a href="/playbook" class="cyber-btn launch-btn">
+					<CyberIcon name="shield" size={15} />
+					<span>Playbook Hackathon 303</span>
+				</a>
 			</div>
 		</div>
 	</div>
