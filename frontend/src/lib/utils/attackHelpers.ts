@@ -1635,7 +1635,7 @@ function renderCsvPreviewHtml(csv: string, isTruncated = false): string {
 	const tbody = `<tbody>${body
 		.map(
 			(r, idx) =>
-				`<tr><td class="row-idx">${idx + 1}</td>${headers.map((_, colIdx) => `<td>${escapeHtml(r[colIdx] ?? '')}</td>`).join('')}</tr>`
+				`<tr><td class="row-idx">${idx + 1}</td>${headers.map((_, colIdx) => `<td><div class="cell-clip">${escapeHtml(r[colIdx] ?? '')}</div></td>`).join('')}</tr>`
 		)
 		.join('')}</tbody>`;
 	return `${summary}<div class="table-wrap"><table>${thead}${tbody}</table></div>${truncatedNote}`;
@@ -1688,16 +1688,16 @@ function renderJsonTreeNode(val: unknown, label?: string, depth = 0): string {
 }
 
 function renderJsonArrayTable(items: Record<string, unknown>[]): string {
+	const shown = items.slice(0, 100);
 	const colSet = new Set<string>();
-	for (const row of items.slice(0, 40)) {
+	for (const row of shown) {
 		for (const k of Object.keys(row)) {
 			colSet.add(k);
 		}
 	}
-	const cols = Array.from(colSet).slice(0, 16);
+	const cols = Array.from(colSet).slice(0, 64);
 	if (cols.length === 0) return '';
 
-	const shown = items.slice(0, 100);
 	const thead = `<thead><tr><th class="row-idx">#</th>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead>`;
 	const tbody = `<tbody>${shown
 		.map(
@@ -1707,9 +1707,9 @@ function renderJsonArrayTable(items: Record<string, unknown>[]): string {
 						const cell = row[c];
 						if (cell === undefined) return '<td class="muted">—</td>';
 						if (typeof cell === 'object' && cell !== null) {
-							return `<td class="mono-cell">${escapeHtml(JSON.stringify(cell))}</td>`;
+							return `<td class="mono-cell"><div class="cell-clip">${escapeHtml(JSON.stringify(cell))}</div></td>`;
 						}
-						return `<td>${renderJsonScalar(cell)}</td>`;
+						return `<td><div class="cell-clip">${renderJsonScalar(cell)}</div></td>`;
 					})
 					.join('')}</tr>`
 		)
@@ -1848,20 +1848,26 @@ export function buildPreviewSrcDoc(
 		*, *::before, *::after { box-sizing: border-box; }
 		html, body {
 			margin: 0;
-			padding: 14px;
+			padding: 12px;
+			color-scheme: ${darkCanvas ? 'dark' : 'light'};
 			background: ${themeBg};
 			color: ${themeFg};
 			font-family: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
 			font-size: 13px;
 			line-height: 1.5;
-			word-break: break-word;
+			overflow-wrap: break-word;
+			word-break: normal;
+		}
+		* {
+			scrollbar-width: thin;
+			scrollbar-color: ${darkCanvas ? 'rgba(148, 163, 184, 0.35) transparent' : '#cbd5e1 transparent'};
 		}
 		.preview-header {
 			display: flex;
 			align-items: center;
 			flex-wrap: wrap;
 			gap: 8px;
-			margin-bottom: 12px;
+			margin-bottom: 10px;
 		}
 		.preview-pill {
 			display: inline-flex;
@@ -1898,13 +1904,25 @@ export function buildPreviewSrcDoc(
 		.empty-msg, .muted { color: ${mutedFg}; font-family: 'JetBrains Mono', ui-monospace, monospace; }
 		.table-wrap {
 			width: 100%;
-			max-height: 360px;
+			max-height: clamp(200px, calc(100vh - 165px), 420px);
 			overflow: auto;
 			border: 1px solid ${border};
 			border-radius: 10px;
+			background: ${themeBg};
 		}
-		table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
-		th, td { border-bottom: 1px solid ${border}; border-right: 1px solid ${border}; padding: 8px 11px; text-align: left; }
+		table {
+			border-collapse: collapse;
+			width: max-content;
+			min-width: 100%;
+			font-size: 12.5px;
+		}
+		th, td {
+			border-bottom: 1px solid ${border};
+			border-right: 1px solid ${border};
+			padding: 7px 11px;
+			text-align: left;
+			vertical-align: top;
+		}
 		th:last-child, td:last-child { border-right: none; }
 		tbody tr:last-child td { border-bottom: none; }
 		tbody tr:nth-child(even) td { background: ${zebra}; }
@@ -1919,9 +1937,40 @@ export function buildPreviewSrcDoc(
 			font-size: 11px;
 			font-weight: 700;
 			letter-spacing: 0.03em;
+			white-space: nowrap;
 			box-shadow: 0 1px 0 ${border};
 		}
-		.row-idx { color: ${mutedFg}; font-family: 'JetBrains Mono', ui-monospace, monospace; width: 38px; text-align: center; }
+		td {
+			min-width: 90px;
+			max-width: 300px;
+			white-space: normal;
+			overflow-wrap: anywhere;
+			word-break: normal;
+		}
+		.cell-clip {
+			max-height: 96px;
+			overflow-y: auto;
+			padding-right: 2px;
+		}
+		th.row-idx,
+		td.row-idx,
+		tbody tr:nth-child(even) td.row-idx,
+		tbody tr:hover td.row-idx {
+			position: sticky;
+			left: 0;
+			width: 44px;
+			min-width: 44px;
+			max-width: 44px;
+			padding: 7px 6px;
+			white-space: nowrap;
+			text-align: center;
+			color: ${mutedFg};
+			background: ${surface};
+			font-family: 'JetBrains Mono', ui-monospace, monospace;
+			box-shadow: 1px 0 0 ${border};
+		}
+		td.row-idx { z-index: 1; }
+		th.row-idx { z-index: 3; box-shadow: 1px 1px 0 ${border}; }
 		.mono-cell { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; }
 		.tree-box {
 			border: 1px solid ${border};
@@ -1975,8 +2024,8 @@ export function buildPreviewSrcDoc(
 			background: ${darkCanvas ? 'rgba(148, 163, 184, 0.14)' : '#e2e8f0'};
 			color: ${mutedFg};
 		}
-		.raw-tree-toggle { margin-top: 12px; }
-		.raw-tree-toggle > summary { cursor: pointer; margin-bottom: 8px; }
+		.raw-tree-toggle { margin-top: 8px; }
+		.raw-tree-toggle > summary { cursor: pointer; margin-bottom: 6px; }
 		.code-fallback {
 			margin: 0;
 			padding: 12px;
