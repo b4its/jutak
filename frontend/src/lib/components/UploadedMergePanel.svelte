@@ -7,14 +7,16 @@
 		fetchMediaFilePreview,
 		formatBytes,
 		getMediaDownloadUrl,
+		type FormatKind,
 		type MediaEntryInfo,
 		type MergeMode,
 		type MergeRequest,
-		type MergeResponse
+		type MergeResponse,
+		type SessionInventoryInfo
 	} from '#lib/utils/attackHelpers.ts';
 
 	type VaultFilter = 'all' | 'csv' | 'json' | 'merged';
-	type MergeScope = 'all' | 'latest' | 'selected';
+	type MergeScope = 'all' | 'latest' | 'session' | 'selected';
 	type PreviewTab = 'render' | 'raw';
 
 	interface InspectedMediaItem {
@@ -35,6 +37,10 @@
 
 	interface Props {
 		mediaEntries: MediaEntryInfo[];
+		clientIp?: string;
+		nextSession?: string;
+		sessions?: SessionInventoryInfo[];
+		desiredFormat?: FormatKind;
 		csvCount: number;
 		jsonCount: number;
 		mergedCount: number;
@@ -58,6 +64,10 @@
 
 	let {
 		mediaEntries,
+		clientIp = '127.0.0.1',
+		nextSession = 'sesi1',
+		sessions = [],
+		desiredFormat = 'json',
 		csvCount,
 		jsonCount,
 		mergedCount,
@@ -88,12 +98,15 @@
 	}
 
 	let vaultFilter: VaultFilter = $state('all');
+	let vaultSessionFilter: string = $state('all');
 	let searchQuery = $state('');
 	let checkedPaths = $state<Record<string, boolean>>({});
 
 	let mergeScope: MergeScope = $state('all');
-	let selectedMode: MergeMode = $state('csv');
+	let targetSessionForMerge: string = $state('');
+	let selectedMode: MergeMode = $state('all_to_json');
 	let userPickedMode = $state(false);
+	let lastDesiredFormat: FormatKind | null = null;
 	let includeSource = $state(false);
 	let deduplicate = $state(false);
 
@@ -144,9 +157,19 @@
 		}
 	});
 
-	// Fallback if 'latest' or 'selected' becomes empty
+	// Keep targetSessionForMerge valid
+	$effect(() => {
+		if (sessions.length > 0 && (!targetSessionForMerge || !sessions.some((s) => s.session === targetSessionForMerge))) {
+			targetSessionForMerge = sessions[0].session;
+		}
+	});
+
+	// Fallback if 'latest' becomes empty
 	$effect(() => {
 		if (mergeScope === 'latest' && latestUploadedPaths.length === 0) {
+			mergeScope = 'all';
+		}
+		if (mergeScope === 'session' && sessions.length === 0) {
 			mergeScope = 'all';
 		}
 	});
@@ -158,6 +181,17 @@
 			for (const p of latestUploadedPaths) {
 				if (p.endsWith('.csv')) c++;
 				else if (p.endsWith('.json')) j++;
+			}
+			return { csv: c, json: j, total: c + j };
+		}
+		if (mergeScope === 'session' && targetSessionForMerge) {
+			let c = 0;
+			let j = 0;
+			for (const entry of sourceEntries) {
+				if (entry.session === targetSessionForMerge) {
+					if (entry.file_type === 'csv') c++;
+					else if (entry.file_type === 'json') j++;
+				}
 			}
 			return { csv: c, json: j, total: c + j };
 		}
@@ -173,22 +207,20 @@
 		return { csv: csvCount, json: jsonCount, total: csvCount + jsonCount };
 	});
 
-	// Smart auto-default merge mode based on available uploaded files
+	// Follow desiredFormat (CSV or JSON) for unified all-file merging unless user manually picked a narrow mode
 	$effect(() => {
-		const { csv, json } = effectiveScopeCounts;
+		if (desiredFormat !== lastDesiredFormat) {
+			lastDesiredFormat = desiredFormat;
+			userPickedMode = false;
+		}
 		if (!userPickedMode) {
-			if (csv > 0 && json === 0) {
-				selectedMode = 'csv';
-			} else if (json > 0 && csv === 0) {
-				selectedMode = 'json';
-			} else if (csv > 0 && json > 0) {
-				selectedMode = 'all_to_json';
-			}
+			selectedMode = desiredFormat === 'csv' ? 'all_to_csv' : 'all_to_json';
 		} else {
-			if (selectedMode === 'csv' && csv === 0 && json > 0) {
-				selectedMode = 'json';
-			} else if (selectedMode === 'json' && json === 0 && csv > 0) {
-				selectedMode = 'csv';
+			const { csv, json } = effectiveScopeCounts;
+			if (selectedMode === 'csv' && csv === 0) {
+				selectedMode = desiredFormat === 'csv' ? 'all_to_csv' : 'all_to_json';
+			} else if (selectedMode === 'json' && json === 0) {
+				selectedMode = desiredFormat === 'csv' ? 'all_to_csv' : 'all_to_json';
 			}
 		}
 	});
@@ -229,6 +261,9 @@
 	let filteredEntries = $derived.by(() => {
 		const q = searchQuery.trim().toLowerCase();
 		return mediaEntries.filter((entry) => {
+			if (vaultSessionFilter !== 'all' && entry.session !== vaultSessionFilter) {
+				return false;
+			}
 			if (vaultFilter === 'csv' && (entry.category === 'merged' || entry.file_type !== 'csv')) {
 				return false;
 			}
@@ -243,6 +278,8 @@
 			return (
 				entry.filename.toLowerCase().includes(q) ||
 				entry.relative_path.toLowerCase().includes(q) ||
+				entry.client_ip.toLowerCase().includes(q) ||
+				entry.session.toLowerCase().includes(q) ||
 				orig.includes(q)
 			);
 		});
@@ -286,12 +323,19 @@
 		if (isMerging || modeTargetCount === 0) return;
 
 		let paths: string[] | undefined;
+		let scope: 'ip' | 'session' | 'all' = 'ip';
+		let sessionParam: string | undefined;
+
 		if (mergeScope === 'latest') {
 			paths = latestUploadedPaths.filter((p) => {
 				if (selectedMode === 'csv') return p.endsWith('.csv');
 				if (selectedMode === 'json') return p.endsWith('.json');
 				return p.endsWith('.csv') || p.endsWith('.json');
 			});
+			sessionParam = sessions[0]?.session;
+		} else if (mergeScope === 'session' && targetSessionForMerge) {
+			scope = 'session';
+			sessionParam = targetSessionForMerge;
 		} else if (mergeScope === 'selected') {
 			paths = selectedSourcePaths.filter((p) => {
 				if (selectedMode === 'csv') return p.endsWith('.csv');
@@ -303,6 +347,8 @@
 		await onRunMerge({
 			mode: selectedMode,
 			paths,
+			scope,
+			session: sessionParam,
 			include_source: includeSource,
 			deduplicate,
 			skip_invalid: true,
@@ -399,6 +445,9 @@
 				>
 					{sourceTotalCount > 0 ? `${sourceTotalCount} Uploaded Ready` : 'Awaiting Upload'}
 				</span>
+				<span class="cyber-badge mono" title={`Client IP folder: media/${clientIp}/`}>
+					IP: {clientIp} · Next: {nextSession}
+				</span>
 			</div>
 
 			<div class="header-actions">
@@ -424,7 +473,7 @@
 					<div class="locked-copy">
 						<h2 class="locked-title">Upload CSV or JSON Files First to Unlock Merging</h2>
 						<p class="locked-desc">
-							Combining CSV or JSON results into one unified file only runs on datasets already uploaded and stored in <code>media/csv/</code> or <code>media/json/</code>.
+							Combining CSV or JSON results into one unified file runs on datasets uploaded into <code>media/{clientIp}/sesi1/</code>, <code>sesi2/</code>, ...
 						</p>
 						{#if queuedCount > 0}
 							<div class="queued-callout mono">
@@ -472,8 +521,18 @@
 								? 'Upload a batch in this session to target only the latest batch'
 								: 'Merge only files from your latest upload batch'}
 						>
-							<span>Latest Upload Batch ({latestSourceEntries.length})</span>
+							<span>Latest Batch ({latestSourceEntries.length})</span>
 						</button>
+						{#if sessions.length > 0}
+							<button
+								type="button"
+								class="scope-pill"
+								class:active={mergeScope === 'session'}
+								onclick={() => (mergeScope = 'session')}
+							>
+								<span>By Session ({targetSessionForMerge || sessions[0].session})</span>
+							</button>
+						{/if}
 						<button
 							type="button"
 							class="scope-pill"
@@ -483,6 +542,21 @@
 							<span>Custom Checked ({selectedSourcePaths.length})</span>
 						</button>
 					</div>
+
+					{#if mergeScope === 'session' && sessions.length > 0}
+						<div class="session-pick-pills" role="group" aria-label="Pick upload session">
+							{#each sessions as sess (`${sess.client_ip}-${sess.session}`)}
+								<button
+									type="button"
+									class="sesi-chip mono"
+									class:active={targetSessionForMerge === sess.session}
+									onclick={() => (targetSessionForMerge = sess.session)}
+								>
+									{sess.session} ({sess.csv_count + sess.json_count})
+								</button>
+							{/each}
+						</div>
+					{/if}
 
 					{#if mergeScope === 'selected' && selectedSourcePaths.length === 0}
 						<p class="scope-hint">
@@ -494,45 +568,11 @@
 				<!-- Merge Output Mode Cards -->
 				<div class="config-block">
 					<div class="block-label">
-						<span>2. Unified Output Format</span>
-						<span class="mono scope-summary">Saved to media/merged/</span>
+						<span>2. Unified Output Format (Supports Mixed CSV + JSON)</span>
+						<span class="mono scope-summary">Saved to media/{clientIp}/sesiN/merged/</span>
 					</div>
 
 					<div class="mode-grid" role="radiogroup" aria-label="Merge output mode">
-						<button
-							type="button"
-							role="radio"
-							aria-checked={selectedMode === 'csv'}
-							class="mode-card"
-							class:mode-active={selectedMode === 'csv'}
-							disabled={effectiveScopeCounts.csv === 0}
-							onclick={() => pickMode('csv')}
-						>
-							<div class="mode-top">
-								<span class="cyber-badge cyber-badge-csv">CSV -> .CSV</span>
-								<span class="mono mode-count">{effectiveScopeCounts.csv} file(s)</span>
-							</div>
-							<div class="mode-title">Merge All CSV</div>
-							<div class="mode-sub">Aligns headers across uploaded CSVs into 1 unified sheet.</div>
-						</button>
-
-						<button
-							type="button"
-							role="radio"
-							aria-checked={selectedMode === 'json'}
-							class="mode-card"
-							class:mode-active={selectedMode === 'json'}
-							disabled={effectiveScopeCounts.json === 0}
-							onclick={() => pickMode('json')}
-						>
-							<div class="mode-top">
-								<span class="cyber-badge cyber-badge-json">JSON -> .JSON</span>
-								<span class="mono mode-count">{effectiveScopeCounts.json} file(s)</span>
-							</div>
-							<div class="mode-title">Merge All JSON</div>
-							<div class="mode-sub">Combines uploaded JSON arrays &amp; objects into 1 JSON array.</div>
-						</button>
-
 						<button
 							type="button"
 							role="radio"
@@ -543,11 +583,11 @@
 							onclick={() => pickMode('all_to_json')}
 						>
 							<div class="mode-top">
-								<span class="cyber-badge cyber-badge-cyan">ALL -> .JSON</span>
+								<span class="cyber-badge cyber-badge-json">UNIFY -&gt; .JSON</span>
 								<span class="mono mode-count">{effectiveScopeCounts.total} file(s)</span>
 							</div>
-							<div class="mode-title">Unify CSV + JSON -> JSON</div>
-							<div class="mode-sub">Converts every uploaded CSV &amp; JSON into 1 unified JSON array.</div>
+							<div class="mode-title">Unify All (CSV + JSON) -&gt; 1 JSON</div>
+							<div class="mode-sub">Combines every uploaded CSV &amp; JSON file into 1 unified JSON array.</div>
 						</button>
 
 						<button
@@ -560,11 +600,45 @@
 							onclick={() => pickMode('all_to_csv')}
 						>
 							<div class="mode-top">
-								<span class="cyber-badge cyber-badge-csv">ALL -> .CSV</span>
+								<span class="cyber-badge cyber-badge-csv">UNIFY -&gt; .CSV</span>
 								<span class="mono mode-count">{effectiveScopeCounts.total} file(s)</span>
 							</div>
-							<div class="mode-title">Unify CSV + JSON -> CSV</div>
-							<div class="mode-sub">Normalizes every uploaded CSV &amp; JSON into 1 unified CSV table.</div>
+							<div class="mode-title">Unify All (CSV + JSON) -&gt; 1 CSV</div>
+							<div class="mode-sub">Normalizes every uploaded CSV &amp; JSON file into 1 unified CSV table.</div>
+						</button>
+
+						<button
+							type="button"
+							role="radio"
+							aria-checked={selectedMode === 'csv'}
+							class="mode-card"
+							class:mode-active={selectedMode === 'csv'}
+							disabled={effectiveScopeCounts.csv === 0}
+							onclick={() => pickMode('csv')}
+						>
+							<div class="mode-top">
+								<span class="cyber-badge cyber-badge-csv">CSV ONLY -&gt; .CSV</span>
+								<span class="mono mode-count">{effectiveScopeCounts.csv} file(s)</span>
+							</div>
+							<div class="mode-title">Merge CSV Only</div>
+							<div class="mode-sub">Aligns headers across uploaded CSVs into 1 unified CSV sheet.</div>
+						</button>
+
+						<button
+							type="button"
+							role="radio"
+							aria-checked={selectedMode === 'json'}
+							class="mode-card"
+							class:mode-active={selectedMode === 'json'}
+							disabled={effectiveScopeCounts.json === 0}
+							onclick={() => pickMode('json')}
+						>
+							<div class="mode-top">
+								<span class="cyber-badge cyber-badge-json">JSON ONLY -&gt; .JSON</span>
+								<span class="mono mode-count">{effectiveScopeCounts.json} file(s)</span>
+							</div>
+							<div class="mode-title">Merge JSON Only</div>
+							<div class="mode-sub">Combines uploaded JSON arrays &amp; objects into 1 JSON array.</div>
 						</button>
 					</div>
 				</div>
@@ -830,6 +904,30 @@
 					</div>
 				</div>
 
+				{#if sessions.length > 0}
+					<div class="session-filter-row" role="group" aria-label="Filter vault by session">
+						<span class="sesi-filter-label mono">SESSION:</span>
+						<button
+							type="button"
+							class="sesi-chip mono"
+							class:active={vaultSessionFilter === 'all'}
+							onclick={() => (vaultSessionFilter = 'all')}
+						>
+							All ({sessions.length})
+						</button>
+						{#each sessions as sess (`vault-${sess.client_ip}-${sess.session}`)}
+							<button
+								type="button"
+								class="sesi-chip mono"
+								class:active={vaultSessionFilter === sess.session}
+								onclick={() => (vaultSessionFilter = sess.session)}
+							>
+								{sess.session} ({sess.csv_count + sess.json_count + sess.merged_count})
+							</button>
+						{/each}
+					</div>
+				{/if}
+
 				{#if filteredEntries.length === 0}
 					<div class="empty-vault mono">No uploaded files match your active filter.</div>
 				{:else}
@@ -858,6 +956,7 @@
 									>
 										{entry.file_type.toUpperCase()}
 									</span>
+									<span class="cat-pill cat-sesi mono">{entry.session}</span>
 									{#if isMerged}
 										<span class="cat-pill cat-merged mono">MERGED</span>
 									{:else if latestSet.has(entry.relative_path)}
@@ -868,6 +967,8 @@
 											{originalName || entry.filename}
 										</div>
 										<div class="vault-meta mono">
+											<span>{entry.client_ip}</span>
+											<span>·</span>
 											<span>media/{entry.relative_path}</span>
 											<span>·</span>
 											<span>{formatBytes(entry.size)}</span>
@@ -915,7 +1016,7 @@
 				{/if}
 			{:else}
 				<div class="empty-vault mono">
-					<span>media/csv/, media/json/, and media/merged/ are currently empty.</span>
+					<span>media/{clientIp}/ currently has no uploaded files in sesi1, sesi2, ...</span>
 				</div>
 			{/if}
 		</div>
@@ -1436,6 +1537,49 @@
 		background: var(--csv-bg);
 		border: 1px solid var(--csv-border);
 		color: var(--csv-accent);
+	}
+
+	.cat-pill.cat-sesi {
+		background: var(--badge-bg);
+		border: 1px solid var(--badge-border);
+		color: var(--text-primary);
+	}
+
+	.session-pick-pills,
+	.session-filter-row {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+
+	.sesi-filter-label {
+		font-size: 0.67rem;
+		font-weight: 700;
+		color: var(--text-muted);
+		margin-right: 0.15rem;
+	}
+
+	.sesi-chip {
+		padding: 0.22rem 0.56rem;
+		border-radius: 6px;
+		border: 1px solid var(--border-dim);
+		background: var(--bg-subpanel);
+		color: var(--text-secondary);
+		font-size: 0.69rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.sesi-chip:hover {
+		border-color: var(--cyber-sky);
+		color: var(--text-heading);
+	}
+
+	.sesi-chip.active {
+		color: #ffffff;
+		border-color: transparent;
+		background: linear-gradient(135deg, #0284c7, #2563eb);
 	}
 
 	.vault-info {

@@ -297,8 +297,8 @@
 					{/if}
 				</p>
 				<div class="drop-pills">
-					<span class="cyber-badge cyber-badge-csv">.CSV -> media/csv/</span>
-					<span class="cyber-badge cyber-badge-json">.JSON -> media/json/</span>
+					<span class="cyber-badge cyber-badge-csv">.CSV -&gt; media/&lt;ip&gt;/sesiN/csv/</span>
+					<span class="cyber-badge cyber-badge-json">.JSON -&gt; media/&lt;ip&gt;/sesiN/json/</span>
 				</div>
 			</div>
 
