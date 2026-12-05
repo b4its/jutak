@@ -4,6 +4,8 @@
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import {
 		buildPreviewSrcDoc,
+		countLoadedPreviewRecords,
+		fetchMediaFilePreview,
 		formatBytes,
 		getMediaDownloadUrl
 	} from '#lib/utils/attackHelpers.ts';
@@ -58,11 +60,35 @@
 		toastCtx?.push({ level, title, message, durationMs });
 	}
 
+	const FULL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+
 	let previewTab: PreviewTab = $state('render');
 	let canvasOverride: boolean | null = $state(null);
 	let lastThemeProp: 'dark' | 'light' = untrack(() => theme);
 	let previewDark = $derived(canvasOverride ?? theme === 'dark');
 	let copiedPreview = $state(false);
+
+	let fullPreviewOverride = $state<{
+		relativePath: string;
+		content: string;
+		truncated: boolean;
+	} | null>(null);
+	let loadingFullPreview = $state(false);
+	let pageSize = $state(250);
+	let currentPage = $state(0);
+
+	let hasFullOverride = $derived(fullPreviewOverride?.relativePath === item.relativePath);
+	let activeContent = $derived(hasFullOverride ? fullPreviewOverride!.content : item.content);
+	let activeTruncated = $derived(hasFullOverride ? fullPreviewOverride!.truncated : item.truncated);
+	let loadedStats = $derived(
+		countLoadedPreviewRecords(activeContent, item.fileType, activeTruncated)
+	);
+	let totalLoadedRows = $derived(loadedStats.loadedRows);
+	let totalPages = $derived(Math.max(1, Math.ceil(totalLoadedRows / pageSize)));
+	let safePage = $derived(Math.min(currentPage, totalPages - 1));
+	let rowOffset = $derived(safePage * pageSize);
+	let pageStartRow = $derived(totalLoadedRows === 0 ? 0 : rowOffset + 1);
+	let pageEndRow = $derived(Math.min(totalLoadedRows, rowOffset + pageSize));
 
 	let isRenaming = $state(false);
 	let renameDraft = $state('');
@@ -90,19 +116,29 @@
 	$effect(() => {
 		const sig = computeContentSignature(item);
 		if (item.relativePath !== lastPathSeen) {
+			const prevPath = lastPathSeen;
 			lastPathSeen = item.relativePath;
 			isRenaming = false;
 			renameError = null;
-			// Preserve active Raw/Render tab and collapse state when only renamed in-place
+			// Preserve active Raw/Render tab, pagination, and loaded full content when only renamed in-place
 			if (sig !== lastContentSignature) {
 				lastContentSignature = sig;
 				expanded = true;
 				previewTab = 'render';
+				currentPage = 0;
+				fullPreviewOverride = null;
+			} else {
+				const loaded = untrack(() => fullPreviewOverride);
+				if (loaded && loaded.relativePath === prevPath) {
+					fullPreviewOverride = { ...loaded, relativePath: item.relativePath };
+				}
 			}
 		} else if (sig !== lastContentSignature) {
 			lastContentSignature = sig;
 			expanded = true;
 			previewTab = 'render';
+			currentPage = 0;
+			fullPreviewOverride = null;
 		}
 	});
 
@@ -157,9 +193,9 @@
 	}
 
 	async function handleCopyPreview() {
-		if (!item.content) return;
+		if (!activeContent) return;
 		try {
-			await navigator.clipboard.writeText(item.content);
+			await navigator.clipboard.writeText(activeContent);
 			copiedPreview = true;
 			onLog?.('FILE', `Copied preview of ${item.filename}`);
 			notify('success', 'COPIED TO CLIPBOARD', `Copied ${item.filename} preview.`);
@@ -169,6 +205,37 @@
 		} catch {
 			notify('error', 'CLIPBOARD BLOCKED', 'Clipboard permission denied.');
 		}
+	}
+
+	async function handleLoadFullPreview() {
+		if (loadingFullPreview) return;
+		loadingFullPreview = true;
+		try {
+			const res = await fetchMediaFilePreview(item.relativePath, FULL_PREVIEW_MAX_BYTES);
+			fullPreviewOverride = {
+				relativePath: res.relative_path,
+				content: res.content,
+				truncated: res.truncated
+			};
+			onLog?.('FILE', `Loaded full preview (${formatBytes(res.size)}) for ${item.filename}`);
+			notify(
+				res.truncated ? 'warning' : 'success',
+				res.truncated ? 'LOADED FIRST 16 MB' : 'FULL PREVIEW LOADED',
+				res.truncated
+					? `${item.filename} exceeds 16 MB; showing first 16 MB.`
+					: `Loaded all records of ${item.filename} (${formatBytes(res.size)}).`
+			);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Unable to load full preview';
+			notify('error', 'LOAD FULL FAILED', msg);
+		} finally {
+			loadingFullPreview = false;
+		}
+	}
+
+	function setPageSize(nextSize: number) {
+		pageSize = nextSize;
+		currentPage = 0;
 	}
 </script>
 
@@ -323,7 +390,7 @@
 				<button
 					type="button"
 					class="cyber-btn btn-compact"
-					onclick={() => onOpenInEditor(item.filename, item.content, item.fileType)}
+					onclick={() => onOpenInEditor(item.filename, activeContent, item.fileType)}
 				>
 					<CyberIcon name="file-code" size={13} />
 					<span>Open in Editor</span>
@@ -341,25 +408,110 @@
 		</div>
 	{/if}
 
-	{#if item.truncated}
-		<div class="warn-banner mono">
-			<CyberIcon name="info" size={14} />
-			<span>
-				Showing first 512 KB preview of {formatBytes(item.size)} file — click Download for the complete file.
+	{#if activeTruncated}
+		<div class="warn-banner warn-banner-split mono">
+			<div class="warn-text">
+				<CyberIcon name="info" size={14} />
+				<span>
+					Preview slice loaded ({totalLoadedRows}{item.recordCount ? ` / ${item.recordCount}` : ''} records) of {formatBytes(item.size)} file.
+				</span>
+			</div>
+			<button
+				type="button"
+				class="cyber-btn btn-compact load-full-btn"
+				disabled={loadingFullPreview}
+				onclick={handleLoadFullPreview}
+			>
+				<CyberIcon name="layers" size={13} />
+				<span>
+					{loadingFullPreview
+						? 'Loading all records...'
+						: `Load All Records (${formatBytes(item.size)})`}
+				</span>
+			</button>
+		</div>
+	{/if}
+
+	{#if expanded && previewTab === 'render' && totalLoadedRows > 100}
+		<div class="preview-pag-bar mono">
+			<span class="pag-summary">
+				Rows <strong>{pageStartRow}–{pageEndRow}</strong> of <strong>{totalLoadedRows}</strong> loaded
+				{#if item.recordCount && item.recordCount > totalLoadedRows}
+					({item.recordCount} total in file)
+				{/if}
 			</span>
+
+			<div class="pag-controls">
+				<div class="page-size-pills" role="group" aria-label="Rows per preview page">
+					{#each [100, 250, 500, 1000] as sizeOpt (sizeOpt)}
+						<button
+							type="button"
+							class="pg-pill"
+							class:active={pageSize === sizeOpt}
+							onclick={() => setPageSize(sizeOpt)}
+						>
+							{sizeOpt}
+						</button>
+					{/each}
+				</div>
+
+				{#if totalPages > 1}
+					<div class="page-nav-btns">
+						<button
+							type="button"
+							class="cyber-btn cyber-btn-ghost btn-compact"
+							disabled={safePage === 0}
+							onclick={() => (currentPage = 0)}
+						>
+							First
+						</button>
+						<button
+							type="button"
+							class="cyber-btn cyber-btn-ghost btn-compact"
+							disabled={safePage === 0}
+							onclick={() => (currentPage = Math.max(0, safePage - 1))}
+						>
+							<CyberIcon name="chevron-left" size={13} />
+							<span>Prev</span>
+						</button>
+						<span class="page-indicator">{safePage + 1} / {totalPages}</span>
+						<button
+							type="button"
+							class="cyber-btn cyber-btn-ghost btn-compact"
+							disabled={safePage >= totalPages - 1}
+							onclick={() => (currentPage = Math.min(totalPages - 1, safePage + 1))}
+						>
+							<span>Next</span>
+							<CyberIcon name="chevron-right" size={13} />
+						</button>
+						<button
+							type="button"
+							class="cyber-btn cyber-btn-ghost btn-compact"
+							disabled={safePage >= totalPages - 1}
+							onclick={() => (currentPage = totalPages - 1)}
+						>
+							Last
+						</button>
+					</div>
+				{/if}
+			</div>
 		</div>
 	{/if}
 
 	{#if expanded}
 		<div class="merged-stage">
 			{#if previewTab === 'raw'}
-				<pre class="code-dump mono">{item.content || '// Empty file'}</pre>
+				<pre class="code-dump mono">{activeContent || '// Empty file'}</pre>
 			{:else}
 				<iframe
 					title={`Merged preview for ${item.relativePath}`}
 					class="merged-iframe"
 					sandbox=""
-					srcdoc={buildPreviewSrcDoc(item.content, previewDark, item.fileType, item.truncated)}
+					srcdoc={buildPreviewSrcDoc(activeContent, previewDark, item.fileType, activeTruncated, {
+						rowOffset,
+						maxRows: pageSize,
+						maxTreeItems: pageSize
+					})}
 				></iframe>
 			{/if}
 		</div>
@@ -490,6 +642,74 @@
 		border-bottom: 1px solid var(--notice-border);
 		color: var(--notice-text);
 		font-size: 0.72rem;
+	}
+
+	.warn-banner-split {
+		justify-content: space-between;
+		flex-wrap: wrap;
+	}
+
+	.warn-text {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+	}
+
+	.load-full-btn {
+		flex-shrink: 0;
+	}
+
+	.preview-pag-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.45rem 0.75rem;
+		padding: 0.45rem 0.95rem;
+		background: var(--bg-subpanel);
+		border-bottom: 1px solid var(--border-subtle);
+		font-size: 0.7rem;
+		color: var(--text-secondary);
+	}
+
+	.pag-controls,
+	.page-nav-btns {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.32rem;
+	}
+
+	.page-size-pills {
+		display: inline-flex;
+		padding: 2px;
+		border-radius: 6px;
+		border: 1px solid var(--border-dim);
+		background: var(--bg-input);
+		gap: 2px;
+	}
+
+	.pg-pill {
+		padding: 0.16rem 0.45rem;
+		border-radius: 4px;
+		border: none;
+		background: transparent;
+		color: var(--text-secondary);
+		font-family: var(--font-mono);
+		font-size: 0.67rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.pg-pill.active {
+		background: linear-gradient(135deg, #0284c7, #2563eb);
+		color: #ffffff;
+	}
+
+	.page-indicator {
+		padding: 0 0.35rem;
+		font-weight: 700;
+		color: var(--text-heading);
 	}
 
 	.merged-stage {
