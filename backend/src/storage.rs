@@ -1239,13 +1239,18 @@ impl MediaStorage {
         let new_rel = format!("{client_ip}/{session}/{cat_dir}/{new_filename}");
 
         if new_filename != old_filename {
-            if fs::try_exists(&target_path).await.unwrap_or(false) {
-                return Err((
-                    409,
-                    format!(
-                        "A file named \"{new_filename}\" already exists in media/{client_ip}/{session}/{cat_dir}/."
-                    ),
-                ));
+            if fs::symlink_metadata(&target_path).await.is_ok() {
+                let same_inode_file = fs::canonicalize(&target_path)
+                    .await
+                    .is_ok_and(|target_canon| target_canon == canonical);
+                if !same_inode_file {
+                    return Err((
+                        409,
+                        format!(
+                            "A file named \"{new_filename}\" already exists in media/{client_ip}/{session}/{cat_dir}/."
+                        ),
+                    ));
+                }
             }
             fs::rename(&canonical, &target_path)
                 .await
@@ -1487,9 +1492,33 @@ mod tests {
         assert!(storage.root_dir.join(&renamed_entry.relative_path).is_file());
         assert!(!storage.root_dir.join(&old_rel).exists());
 
+        // Renaming onto an already-existing file in the same directory returns 409 Conflict
+        let _second_json = storage
+            .save_merged_bytes("10.0.0.5", "sesi2", "csv", Some("existing"), b"a,b\n3,4\n".to_vec())
+            .await
+            .unwrap();
+        let conflict = storage
+            .rename_media_path(&renamed_entry.relative_path, "existing.csv")
+            .await;
+        assert!(matches!(conflict, Err((409, _))));
+
+        // Renaming with a mismatched extension preserves the real file format extension
+        let (_, kept_ext) = storage
+            .rename_media_path(&renamed_entry.relative_path, "kept_format.json")
+            .await
+            .unwrap();
+        assert_eq!(kept_ext.filename, "kept_format.csv");
+
+        // Rename back to same name is an idempotent 200 OK
+        let (_, same_name) = storage
+            .rename_media_path(&kept_ext.relative_path, "kept_format")
+            .await
+            .unwrap();
+        assert_eq!(same_name.relative_path, kept_ext.relative_path);
+
         // Traversal attempt during rename is blocked
         assert!(storage
-            .rename_media_path(&renamed_entry.relative_path, "../escape")
+            .rename_media_path(&kept_ext.relative_path, "../escape")
             .await
             .is_err());
 

@@ -208,6 +208,7 @@ struct MediaFileQuery {
     path: String,
     download: Option<String>,
     max_bytes: Option<usize>,
+    filename: Option<String>,
 }
 
 impl MediaFileQuery {
@@ -854,6 +855,11 @@ async fn media_file_handler(
     let file_type = if is_csv { "csv" } else { "json" };
 
     if query.is_download() {
+        let download_name = query
+            .filename
+            .as_deref()
+            .and_then(|raw| MediaStorage::sanitize_custom_output_filename(raw, file_type).ok())
+            .unwrap_or_else(|| filename.clone());
         let bytes = tokio::fs::read(&canonical).await.map_err(|e| {
             err_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -865,12 +871,13 @@ async fn media_file_handler(
         } else {
             "application/json; charset=utf-8"
         };
-        let disposition = format!("attachment; filename=\"{filename}\"");
+        let disposition = format!("attachment; filename=\"{download_name}\"");
 
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CONTENT_DISPOSITION, disposition)
+            .header(header::CACHE_CONTROL, "no-store")
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .body(Body::from(bytes))
             .map_err(|e| {
@@ -912,7 +919,7 @@ async fn media_file_handler(
 
     let (content, truncated) = truncate_utf8_preview(&buf, max_bytes);
 
-    Ok(Json(MediaFilePreviewResponse {
+    let mut resp = Json(MediaFilePreviewResponse {
         ok: true,
         relative_path: rel,
         filename,
@@ -921,7 +928,12 @@ async fn media_file_handler(
         truncated,
         content,
     })
-    .into_response())
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
 }
 
 async fn delete_media_file_handler(
@@ -1455,9 +1467,63 @@ mod tests {
         let dl_head_lower = dl_head.to_ascii_lowercase();
         assert!(dl_head_lower.contains("content-disposition: attachment"));
         assert!(dl_head_lower.contains("rekap-gabungan-imphnen.csv"));
+        assert!(dl_head_lower.contains("cache-control: no-store"));
         assert!(dl_body.contains("Alpha"));
         assert!(dl_body.contains("Beta"));
         assert!(dl_body.contains("three"));
+
+        // Optional sanitized filename query override works on download while preserving real ext
+        let (dl_custom_status, dl_custom_head, _) = send_http_request_with_ip(
+            addr,
+            "GET",
+            &format!("/api/media/file?path={renamed_csv_rel}&download=1&filename=Export%20Final.json"),
+            client_ip,
+            None,
+        )
+        .await;
+        assert_eq!(dl_custom_status, 200);
+        assert!(dl_custom_head
+            .to_ascii_lowercase()
+            .contains("filename=\"export-final.csv\""));
+
+        // Renaming onto an existing file in the same directory returns 409 Conflict
+        let conflict_body = format!(
+            r#"{{"path":"203.0.113.42/sesi2/merged/hasil-gabungan-custom.json","new_name":"{}"}}"#,
+            "hasil-gabungan-custom"
+        );
+        let (same_status, _, _) = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/media/rename",
+            client_ip,
+            Some(&conflict_body),
+        )
+        .await;
+        assert_eq!(same_status, 200);
+
+        let dup_merge = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/merge",
+            client_ip,
+            Some(r#"{"mode":"all_to_json","scope":"ip","session":"sesi2","output_name":"target-lain"}"#),
+        )
+        .await;
+        assert_eq!(dup_merge.0, 200);
+        let dup_json: serde_json::Value = serde_json::from_str(&dup_merge.2).unwrap();
+        let dup_rel = dup_json["stored_file"]["relative_path"].as_str().unwrap();
+        let conflict_real_body = format!(
+            r#"{{"path":"{dup_rel}","new_name":"hasil-gabungan-custom"}}"#
+        );
+        let (conflict_status, _, _) = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/media/rename",
+            client_ip,
+            Some(&conflict_real_body),
+        )
+        .await;
+        assert_eq!(conflict_status, 409);
 
         let (prev_status, _, prev_body) = send_http_request_with_ip(
             addr,
