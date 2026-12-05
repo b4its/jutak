@@ -44,6 +44,7 @@ export interface AttachedFileItem {
 	status: 'queued' | 'analyzing' | 'ready';
 	previewKind: FilePreviewKind;
 	previewText: string;
+	previewTruncated?: boolean;
 	hexPreview: string;
 	analysis: AttachedFileAnalysis;
 	uploadedToMedia?: boolean;
@@ -204,6 +205,13 @@ export interface MediaFilePreviewResponse {
 	content: string;
 }
 
+export interface PreviewLoadProgress {
+	loadedBytes: number;
+	totalBytes: number;
+	percent: number;
+	phase: 'downloading' | 'parsing';
+}
+
 export interface DeleteMediaResponse {
 	ok: boolean;
 	deleted_count: number;
@@ -219,6 +227,7 @@ export interface RenameMediaResponse {
 
 export interface UploaderAggregateAnalysis {
 	fileCount: number;
+	inspectedCount: number;
 	totalBytes: number;
 	jsonFileCount: number;
 	csvFileCount: number;
@@ -338,17 +347,86 @@ export function formatHexDump(bytes: Uint8Array, maxBytes = 512): string {
 	return lines.join('\n');
 }
 
-export async function inspectAndPrepareFile(file: File): Promise<{
+export async function readLocalFileForPreview(
+	file: File,
+	maxBytes = 32 * 1024 * 1024,
+	options?: {
+		onProgress?: (progress: PreviewLoadProgress) => void;
+		signal?: AbortSignal;
+	}
+): Promise<{ content: string; truncated: boolean; loadedBytes: number }> {
+	const targetBytes = Math.min(file.size, Math.max(1024, maxBytes));
+	const truncated = file.size > maxBytes;
+	const chunkSize = 512 * 1024;
+	const chunks: Uint8Array[] = [];
+	let offset = 0;
+
+	options?.onProgress?.({
+		loadedBytes: 0,
+		totalBytes: targetBytes,
+		percent: 0,
+		phase: 'downloading'
+	});
+
+	while (offset < targetBytes) {
+		if (options?.signal?.aborted) {
+			throw new DOMException('File read aborted', 'AbortError');
+		}
+		const end = Math.min(targetBytes, offset + chunkSize);
+		const buf = await file.slice(offset, end).arrayBuffer();
+		chunks.push(new Uint8Array(buf));
+		offset = end;
+		const pct = targetBytes > 0 ? Math.min(95, Math.round((offset / targetBytes) * 95)) : 95;
+		options?.onProgress?.({
+			loadedBytes: offset,
+			totalBytes: targetBytes,
+			percent: pct,
+			phase: 'downloading'
+		});
+	}
+
+	options?.onProgress?.({
+		loadedBytes: offset,
+		totalBytes: targetBytes,
+		percent: 98,
+		phase: 'parsing'
+	});
+
+	const merged = new Uint8Array(offset);
+	let writePos = 0;
+	for (const part of chunks) {
+		merged.set(part, writePos);
+		writePos += part.byteLength;
+	}
+	const content = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+
+	options?.onProgress?.({
+		loadedBytes: offset,
+		totalBytes: targetBytes,
+		percent: 100,
+		phase: 'parsing'
+	});
+
+	return { content, truncated, loadedBytes: offset };
+}
+
+export async function inspectAndPrepareFile(
+	file: File,
+	options?: {
+		maxPreviewBytes?: number;
+	}
+): Promise<{
 	sha256: string;
 	previewKind: FilePreviewKind;
 	previewText: string;
+	previewTruncated: boolean;
 	hexPreview: string;
 	analysis: AttachedFileAnalysis;
 	uploadedToMedia?: boolean;
 	storedRelativePath?: string;
 }> {
 	const maxFullHashBytes = 25 * 1024 * 1024;
-	const maxTextPreviewBytes = 512 * 1024;
+	const maxTextPreviewBytes = options?.maxPreviewBytes ?? 4 * 1024 * 1024;
 	const ext = getFileExtension(file.name).toLowerCase();
 
 	let sha256 = '';
@@ -360,7 +438,7 @@ export async function inspectAndPrepareFile(file: File): Promise<{
 			sha256 = await computeSha256(fullBuffer);
 			sampleBytes = new Uint8Array(fullBuffer);
 		} else {
-			// Sample head slice for huge files without exhausting browser RAM
+			// Sample head slice up to preview cap for huge files without exhausting browser RAM
 			const headSlice = await file.slice(0, maxTextPreviewBytes).arrayBuffer();
 			sampleBytes = new Uint8Array(headSlice);
 			sha256 = `head:${(await computeSha256(headSlice)).slice(0, 16)}`;
@@ -370,6 +448,7 @@ export async function inspectAndPrepareFile(file: File): Promise<{
 			sha256: '',
 			previewKind: 'data-text',
 			previewText: '',
+			previewTruncated: false,
 			hexPreview: '',
 			analysis: {
 				valid: false,
@@ -409,6 +488,7 @@ export async function inspectAndPrepareFile(file: File): Promise<{
 			sha256,
 			previewKind: 'data-text',
 			previewText: '',
+			previewTruncated: false,
 			hexPreview,
 			analysis: {
 				valid: false,
@@ -425,6 +505,7 @@ export async function inspectAndPrepareFile(file: File): Promise<{
 		};
 	}
 
+	const previewTruncated = file.size > maxTextPreviewBytes;
 	const textBytes =
 		sampleBytes.length > maxTextPreviewBytes
 			? sampleBytes.slice(0, maxTextPreviewBytes)
@@ -433,7 +514,7 @@ export async function inspectAndPrepareFile(file: File): Promise<{
 	const analysisText =
 		sampleBytes.length <= maxTextPreviewBytes
 			? decodedPreview
-			: new TextDecoder('utf-8', { fatal: false }).decode(sampleBytes.slice(0, 1024 * 1024));
+			: new TextDecoder('utf-8', { fatal: false }).decode(sampleBytes);
 
 	const analyzed = analyzeCsvJsonContent(analysisText, ext === 'csv' ? 'csv' : ext === 'json' ? 'json' : 'auto');
 
@@ -441,6 +522,7 @@ export async function inspectAndPrepareFile(file: File): Promise<{
 		sha256,
 		previewKind: 'data-text',
 		previewText: decodedPreview,
+		previewTruncated,
 		hexPreview,
 		analysis: {
 			...analyzed,
@@ -845,17 +927,122 @@ export async function mergeUploadedMedia(
 	return (await res.json()) as MergeResponse;
 }
 
-export async function fetchMediaFilePreview(
+export async function fetchMediaFilePreviewWithProgress(
 	path: string,
-	maxBytes = 512 * 1024,
-	signal?: AbortSignal
+	maxBytes = 64 * 1024 * 1024,
+	options?: {
+		expectedBytes?: number;
+		signal?: AbortSignal;
+		onProgress?: (progress: PreviewLoadProgress) => void;
+	}
 ): Promise<MediaFilePreviewResponse> {
 	const params = new URLSearchParams({ path, max_bytes: String(maxBytes) });
-	const res = await fetch(`/api/media/file?${params.toString()}`, { signal });
+	const res = await fetch(`/api/media/file?${params.toString()}`, {
+		signal: options?.signal
+	});
 	if (!res.ok) {
 		throw new Error(await extractApiErrorMessage(res, 'Failed loading media file preview'));
 	}
-	return (await res.json()) as MediaFilePreviewResponse;
+
+	const rawLengthHeader = Number(res.headers.get('content-length') ?? 0);
+	const hasContentEncoding = Boolean(res.headers.get('content-encoding'));
+	const estimatedTotal =
+		!hasContentEncoding && rawLengthHeader > 0
+			? rawLengthHeader
+			: options?.expectedBytes && options.expectedBytes > 0
+				? Math.round(Math.min(options.expectedBytes, maxBytes) * 1.08) + 256
+				: maxBytes;
+
+	if (!res.body || !options?.onProgress) {
+		options?.onProgress?.({
+			loadedBytes: 0,
+			totalBytes: estimatedTotal,
+			percent: 50,
+			phase: 'downloading'
+		});
+		const json = (await res.json()) as MediaFilePreviewResponse;
+		options?.onProgress?.({
+			loadedBytes: json.content.length,
+			totalBytes: Math.max(json.content.length, estimatedTotal),
+			percent: 100,
+			phase: 'parsing'
+		});
+		return json;
+	}
+
+	const reader = res.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let loadedBytes = 0;
+	let lastEmitAt = 0;
+
+	options.onProgress({
+		loadedBytes: 0,
+		totalBytes: estimatedTotal,
+		percent: 2,
+		phase: 'downloading'
+	});
+
+	while (true) {
+		if (options?.signal?.aborted) {
+			await reader.cancel().catch(() => {});
+			throw new DOMException('Preview fetch aborted', 'AbortError');
+		}
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (value) {
+			chunks.push(value);
+			loadedBytes += value.byteLength;
+			const now = performance.now();
+			if (now - lastEmitAt >= 24) {
+				lastEmitAt = now;
+				const denom = Math.max(estimatedTotal, loadedBytes);
+				const pct = Math.min(95, Math.max(3, Math.round((loadedBytes / denom) * 95)));
+				options.onProgress({
+					loadedBytes,
+					totalBytes: denom,
+					percent: pct,
+					phase: 'downloading'
+				});
+			}
+		}
+	}
+
+	const finalTotal = Math.max(estimatedTotal, loadedBytes);
+	options.onProgress({
+		loadedBytes,
+		totalBytes: finalTotal,
+		percent: 97,
+		phase: 'parsing'
+	});
+
+	const merged = new Uint8Array(loadedBytes);
+	let offset = 0;
+	for (const part of chunks) {
+		merged.set(part, offset);
+		offset += part.byteLength;
+	}
+	const decodedText = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+	const payload = JSON.parse(decodedText) as MediaFilePreviewResponse;
+
+	const resolvedLoadedBytes = payload.truncated
+		? Math.min(payload.size, maxBytes)
+		: payload.size;
+	options.onProgress({
+		loadedBytes: resolvedLoadedBytes,
+		totalBytes: Math.max(resolvedLoadedBytes, payload.size),
+		percent: 100,
+		phase: 'parsing'
+	});
+
+	return payload;
+}
+
+export async function fetchMediaFilePreview(
+	path: string,
+	maxBytes = 1024 * 1024,
+	signal?: AbortSignal
+): Promise<MediaFilePreviewResponse> {
+	return fetchMediaFilePreviewWithProgress(path, maxBytes, { signal });
 }
 
 export function getMediaDownloadUrl(path: string, filename?: string): string {
@@ -1002,6 +1189,7 @@ export function aggregateUploaderAnalysis(files: AttachedFileItem[]): UploaderAg
 
 	return {
 		fileCount: files.length,
+		inspectedCount: validFileCount + invalidFileCount,
 		totalBytes,
 		jsonFileCount,
 		csvFileCount,
@@ -1609,8 +1797,27 @@ export interface PreviewRenderOptions {
 	maxTreeItems?: number;
 }
 
+export interface ParsedPreviewDataset {
+	empty: boolean;
+	unsupportedMarkup: boolean;
+	formatKind: FormatKind;
+	loadedRows: number;
+	loadedCols: number;
+	recoveredFromTruncated: boolean;
+	parseError?: string;
+	rawSnippet: string;
+	csvHeaders?: string[];
+	csvRows?: string[][];
+	jsonParsed?: unknown;
+	jsonIsObjArray?: boolean;
+	jsonCols?: string[];
+	jsonTotalCols?: number;
+}
+
 const DEFAULT_PREVIEW_MAX_ROWS = 1000;
 const DEFAULT_PREVIEW_TREE_ITEMS = 500;
+const MAX_JSON_TABLE_COLS = 128;
+const MAX_PREVIEW_ERROR_SNIPPET = 128 * 1024;
 
 function prepareCsvPreviewRows(
 	csv: string,
@@ -1630,6 +1837,31 @@ function prepareCsvPreviewRows(
 	return { headers: rows[0], bodyAll: rows.slice(1) };
 }
 
+function collectJsonArrayColumns(
+	items: Record<string, unknown>[]
+): { cols: string[]; totalCols: number } {
+	const colSet = new Set<string>();
+	const len = items.length;
+	const stride = len <= 50_000 ? 1 : Math.ceil(len / 20_000);
+	for (let i = 0; i < len; i += stride) {
+		const row = items[i];
+		for (const k of Object.keys(row)) {
+			colSet.add(k);
+		}
+	}
+	// Always scan head and tail records so boundary schemas are represented
+	for (let i = Math.max(0, len - 50); i < len; i++) {
+		for (const k of Object.keys(items[i])) {
+			colSet.add(k);
+		}
+	}
+	const all = Array.from(colSet);
+	return {
+		cols: all.slice(0, MAX_JSON_TABLE_COLS),
+		totalCols: all.length
+	};
+}
+
 function parseJsonPreviewData(
 	raw: string,
 	isTruncated: boolean
@@ -1645,7 +1877,7 @@ function parseJsonPreviewData(
 			}
 			return {
 				ok: false,
-				error: 'Preview truncated at 512 KB — click Load Full Preview or Download for complete JSON.',
+				error: 'Initial preview slice truncated — load all records or Download for complete JSON.',
 				recoveredTruncated: true
 			};
 		}
@@ -1657,35 +1889,124 @@ function parseJsonPreviewData(
 	}
 }
 
+export function parsePreviewDataset(
+	content: string,
+	forcedFormat: FormatSelector = 'auto',
+	isTruncated = false
+): ParsedPreviewDataset {
+	const format = detectContentFormat(content, forcedFormat);
+	const cleanHead = stripUtf8Bom(content).trimStart().slice(0, 512);
+	const unsupportedMarkup = cleanHead.length > 0 && isHtmlOrXmlMarkup(cleanHead);
+	const rawSnippet =
+		content.length > MAX_PREVIEW_ERROR_SNIPPET
+			? `${content.slice(0, MAX_PREVIEW_ERROR_SNIPPET)}\n... (truncated raw preview)`
+			: content;
+
+	if (!content.trim()) {
+		return {
+			empty: true,
+			unsupportedMarkup: false,
+			formatKind: format.kind,
+			loadedRows: 0,
+			loadedCols: 0,
+			recoveredFromTruncated: isTruncated,
+			rawSnippet: ''
+		};
+	}
+
+	if (unsupportedMarkup) {
+		return {
+			empty: false,
+			unsupportedMarkup: true,
+			formatKind: format.kind,
+			loadedRows: 0,
+			loadedCols: 0,
+			recoveredFromTruncated: isTruncated,
+			rawSnippet
+		};
+	}
+
+	if (format.kind === 'csv') {
+		const { headers, bodyAll } = prepareCsvPreviewRows(content, isTruncated);
+		return {
+			empty: false,
+			unsupportedMarkup: false,
+			formatKind: 'csv',
+			loadedRows: bodyAll.length,
+			loadedCols: headers.length,
+			recoveredFromTruncated: isTruncated,
+			rawSnippet,
+			csvHeaders: headers,
+			csvRows: bodyAll
+		};
+	}
+
+	const parsedRes = parseJsonPreviewData(content, isTruncated);
+	if (!parsedRes.ok) {
+		return {
+			empty: false,
+			unsupportedMarkup: false,
+			formatKind: 'json',
+			loadedRows: 0,
+			loadedCols: 0,
+			recoveredFromTruncated: isTruncated || parsedRes.recoveredTruncated,
+			parseError: parsedRes.error,
+			rawSnippet
+		};
+	}
+
+	const parsed = parsedRes.parsed;
+	const isObjArray =
+		Array.isArray(parsed) &&
+		parsed.length > 0 &&
+		parsed.every((item) => item && typeof item === 'object' && !Array.isArray(item));
+	const colInfo = isObjArray
+		? collectJsonArrayColumns(parsed as Record<string, unknown>[])
+		: {
+				cols:
+					parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+						? Object.keys(parsed)
+						: [],
+				totalCols:
+					parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+						? Object.keys(parsed).length
+						: 0
+			};
+	const loadedRows = Array.isArray(parsed) ? parsed.length : 1;
+
+	return {
+		empty: false,
+		unsupportedMarkup: false,
+		formatKind: 'json',
+		loadedRows,
+		loadedCols: colInfo.totalCols,
+		recoveredFromTruncated: isTruncated || parsedRes.recoveredFromTruncated,
+		rawSnippet,
+		jsonParsed: parsed,
+		jsonIsObjArray: isObjArray,
+		jsonCols: colInfo.cols,
+		jsonTotalCols: colInfo.totalCols
+	};
+}
+
 export function countLoadedPreviewRecords(
 	content: string,
 	formatKind: FormatKind,
 	isTruncated = false
 ): { loadedRows: number; recoveredFromTruncated: boolean } {
-	if (!content.trim()) {
-		return { loadedRows: 0, recoveredFromTruncated: isTruncated };
-	}
-	if (formatKind === 'csv') {
-		const { bodyAll } = prepareCsvPreviewRows(content, isTruncated);
-		return { loadedRows: bodyAll.length, recoveredFromTruncated: isTruncated };
-	}
-	const parsedRes = parseJsonPreviewData(content, isTruncated);
-	if (!parsedRes.ok) {
-		return { loadedRows: 0, recoveredFromTruncated: isTruncated };
-	}
-	const loadedRows = Array.isArray(parsedRes.parsed) ? parsedRes.parsed.length : 1;
+	const parsed = parsePreviewDataset(content, formatKind, isTruncated);
 	return {
-		loadedRows,
-		recoveredFromTruncated: isTruncated || parsedRes.recoveredFromTruncated
+		loadedRows: parsed.loadedRows,
+		recoveredFromTruncated: parsed.recoveredFromTruncated
 	};
 }
 
-function renderCsvPreviewHtml(
-	csv: string,
+function renderCsvTableFromParsed(
+	headers: string[],
+	bodyAll: string[][],
 	isTruncated = false,
 	options?: PreviewRenderOptions
 ): string {
-	const { headers, bodyAll } = prepareCsvPreviewRows(csv, isTruncated);
 	if (headers.length === 0) {
 		return '<p class="empty-msg">Empty CSV dataset</p>';
 	}
@@ -1699,7 +2020,7 @@ function renderCsvPreviewHtml(
 		noteParts.push(`Showing rows ${start + 1}–${end} of ${bodyAll.length} loaded rows`);
 	}
 	if (isTruncated) {
-		noteParts.push('Preview truncated at 512 KB — load full preview or Download for complete CSV');
+		noteParts.push('Initial preview slice — load all records or Download for complete CSV');
 	}
 	const truncatedNote =
 		noteParts.length > 0
@@ -1777,21 +2098,33 @@ function renderJsonTreeNode(
 
 function renderJsonArrayTable(
 	items: Record<string, unknown>[],
-	options?: PreviewRenderOptions
+	options?: PreviewRenderOptions,
+	precomputedCols?: { cols: string[]; totalCols: number }
 ): string {
 	const maxRows = Math.max(1, options?.maxRows ?? DEFAULT_PREVIEW_MAX_ROWS);
 	const start = Math.min(Math.max(0, options?.rowOffset ?? 0), items.length);
 	const end = Math.min(items.length, start + maxRows);
 	const shown = items.slice(start, end);
 
-	const colSet = new Set<string>();
-	for (const row of items.slice(0, 20)) {
-		for (const k of Object.keys(row)) colSet.add(k);
+	let cols: string[];
+	let totalColCount: number;
+	if (precomputedCols) {
+		const mergedSet = new Set(precomputedCols.cols);
+		if (precomputedCols.totalCols > precomputedCols.cols.length) {
+			for (const row of shown) {
+				for (const k of Object.keys(row)) {
+					if (mergedSet.size >= MAX_JSON_TABLE_COLS) break;
+					mergedSet.add(k);
+				}
+			}
+		}
+		cols = Array.from(mergedSet).slice(0, MAX_JSON_TABLE_COLS);
+		totalColCount = Math.max(precomputedCols.totalCols, mergedSet.size);
+	} else {
+		const fallback = collectJsonArrayColumns(items);
+		cols = fallback.cols;
+		totalColCount = fallback.totalCols;
 	}
-	for (const row of shown) {
-		for (const k of Object.keys(row)) colSet.add(k);
-	}
-	const cols = Array.from(colSet).slice(0, 64);
 	if (cols.length === 0) return '';
 
 	const thead = `<thead><tr><th class="row-idx">#</th>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead>`;
@@ -1815,8 +2148,8 @@ function renderJsonArrayTable(
 	if (start > 0 || end < items.length) {
 		notes.push(`Showing rows ${start + 1}–${end} of ${items.length} loaded record(s)`);
 	}
-	if (colSet.size > cols.length) {
-		notes.push(`Showing first ${cols.length} of ${colSet.size} columns in table — expand the JSON tree below for all fields`);
+	if (totalColCount > cols.length) {
+		notes.push(`Showing first ${cols.length} of ${totalColCount} columns in table — expand the JSON tree below for all fields`);
 	}
 	const noteHtml =
 		notes.length > 0 ? `<div class="truncate-note">${escapeHtml(notes.join(' · '))}</div>` : '';
@@ -1885,21 +2218,34 @@ function extractCompleteJsonArrayPrefix(raw: string): unknown[] | null {
 function renderJsonPayloadHtml(
 	parsed: unknown,
 	recoveredFromTruncated = false,
-	options?: PreviewRenderOptions
+	options?: PreviewRenderOptions,
+	precomputed?: { isObjArray?: boolean; cols?: string[]; totalCols?: number }
 ): string {
+	const isObjArray =
+		precomputed?.isObjArray ??
+		(Array.isArray(parsed) &&
+			parsed.length > 0 &&
+			parsed.every((item) => item && typeof item === 'object' && !Array.isArray(item)));
+
+	const colSuffix =
+		isObjArray && precomputed?.totalCols ? ` · ${precomputed.totalCols} column(s)` : '';
 	const summaryText = Array.isArray(parsed)
-		? `ARRAY · ${parsed.length}${recoveredFromTruncated ? '+' : ''} record(s)`
+		? `ARRAY · ${parsed.length}${recoveredFromTruncated ? '+' : ''} record(s)${colSuffix}`
 		: typeof parsed === 'object' && parsed !== null
 			? `OBJECT · ${Object.keys(parsed).length} key(s)`
 			: typeof parsed;
 
-	const isObjArray =
-		Array.isArray(parsed) &&
-		parsed.length > 0 &&
-		parsed.every((item) => item && typeof item === 'object' && !Array.isArray(item));
-
 	const tableBlock = isObjArray
-		? renderJsonArrayTable(parsed as Record<string, unknown>[], options)
+		? renderJsonArrayTable(
+				parsed as Record<string, unknown>[],
+				options,
+				precomputed?.cols
+					? {
+							cols: precomputed.cols,
+							totalCols: precomputed.totalCols ?? precomputed.cols.length
+						}
+					: undefined
+			)
 		: '';
 	const maxTreeItems = Math.max(1, options?.maxTreeItems ?? DEFAULT_PREVIEW_TREE_ITEMS);
 	const rootOffset = Math.max(0, options?.rowOffset ?? 0);
@@ -1909,7 +2255,7 @@ function renderJsonPayloadHtml(
 	const pillClass = recoveredFromTruncated ? 'csv-pill' : 'json-pill';
 	const header = `<div class="preview-header"><span class="preview-pill ${pillClass}">${pillLabel}</span><span class="meta-text">${summaryText}</span></div>`;
 	const truncatedNote = recoveredFromTruncated
-		? `<div class="truncate-note">Loaded ${Array.isArray(parsed) ? parsed.length : 1} complete record(s) from the 512 KB initial slice — load full preview or Download for the complete JSON file.</div>`
+		? `<div class="truncate-note">Loaded ${Array.isArray(parsed) ? parsed.length : 1} complete record(s) from initial preview slice — load all records or Download for the complete JSON file.</div>`
 		: '';
 
 	if (tableBlock) {
@@ -1918,30 +2264,7 @@ function renderJsonPayloadHtml(
 	return `${header}<div class="tree-box">${treeHtml}</div>${truncatedNote}`;
 }
 
-function renderJsonPreviewHtml(
-	raw: string,
-	isTruncated = false,
-	options?: PreviewRenderOptions
-): string {
-	const parsedRes = parseJsonPreviewData(raw, isTruncated);
-	if (parsedRes.ok) {
-		return renderJsonPayloadHtml(parsedRes.parsed, parsedRes.recoveredFromTruncated, options);
-	}
-	if (parsedRes.recoveredTruncated) {
-		return `<div class="preview-header"><span class="preview-pill csv-pill">TRUNCATED PREVIEW</span><span class="meta-text">${escapeHtml(parsedRes.error)}</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
-	}
-	return `<div class="preview-header"><span class="preview-pill err-pill">INVALID JSON</span><span class="meta-text err-text">${escapeHtml(parsedRes.error)}</span></div><pre class="code-fallback">${escapeHtml(raw)}</pre>`;
-}
-
-export function buildPreviewSrcDoc(
-	content: string,
-	darkCanvas: boolean,
-	forcedFormat: FormatSelector = 'auto',
-	isTruncated = false,
-	options?: PreviewRenderOptions
-): string {
-	const format = detectContentFormat(content, forcedFormat);
-	const analysis = analyzeCsvJsonContent(content, forcedFormat);
+function buildPreviewThemeCss(darkCanvas: boolean): string {
 	const themeBg = darkCanvas ? '#081022' : '#ffffff';
 	const themeFg = darkCanvas ? '#e2e8f0' : '#0f172a';
 	const mutedFg = darkCanvas ? '#94a3b8' : '#64748b';
@@ -1951,7 +2274,7 @@ export function buildPreviewSrcDoc(
 	const zebra = darkCanvas ? 'rgba(30, 41, 59, 0.35)' : '#f8fafc';
 	const border = darkCanvas ? 'rgba(148, 163, 184, 0.18)' : '#e2e8f0';
 
-	const baseCss = `<style>
+	return `<style>
 		*, *::before, *::after { box-sizing: border-box; }
 		html, body {
 			margin: 0;
@@ -2150,20 +2473,62 @@ export function buildPreviewSrcDoc(
 			font-family: 'JetBrains Mono', ui-monospace, monospace;
 		}
 	</style>`;
+}
 
-	if (!content.trim()) {
+export function renderParsedPreviewSrcDoc(
+	dataset: ParsedPreviewDataset,
+	darkCanvas: boolean,
+	options?: PreviewRenderOptions
+): string {
+	const baseCss = buildPreviewThemeCss(darkCanvas);
+
+	if (dataset.empty) {
 		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><p class="empty-msg">Buffer empty — pick a template or enter valid JSON / CSV data.</p></body></html>`;
 	}
 
-	if (!analysis.valid && analysis.formatLabel === 'UNSUPPORTED FORMAT') {
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-header"><span class="preview-pill err-pill">UNSUPPORTED FORMAT</span><span class="meta-text err-text">Only CSV (.csv) and JSON (.json) are allowed</span></div><pre class="code-fallback">${escapeHtml(content)}</pre></body></html>`;
+	if (dataset.unsupportedMarkup) {
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-header"><span class="preview-pill err-pill">UNSUPPORTED FORMAT</span><span class="meta-text err-text">Only CSV (.csv) and JSON (.json) are allowed</span></div><pre class="code-fallback">${escapeHtml(dataset.rawSnippet)}</pre></body></html>`;
 	}
 
-	if (format.kind === 'csv') {
-		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderCsvPreviewHtml(content, isTruncated, options)}</body></html>`;
+	if (dataset.formatKind === 'csv') {
+		const bodyHtml = renderCsvTableFromParsed(
+			dataset.csvHeaders ?? [],
+			dataset.csvRows ?? [],
+			dataset.recoveredFromTruncated,
+			options
+		);
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${bodyHtml}</body></html>`;
 	}
 
-	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${renderJsonPreviewHtml(content, isTruncated, options)}</body></html>`;
+	if (dataset.parseError !== undefined) {
+		const pillClass = dataset.recoveredFromTruncated ? 'csv-pill' : 'err-pill';
+		const pillLabel = dataset.recoveredFromTruncated ? 'TRUNCATED PREVIEW' : 'INVALID JSON';
+		const msgClass = dataset.recoveredFromTruncated ? 'meta-text' : 'meta-text err-text';
+		return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body><div class="preview-header"><span class="preview-pill ${pillClass}">${pillLabel}</span><span class="${msgClass}">${escapeHtml(dataset.parseError)}</span></div><pre class="code-fallback">${escapeHtml(dataset.rawSnippet)}</pre></body></html>`;
+	}
+
+	const jsonHtml = renderJsonPayloadHtml(
+		dataset.jsonParsed,
+		dataset.recoveredFromTruncated,
+		options,
+		{
+			isObjArray: dataset.jsonIsObjArray,
+			cols: dataset.jsonCols,
+			totalCols: dataset.jsonTotalCols
+		}
+	);
+	return `<!doctype html><html><head><meta charset="utf-8" />${baseCss}</head><body>${jsonHtml}</body></html>`;
+}
+
+export function buildPreviewSrcDoc(
+	content: string,
+	darkCanvas: boolean,
+	forcedFormat: FormatSelector = 'auto',
+	isTruncated = false,
+	options?: PreviewRenderOptions
+): string {
+	const dataset = parsePreviewDataset(content, forcedFormat, isTruncated);
+	return renderParsedPreviewSrcDoc(dataset, darkCanvas, options);
 }
 
 export function formatTimestamp(date = new Date()): string {
