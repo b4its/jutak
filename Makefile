@@ -1,7 +1,9 @@
 -include .env
 
+BIND_HOST     ?= 0.0.0.0
 FRONTEND_PORT ?= 3000
 BACKEND_PORT  ?= 8080
+LAN_IPS        = $(shell ip -4 -o addr show scope global 2>/dev/null | awk '$$2 !~ /^(lo|docker|br-|veth|virbr)/ {split($$4,a,"/"); print a[1]}')
 
 COMPOSE := $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose")
 
@@ -9,7 +11,7 @@ COMPOSE := $(shell docker compose version >/dev/null 2>&1 && echo "docker compos
 
 .PHONY: help up up-build up-fg down down-v build build-frontend build-backend \
         rebuild restart stop start ps status logs logs-frontend logs-backend \
-        health shell-frontend shell-backend test test-backend test-frontend \
+        health urls shell-frontend shell-backend test test-backend test-frontend \
         dev dev-frontend dev-backend clean clean-media
 
 help: ## Show available Makefile commands
@@ -20,16 +22,23 @@ help: ## Show available Makefile commands
 media-dirs:
 	@mkdir -p media
 
-up: media-dirs ## Start frontend and backend containers in background
-	$(COMPOSE) up -d
-	@printf "\nFrontend : http://localhost:%s\nBackend  : http://localhost:%s/api/health\n\n" "$(FRONTEND_PORT)" "$(BACKEND_PORT)"
+urls: ## Show local and LAN URLs reachable from other devices on the network
+	@printf "\nLocal Frontend : http://localhost:%s\n" "$(FRONTEND_PORT)"
+	@printf "Local Backend  : http://localhost:%s/api/health\n" "$(BACKEND_PORT)"
+	@for ip in $(LAN_IPS); do \
+		printf "LAN Frontend   : http://%s:%s\n" "$$ip" "$(FRONTEND_PORT)"; \
+		printf "LAN Backend    : http://%s:%s/api/health\n" "$$ip" "$(BACKEND_PORT)"; \
+	done
+	@printf "Bind Host      : %s (accessible to devices on the same network)\n\n" "$(BIND_HOST)"
 
-up-build: media-dirs ## Build images and start all containers in background
-	$(COMPOSE) up -d --build
-	@printf "\nFrontend : http://localhost:%s\nBackend  : http://localhost:%s/api/health\n\n" "$(FRONTEND_PORT)" "$(BACKEND_PORT)"
+up: media-dirs ## Build and start frontend and backend containers on all interfaces (LAN-accessible)
+	BIND_HOST="$(BIND_HOST)" $(COMPOSE) up -d --build
+	@$(MAKE) --no-print-directory urls
+
+up-build: up ## Alias for up (build images and start all containers in background)
 
 up-fg: media-dirs ## Start all containers in foreground (attached)
-	$(COMPOSE) up --build
+	BIND_HOST="$(BIND_HOST)" $(COMPOSE) up --build
 
 down: ## Stop and remove containers and network
 	$(COMPOSE) down --remove-orphans
@@ -72,13 +81,19 @@ logs-frontend: ## Follow frontend container logs
 logs-backend: ## Follow backend container logs
 	$(COMPOSE) logs -f --tail=100 backend
 
-health: ## Check health endpoints of backend and frontend
+health: ## Check health endpoints on localhost and detected LAN interfaces
 	@printf "Checking backend  (http://127.0.0.1:%s/api/health)... " "$(BACKEND_PORT)"
 	@curl -fsS "http://127.0.0.1:$(BACKEND_PORT)/api/health" && printf "\n"
 	@printf "Checking frontend (http://127.0.0.1:%s/)... " "$(FRONTEND_PORT)"
 	@curl -fsS -o /dev/null -w "HTTP %{http_code}\n" "http://127.0.0.1:$(FRONTEND_PORT)/"
 	@printf "Checking proxy    (http://127.0.0.1:%s/api/health)... " "$(FRONTEND_PORT)"
 	@curl -fsS "http://127.0.0.1:$(FRONTEND_PORT)/api/health" && printf "\n"
+	@for ip in $(LAN_IPS); do \
+		printf "Checking LAN FE   (http://%s:%s/)... " "$$ip" "$(FRONTEND_PORT)"; \
+		curl -fsS -o /dev/null -w "HTTP %{http_code}\n" "http://$$ip:$(FRONTEND_PORT)/"; \
+		printf "Checking LAN API  (http://%s:%s/api/health)... " "$$ip" "$(BACKEND_PORT)"; \
+		curl -fsS "http://$$ip:$(BACKEND_PORT)/api/health" && printf "\n"; \
+	done
 
 shell-frontend: ## Open shell inside frontend container
 	$(COMPOSE) exec frontend sh
@@ -97,8 +112,8 @@ test: test-backend test-frontend ## Run all backend and frontend checks
 dev-backend: media-dirs ## Run Rust backend locally without Docker
 	cd backend && JUTAK_MEDIA_DIR="$(CURDIR)/media" cargo run --release
 
-dev-frontend: media-dirs ## Run Vite dev server locally without Docker
-	cd frontend && pnpm dev
+dev-frontend: media-dirs ## Run Vite dev server on all interfaces without Docker
+	cd frontend && pnpm dev --host "$(BIND_HOST)"
 
 dev: dev-frontend ## Run full local dev stack (Vite auto-starts Rust backend)
 
