@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { getContext, onDestroy, onMount, tick } from 'svelte';
 	import CyberIcon from '#lib/components/CyberIcon.svelte';
+	import AttackArsenal from '#lib/components/AttackArsenal.svelte';
 	import type { ToastLevel } from '#lib/components/CyberToastStack.svelte';
 	import {
 		fetchMediaList,
@@ -855,6 +856,8 @@
 			</div>
 		</div>
 	</div>
+
+	<AttackArsenal targets={items} notify={notify} />
 
 	<div class="cyber-panel queue-panel">
 		<div class="cyber-panel-header">

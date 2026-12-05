@@ -57,6 +57,63 @@ export interface AttackProbeResult {
 	error: string | null;
 }
 
+export type AttackMode =
+	| 'http_get_flood'
+	| 'http_post_flood'
+	| 'slowloris'
+	| 'udp_flood'
+	| 'icmp_flood'
+	| 'syn_flood'
+	| 'dns_amplification'
+	| 'recon';
+
+export interface AttackRunOptions {
+	path?: string;
+	port?: number;
+	payload_bytes?: number;
+	random_ports?: boolean;
+	resolvers?: string[];
+	qtype?: number;
+	connections?: number;
+}
+
+export interface AttackRunRequest {
+	url: string;
+	mode: AttackMode;
+	duration_ms?: number;
+	concurrency?: number;
+	rate_limit?: number;
+	timeout_ms?: number;
+	options?: AttackRunOptions;
+}
+
+export interface ReconFinding {
+	kind: string;
+	severity: string;
+	detail: string;
+	url: string | null;
+	status: number | null;
+}
+
+export interface AttackRunResult {
+	ok: boolean;
+	mode: string;
+	url: string;
+	target_ip: string | null;
+	target_port: number;
+	duration_ms: number;
+	workers: number;
+	sent: number;
+	bytes_sent: number;
+	bytes_received: number;
+	errors: number;
+	rate_per_sec: number;
+	status_counts: Record<string, number>;
+	findings: ReconFinding[];
+	notes: string[];
+	error: string | null;
+}
+
 export interface AttackTargetsRequest {
 	session?: string;
 	include_merged?: boolean;
@@ -122,6 +179,22 @@ export async function probeAttackTarget(
 		throw new Error(await readApiError(res, 'Attack probe failed'));
 	}
 	return (await res.json()) as AttackProbeResult;
+}
+
+export async function runAttack(
+	request: AttackRunRequest,
+	signal?: AbortSignal
+): Promise<AttackRunResult> {
+	const res = await fetch('/api/attack/run', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(request),
+		signal
+	});
+	if (!res.ok) {
+		throw new Error(await readApiError(res, 'Attack run failed'));
+	}
+	return (await res.json()) as AttackRunResult;
 }
 
 export function verdictFromProbe(result: AttackProbeResult): AttackVerdict {
