@@ -9,7 +9,7 @@ COMPOSE := $(shell docker compose version >/dev/null 2>&1 && echo "docker compos
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up up-build up-fg down down-v build build-frontend build-backend \
+.PHONY: help ports up up-build up-fg down down-v build build-frontend build-backend \
         rebuild restart stop start ps status logs logs-frontend logs-backend \
         health urls shell-frontend shell-backend test test-backend test-frontend \
         dev dev-frontend dev-backend clean clean-media
@@ -22,6 +22,9 @@ help: ## Show available Makefile commands
 media-dirs:
 	@mkdir -p media
 
+ports: ## Pick unused host ports (removing stale jutak containers holding them) and save them to .env
+	@./scripts/select-ports.sh --update-env
+
 urls: ## Show local and LAN URLs reachable from other devices on the network
 	@printf "\nLocal Frontend : http://localhost:%s\n" "$(FRONTEND_PORT)"
 	@printf "Local Backend  : http://localhost:%s/api/health\n" "$(BACKEND_PORT)"
@@ -31,13 +34,13 @@ urls: ## Show local and LAN URLs reachable from other devices on the network
 	done
 	@printf "Bind Host      : %s (accessible to devices on the same network)\n\n" "$(BIND_HOST)"
 
-up: media-dirs ## Build and start frontend and backend containers on all interfaces (LAN-accessible)
+up: ports media-dirs ## Build and start frontend and backend containers on all interfaces (LAN-accessible)
 	BIND_HOST="$(BIND_HOST)" $(COMPOSE) up -d --build
 	@$(MAKE) --no-print-directory urls
 
 up-build: up ## Alias for up (build images and start all containers in background)
 
-up-fg: media-dirs ## Start all containers in foreground (attached)
+up-fg: ports media-dirs ## Start all containers in foreground (attached)
 	BIND_HOST="$(BIND_HOST)" $(COMPOSE) up --build
 
 down: ## Stop and remove containers and network
