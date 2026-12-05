@@ -92,7 +92,12 @@
 	const SHOULD_SEND = new Set(['http_get_flood', 'http_post_flood', 'slowloris']);
 	const USES_PORT = new Set(['udp_flood', 'syn_flood', 'slowloris']);
 
-	let url = $state('');
+	interface TargetRunEntry {
+		url: string;
+		result?: AttackRunResult;
+		error?: string;
+	}
+
 	let mode = $state<AttackMode>('http_get_flood');
 	let durationSec = $state(10);
 	let concurrency = $state(24);
@@ -107,14 +112,73 @@
 
 	let running = $state(false);
 	let error = $state<string | null>(null);
-	let result = $state<AttackRunResult | null>(null);
+	let progress = $state<{ completed: number; total: number; currentUrl: string } | null>(null);
+	let results = $state<TargetRunEntry[]>([]);
 	let controller: AbortController | null = null;
 
 	const meta = $derived(MODES.find((item) => item.value === mode) ?? MODES[0]);
 	const needsRaw = $derived(Boolean(meta.needsRaw));
 	const usesPort = $derived(USES_PORT.has(mode));
 	const showPayload = $derived(mode === 'udp_flood' || mode === 'icmp_flood');
-	const uniqueTargets = $derived(targets.slice(0, 400));
+	const queueTargets = $derived.by(() => {
+		const seen = new Set<string>();
+		const list: AttackTargetInfo[] = [];
+		for (const item of targets) {
+			const trimmed = item.url.trim();
+			if (!trimmed || seen.has(trimmed)) continue;
+			seen.add(trimmed);
+			list.push(item);
+		}
+		return list;
+	});
+
+	const summary = $derived.by(() => {
+		let sent = 0;
+		let bytesSent = 0;
+		let bytesReceived = 0;
+		let errors = 0;
+		let okCount = 0;
+		let failCount = 0;
+		let rateSum = 0;
+		let rateCount = 0;
+		const statusCounts: Record<string, number> = {};
+		const findings: Array<AttackRunResult['findings'][number] & { targetUrl: string }> = [];
+
+		for (const entry of results) {
+			if (!entry.result) {
+				failCount += 1;
+				errors += 1;
+				continue;
+			}
+			const r = entry.result;
+			sent += r.sent;
+			bytesSent += r.bytes_sent;
+			bytesReceived += r.bytes_received;
+			errors += r.errors;
+			rateSum += r.rate_per_sec;
+			rateCount += 1;
+			if (r.ok) okCount += 1;
+			else failCount += 1;
+			for (const [status, count] of Object.entries(r.status_counts)) {
+				statusCounts[status] = (statusCounts[status] ?? 0) + count;
+			}
+			for (const f of r.findings) {
+				findings.push({ ...f, targetUrl: entry.url });
+			}
+		}
+
+		return {
+			sent,
+			bytesSent,
+			bytesReceived,
+			errors,
+			okCount,
+			failCount,
+			avgRate: rateCount > 0 ? Math.round(rateSum / rateCount) : 0,
+			statusCounts,
+			findings
+		};
+	});
 
 	function applyMode(next: AttackMode) {
 		mode = next;
@@ -125,7 +189,8 @@
 			if (preset.payload) payloadBytes = preset.payload;
 		}
 		error = null;
-		result = null;
+		results = [];
+		progress = null;
 	}
 
 	function guessPort(raw: string): number {
@@ -137,22 +202,7 @@
 		}
 	}
 
-	async function execute() {
-		const target = url.trim();
-		if (!target) {
-			error = 'Isi URL target terlebih dahulu.';
-			return;
-		}
-		if (!/^https?:\/\//i.test(target) && !target.includes('.')) {
-			error = 'URL tidak valid.';
-			return;
-		}
-
-		running = true;
-		error = null;
-		result = null;
-		controller = new AbortController();
-
+	function buildOptions(): Record<string, unknown> {
 		const options: Record<string, unknown> = {};
 		if (pathOverride.trim()) options.path = pathOverride.trim();
 		if (usesPort && port) options.port = Number(port);
@@ -165,37 +215,67 @@
 				.filter(Boolean);
 			options.qtype = qtype;
 		}
+		return options;
+	}
+
+	async function execute() {
+		if (queueTargets.length === 0) {
+			error = 'Attack Queue kosong. Klik SCAN TARGETS terlebih dahulu.';
+			return;
+		}
+
+		running = true;
+		error = null;
+		results = [];
+		progress = { completed: 0, total: queueTargets.length, currentUrl: queueTargets[0].url };
+		controller = new AbortController();
+
+		const options = buildOptions();
 
 		try {
-			const response = await runAttack(
-				{
-					url: target,
-					mode,
-					duration_ms: Math.round(durationSec * 1000),
-					concurrency,
-					rate_limit: rateLimit > 0 ? rateLimit : undefined,
-					timeout_ms: timeoutMs,
-					options
-				},
-				controller.signal
-			);
-			result = response;
-			if (response.ok) {
+			for (let i = 0; i < queueTargets.length; i += 1) {
+				if (controller.signal.aborted) break;
+				const target = queueTargets[i];
+				progress = { completed: i, total: queueTargets.length, currentUrl: target.url };
+
+				try {
+					const response = await runAttack(
+						{
+							url: target.url,
+							mode,
+							duration_ms: Math.round(durationSec * 1000),
+							concurrency,
+							rate_limit: rateLimit > 0 ? rateLimit : undefined,
+							timeout_ms: timeoutMs,
+							options
+						},
+						controller.signal
+					);
+					results = [...results, { url: target.url, result: response }];
+				} catch (err) {
+					if (controller.signal.aborted) break;
+					const message = err instanceof Error ? err.message : 'Run gagal.';
+					results = [...results, { url: target.url, error: message }];
+				}
+
+				progress = { completed: i + 1, total: queueTargets.length, currentUrl: target.url };
+			}
+
+			if (controller.signal.aborted) {
+				notify(
+					'info',
+					'DIHENTIKAN',
+					`${meta.label} dihentikan (${results.length}/${queueTargets.length} target).`
+				);
+			} else if (summary.okCount > 0) {
 				notify(
 					'success',
-					'MODE SELESAI',
-					`${meta.label}: ${response.sent.toLocaleString('id-ID')} paket · ${response.rate_per_sec}/s`
+					'ARSENAL SELESAI',
+					`${meta.label}: ${summary.okCount}/${queueTargets.length} target · ${summary.sent.toLocaleString('id-ID')} paket`
 				);
 			} else {
-				error = response.notes.join(' ') || response.error || 'Run gagal.';
-				notify('warning', 'MODE GAGAL', error);
-			}
-		} catch (err) {
-			if (controller.signal.aborted) {
-				notify('info', 'DIHENTIKAN', `${meta.label} dihentikan.`);
-			} else {
-				error = err instanceof Error ? err.message : 'Run gagal.';
-				notify('error', 'MODE ERROR', error);
+				error = `Semua ${queueTargets.length} target gagal dijalankan.`;
+				notify('warning', 'ARSENAL GAGAL', error);
 			}
 		} finally {
 			running = false;
@@ -240,22 +320,26 @@
 
 		<p class="mode-blurb mono">{meta.blurb}</p>
 
-		<label class="field">
-			<span class="field-label mono">TARGET URL</span>
-			<input
-				class="cyber-input mono"
-				list="arsenal-targets"
-				bind:value={url}
-				placeholder="https://target.example/path"
-				disabled={running}
-				spellcheck="false"
-			/>
-			<datalist id="arsenal-targets">
-				{#each uniqueTargets as target (target.id)}
-					<option value={target.url}>{target.registered_domain}</option>
-				{/each}
-			</datalist>
-		</label>
+		<div class="field">
+			<span class="field-label mono">TARGET URL (ATTACK QUEUE · {queueTargets.length})</span>
+			{#if queueTargets.length === 0}
+				<div class="queue-targets-empty mono">
+					Belum ada target di Attack Queue. Klik SCAN TARGETS terlebih dahulu.
+				</div>
+			{:else}
+				<div class="queue-targets-box mono" aria-label="Target URL dari Attack Queue">
+					{#each queueTargets as target, index (target.id)}
+						<div
+							class="queue-target-row"
+							class:active={running && progress?.currentUrl === target.url}
+						>
+							<span class="queue-target-idx">{index + 1}.</span>
+							<span class="queue-target-url">{target.url}</span>
+						</div>
+					{/each}
+				</div>
+			{/if}
+		</div>
 
 		<div class="param-grid">
 			<label class="field">
@@ -312,7 +396,7 @@
 						min="1"
 						max="65535"
 						bind:value={port}
-						placeholder={String(guessPort(url))}
+						placeholder={String(guessPort(queueTargets[0]?.url ?? ''))}
 						disabled={running}
 					/>
 				</label>
@@ -380,12 +464,23 @@
 					<span>STOP</span>
 				</button>
 			{:else}
-				<button type="button" class="cyber-btn cyber-btn-primary" onclick={execute}>
+				<button
+					type="button"
+					class="cyber-btn cyber-btn-primary"
+					onclick={execute}
+					disabled={queueTargets.length === 0}
+				>
 					<CyberIcon name="play" size={14} />
-					<span>EXECUTE</span>
+					<span>EXECUTE ({queueTargets.length})</span>
 				</button>
 			{/if}
-			<span class="hint mono">hanya satu run aktif per tab</span>
+			{#if running && progress}
+				<span class="hint mono">
+					menyerang {progress.completed}/{progress.total}: {progress.currentUrl}
+				</span>
+			{:else}
+				<span class="hint mono">menyerang semua target di Attack Queue secara berurutan</span>
+			{/if}
 		</div>
 
 		{#if error}
@@ -395,42 +490,75 @@
 			</div>
 		{/if}
 
-		{#if result}
+		{#if results.length > 0}
 			<div class="result-block">
 				<div class="result-head mono">
-					<span>{result.mode} → {result.target_ip ?? '?'}:{result.target_port}</span>
-					<strong class:bad={!result.ok}>{result.ok ? 'OK' : 'GAGAL'}</strong>
+					<span>{meta.label} · {results.length}/{queueTargets.length} target</span>
+					<strong class:bad={summary.okCount === 0}>
+						{summary.okCount} OK · {summary.failCount} GAGAL
+					</strong>
 				</div>
 
 				<div class="metrics">
-					<div><span class="mono">TERKIRIM</span><strong>{result.sent.toLocaleString('id-ID')}</strong></div>
-					<div><span class="mono">RATE/S</span><strong>{result.rate_per_sec}</strong></div>
-					<div><span class="mono">BYTE OUT</span><strong>{formatBytes(result.bytes_sent)}</strong></div>
-					<div><span class="mono">BYTE IN</span><strong>{formatBytes(result.bytes_received)}</strong></div>
-					<div><span class="mono">ERROR</span><strong>{result.errors.toLocaleString('id-ID')}</strong></div>
+					<div><span class="mono">TERKIRIM</span><strong>{summary.sent.toLocaleString('id-ID')}</strong></div>
+					<div><span class="mono">AVG RATE/S</span><strong>{summary.avgRate}</strong></div>
+					<div><span class="mono">BYTE OUT</span><strong>{formatBytes(summary.bytesSent)}</strong></div>
+					<div><span class="mono">BYTE IN</span><strong>{formatBytes(summary.bytesReceived)}</strong></div>
+					<div><span class="mono">ERROR</span><strong>{summary.errors.toLocaleString('id-ID')}</strong></div>
 				</div>
 
-				{#if Object.keys(result.status_counts).length > 0}
+				{#if Object.keys(summary.statusCounts).length > 0}
 					<div class="status-row mono">
-						{#each Object.entries(result.status_counts) as [status, count] (status)}
+						{#each Object.entries(summary.statusCounts) as [status, count] (status)}
 							<span class="status-tag">{status} × {count}</span>
 						{/each}
 					</div>
 				{/if}
 
-				{#each result.notes as note}
-					<p class="result-note mono">{note}</p>
-				{/each}
+				<ul class="target-results">
+					{#each results as entry (entry.url)}
+						<li class="target-result-item" class:bad={!entry.result?.ok}>
+							<div class="target-result-head mono">
+								<span class="target-result-url">
+									{entry.url}
+									{#if entry.result}
+										({entry.result.target_ip ?? '?'}:{entry.result.target_port})
+									{/if}
+								</span>
+								{#if entry.result}
+									<span class="target-result-stat">
+										{entry.result.sent.toLocaleString('id-ID')} pkt · {entry.result.rate_per_sec}/s ·
+										<strong class:bad={!entry.result.ok}>{entry.result.ok ? 'OK' : 'GAGAL'}</strong>
+									</span>
+								{:else}
+									<strong class="bad">ERROR</strong>
+								{/if}
+							</div>
+							{#if entry.error}
+								<p class="result-note mono">{entry.error}</p>
+							{:else if entry.result?.notes.length}
+								{#each entry.result.notes as note}
+									<p class="result-note mono">{note}</p>
+								{/each}
+							{/if}
+						</li>
+					{/each}
+				</ul>
 
-				{#if result.findings.length > 0}
+				{#if summary.findings.length > 0}
 					<ul class="findings">
-						{#each result.findings as finding}
+						{#each summary.findings as finding}
 							<li class="sev-{finding.severity}">
 								<span class="finding-kind mono">{finding.kind}{finding.status ? ` · ${finding.status}` : ''}</span>
 								<span>{finding.detail}</span>
-								{#if finding.url}
-									<a class="finding-url mono" href={finding.url} target="_blank" rel="noreferrer noopener">
-										{finding.url}
+								{#if finding.url || finding.targetUrl}
+									<a
+										class="finding-url mono"
+										href={finding.url ?? finding.targetUrl}
+										target="_blank"
+										rel="noreferrer noopener"
+									>
+										{finding.url ?? finding.targetUrl}
 									</a>
 								{/if}
 							</li>
@@ -493,6 +621,81 @@
 		margin: 0 0 0.8rem;
 		font-size: 0.72rem;
 		color: var(--text-dim, #7d9bbd);
+	}
+
+	.queue-targets-empty {
+		padding: 0.55rem 0.7rem;
+		border: 1px dashed var(--border-dim, #1e3a5f);
+		background: rgba(6, 12, 22, 0.55);
+		font-size: 0.74rem;
+		color: var(--text-dim, #7d9bbd);
+	}
+
+	.queue-targets-box {
+		max-height: 120px;
+		overflow-y: auto;
+		border: 1px solid var(--border-dim, #1e3a5f);
+		background: var(--bg-subpanel, #0b1220);
+		padding: 0.35rem 0.55rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.2rem;
+	}
+
+	.queue-target-row {
+		display: flex;
+		gap: 0.45rem;
+		font-size: 0.73rem;
+		line-height: 1.35;
+		color: var(--text-main, #cfe7ff);
+		word-break: break-all;
+	}
+
+	.queue-target-row.active {
+		color: var(--accent-cyan, #22d3ee);
+	}
+
+	.queue-target-idx {
+		opacity: 0.55;
+		flex-shrink: 0;
+	}
+
+	.target-results {
+		list-style: none;
+		padding: 0;
+		margin: 0.65rem 0 0;
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		max-height: 220px;
+		overflow-y: auto;
+	}
+
+	.target-result-item {
+		border: 1px solid var(--border-dim, #1e3a5f);
+		padding: 0.35rem 0.5rem;
+		background: rgba(11, 18, 32, 0.6);
+	}
+
+	.target-result-head {
+		display: flex;
+		justify-content: space-between;
+		gap: 0.6rem;
+		font-size: 0.7rem;
+		word-break: break-all;
+	}
+
+	.target-result-stat {
+		flex-shrink: 0;
+	}
+
+	.target-result-stat strong {
+		color: var(--accent-cyan, #22d3ee);
+	}
+
+	.target-result-stat strong.bad,
+	.target-result-head strong.bad {
+		color: #f87171;
 	}
 
 	.param-grid {
