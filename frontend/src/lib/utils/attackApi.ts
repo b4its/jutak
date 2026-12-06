@@ -4,7 +4,8 @@ export type AttackItemStatus =
 	| 'attacking'
 	| 'success'
 	| 'blocked'
-	| 'failed';
+	| 'failed'
+	| 'down';
 
 export type AttackVerdict = 'alive' | 'blocked' | 'dead' | 'network' | 'invalid';
 
