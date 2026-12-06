@@ -13,19 +13,46 @@ JUTAK Data Studio untuk preprocessing dataset CSV/JSON dan menyerang target yang
 
 ### Hybrid Assault (Attack Queue)
 
-Antrian `/attack` bekerja **per link**: setiap target menerima seluruh vektor
-(UDP, SYN, ICMP, DNS amplification, TCP connect, TLS handshake, Slowloris,
-HTTP GET/POST, recon, shell hunt) secara paralel dalam satu siklus, lalu
-di-probe. Bila target masih hidup, beban **dieskalasi** tiap siklus (durasi dan
-concurrency naik hingga batas 128 worker/vektor) dan siklus diulang sampai
-batas `SIKLUS MAKS` atau target dinyatakan `LUMPUH`.
+Antrian `/attack` bekerja **per link** dan seluruh siklus serangan dijalankan
+oleh backend melalui `POST /api/attack/assault`. Setiap target menerima seluruh
+vektor (UDP, SYN, ICMP, DNS amplification, TCP connect, TLS handshake,
+Slowloris, HTTP GET/POST) secara paralel dalam satu siklus, lalu di-probe.
 
-`LUMPUH` hanya diputuskan setelah **dua probe berturut-turut** gagal/kembali
-5xx, sehingga timeout sesaat tidak menghentikan serangan terlalu cepat.
-Progress per record menampilkan siklus, jumlah vektor selesai, persentase, dan
-shell yang berhasil diverifikasi. Preset **TANPA AMPUN** memakai
-3 detik × 16 siklus × 96 concurrency tanpa jeda. `shell_hunt` hanya dijalankan
-sekali per link (siklus pertama) karena melibatkan upload.
+Bila target masih hidup, beban **dieskalasi** tiap siklus (durasi dan
+concurrency naik hingga 15 detik dan 128 worker/vektor). Assault berhenti saat
+target dinyatakan `LUMPUH`, target membalas blokir, atau budget waktu habis
+(maksimal 9 menit; default 5 menit). `LUMPUH` hanya diputuskan setelah **dua
+probe berturut-turut** gagal/kembali 5xx, sehingga timeout sesaat tidak
+menghentikan serangan terlalu cepat.
+
+Setelah target dinyatakan lumpuh, backend menjalankan **fase tahan** (default
+8 detik, dapat diatur) yang terus menghantam jalur L7/TCP lalu memprobe ulang.
+Bila target sempat pulih, siklus assault dilanjutkan; bila tetap lumpuh, target
+dinyatakan selesai. Target yang masih hidup setelah satu assault penuh
+dimasukkan ke **putaran susulan** (maksimal 3 putaran) agar antrian terus
+menekan sampai lumpuh, bukan langsung menyerah. Progress per record menampilkan
+siklus, jumlah vektor selesai, persentase, putaran, dan shell yang berhasil
+diverifikasi.
+
+Preset **TANPA AMPUN** memakai 3 detik × 24 siklus × 96 concurrency, tanpa jeda,
+plus fase tahan 10 detik. Karena loop berjalan di backend, tab yang di-background
+atau event loop browser yang lambat tidak mengurangi tekanan serangan.
+
+### Shell Harvest (`POST /api/attack/run`, mode `shell_hunt`)
+
+Sebelum target dihantam, backend memindai halaman utama dan form upload:
+
+- Mengumpulkan **semua** field file dan hidden field (termasuk token CSRF),
+  lalu menyertakannya pada multipart upload.
+- Mencoba beberapa nama file (`jutak.php`, `jutak_shell.php`, `jutak.phtml`,
+  `jutak.php5`) dan content-type (`application/octet-stream`, `image/jpeg`,
+  `text/plain`) agar filter MIME/ekstensi yang longgar tetap lolos.
+- Mengunggah secara paralel ke form action dan endpoint upload umum, lalu
+  memverifikasi kandidat shell secara paralel dengan `GET ?c=`, `POST c=`,
+  `GET ?cmd=`, dan `POST cmd=`.
+- Memprobe direktori upload umum, termasuk `wp-content/uploads` dan variasi
+  tahun untuk WordPress. Hanya URL yang mengembalikan `JUTAK_SHELL_OK` yang
+  dilaporkan sebagai `web_shell`.
 
 ### Attack Arsenal (`POST /api/attack/run`)
 
