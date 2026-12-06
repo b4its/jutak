@@ -50,6 +50,20 @@
 			preset: { concurrency: 50, durationSec: 20 }
 		},
 		{
+			value: 'tcp_connect_flood',
+			label: 'TCP Connect Flood',
+			group: 'Layer 3/4',
+			blurb: 'Buka/tutup koneksi TCP secepat mungkin untuk memenuhi accept queue.',
+			preset: { concurrency: 48, durationSec: 10 }
+		},
+		{
+			value: 'tls_flood',
+			label: 'TLS Handshake Flood',
+			group: 'Layer 7',
+			blurb: 'Handshake TLS berulang memaksa CPU target menghitung kripto.',
+			preset: { concurrency: 24, durationSec: 10 }
+		},
+		{
 			value: 'udp_flood',
 			label: 'UDP Flood',
 			group: 'Layer 3/4',
@@ -86,11 +100,24 @@
 			group: 'Recon',
 			blurb: 'Probe non-destruktif: error SQLi, traversal, file sensitif.',
 			preset: { concurrency: 1, durationSec: 15 }
+		},
+		{
+			value: 'shell_hunt',
+			label: 'Shell Hunt (upload)',
+			group: 'Recon',
+			blurb: 'Deteksi form upload, unggah shell PHP kecil, verifikasi eksekusi.',
+			preset: { concurrency: 1, durationSec: 15 }
 		}
 	];
 
 	const SHOULD_SEND = new Set(['http_get_flood', 'http_post_flood', 'slowloris']);
-	const USES_PORT = new Set(['udp_flood', 'syn_flood', 'slowloris']);
+	const USES_PORT = new Set([
+		'udp_flood',
+		'syn_flood',
+		'slowloris',
+		'tcp_connect_flood',
+		'tls_flood'
+	]);
 
 	interface TargetRunEntry {
 		mode: AttackMode;

@@ -62,11 +62,14 @@ export type AttackMode =
 	| 'http_get_flood'
 	| 'http_post_flood'
 	| 'slowloris'
+	| 'tcp_connect_flood'
+	| 'tls_flood'
 	| 'udp_flood'
 	| 'icmp_flood'
 	| 'syn_flood'
 	| 'dns_amplification'
-	| 'recon';
+	| 'recon'
+	| 'shell_hunt';
 
 export interface AttackRunOptions {
 	path?: string;
@@ -111,6 +114,7 @@ export interface AttackRunResult {
 	rate_per_sec: number;
 	status_counts: Record<string, number>;
 	findings: ReconFinding[];
+	shells?: string[];
 	notes: string[];
 	error: string | null;
 }
