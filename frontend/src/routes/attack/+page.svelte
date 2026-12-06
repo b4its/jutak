@@ -27,6 +27,14 @@
 		type AttackVerdict,
 		type StoredAttackResult
 	} from '#lib/utils/attackApi.ts';
+	import {
+		buildAttackExportCsv,
+		buildAttackExportFilename,
+		buildAttackExportJson,
+		downloadAttackExport,
+		type AttackExportFormat,
+		type AttackExportSummary
+	} from '#lib/utils/attackExport.ts';
 
 	type QueueFilter = 'all' | 'queued' | 'running' | 'success' | 'blocked' | 'failed' | 'down';
 	type LogLevel = 'SYS' | 'SCAN' | 'QUEUE' | 'HIT' | 'WARN' | 'ERR';
@@ -856,6 +864,47 @@
 		notify('info', 'QUEUE CLEARED', 'Attack queue dikosongkan. Klik SCAN TARGETS untuk memuat ulang.', 3000);
 	}
 
+	function exportAttackResults(format: AttackExportFormat) {
+		if (items.length === 0) return;
+
+		const exportedAt = new Date().toISOString();
+		const summary: AttackExportSummary = {
+			total: counts.total,
+			queued: counts.queued,
+			running: counts.running,
+			alive: counts.success,
+			blocked: counts.blocked,
+			failed: counts.failed,
+			down: counts.down,
+			finished: finishedCount,
+			overall_progress: overallProgress,
+			alive_rate: aliveRate,
+			shells: shellCount
+		};
+		const content =
+			format === 'json'
+				? buildAttackExportJson(items, {
+						client_ip: clientIp || 'unknown',
+						exported_at: exportedAt,
+						phase: isRunning ? (isPaused ? 'paused' : 'running') : 'idle',
+						summary
+					})
+				: buildAttackExportCsv(items);
+		const filename = buildAttackExportFilename(format, clientIp, exportedAt);
+		downloadAttackExport(filename, content, format);
+
+		pushLog(
+			'SYS',
+			`Ekspor ${format.toUpperCase()} · ${items.length} target (${finishedCount} selesai) · ${filename}`
+		);
+		notify(
+			'success',
+			'HASIL SERANGAN DIEKSPOR',
+			`${items.length} target (${finishedCount} selesai) → ${filename}`,
+			4200
+		);
+	}
+
 	onMount(() => {
 		void loadSessions().then(() => loadTargets({ silent: true }));
 	});
@@ -1257,6 +1306,28 @@
 					<CyberIcon name="lock" size={11} />
 					ISOLATED {clientIp || '—'}
 				</span>
+				<div class="export-group" role="group" aria-label="Ekspor hasil serangan">
+					<button
+						type="button"
+						class="cyber-btn cyber-btn-ghost export-btn"
+						onclick={() => exportAttackResults('json')}
+						disabled={items.length === 0}
+						title="Unduh snapshot hasil serangan sebagai JSON (bisa dipakai saat antrian berjalan)"
+					>
+						<CyberIcon name="download" size={13} />
+						<span>EXPORT JSON</span>
+					</button>
+					<button
+						type="button"
+						class="cyber-btn cyber-btn-ghost export-btn"
+						onclick={() => exportAttackResults('csv')}
+						disabled={items.length === 0}
+						title="Unduh snapshot hasil serangan sebagai CSV (bisa dipakai saat antrian berjalan)"
+					>
+						<CyberIcon name="download" size={13} />
+						<span>EXPORT CSV</span>
+					</button>
+				</div>
 				<button
 					type="button"
 					class="cyber-btn cyber-btn-danger clear-queue-btn"
@@ -1539,7 +1610,15 @@
 		gap: 0.45rem;
 	}
 
-	.clear-queue-btn {
+	.export-group {
+		display: inline-flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+
+	.clear-queue-btn,
+	.export-btn {
 		padding: 0.28rem 0.6rem;
 		font-size: 0.68rem;
 		min-height: 0;
