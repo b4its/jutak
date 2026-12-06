@@ -119,6 +119,23 @@ export interface ParallelUploadProgress {
 	savedPaths: string[];
 	savedFiles: RustStoredFileMeta[];
 	errors: string[];
+	currentFileName?: string;
+	currentChunk?: number;
+	totalChunks?: number;
+}
+
+interface RustUploadChunkResponse {
+	ok: boolean;
+	completed: boolean;
+	client_ip: string;
+	session: string;
+	session_number: number;
+	chunk_index: number;
+	total_chunks: number;
+	chunk_bytes: number;
+	total_received_bytes: number;
+	target_dir: string;
+	file?: RustStoredFileMeta | null;
 }
 
 export interface MediaEntryInfo {
@@ -804,6 +821,88 @@ export async function allocateUploadSession(
 	return (await res.json()) as RustUploadSessionResponse;
 }
 
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const UPLOAD_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
+
+function makeChunkUploadId(): string {
+	if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+		return crypto.randomUUID().replace(/[^a-zA-Z0-9_-]/g, '');
+	}
+	return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function postChunkWithProgress(
+	url: string,
+	formData: FormData,
+	chunkSize: number,
+	signal: AbortSignal | undefined,
+	onLoaded: (loadedBytes: number) => void
+): Promise<RustUploadChunkResponse> {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new DOMException('Upload cancelled by user', 'AbortError'));
+			return;
+		}
+
+		const xhr = new XMLHttpRequest();
+		xhr.open('POST', url, true);
+		xhr.responseType = 'text';
+
+		const onAbort = () => {
+			xhr.abort();
+			reject(new DOMException('Upload cancelled by user', 'AbortError'));
+		};
+		signal?.addEventListener('abort', onAbort, { once: true });
+
+		const cleanup = () => {
+			signal?.removeEventListener('abort', onAbort);
+		};
+
+		xhr.upload.onprogress = (event) => {
+			const loaded = event.lengthComputable
+				? Math.min(chunkSize, event.loaded)
+				: Math.min(chunkSize, event.loaded || 0);
+			onLoaded(loaded);
+		};
+
+		xhr.onload = () => {
+			cleanup();
+			const raw = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+			if (xhr.status >= 200 && xhr.status < 300) {
+				try {
+					resolve(JSON.parse(raw) as RustUploadChunkResponse);
+				} catch {
+					reject(new Error(`Invalid JSON response from chunk upload (HTTP ${xhr.status})`));
+				}
+				return;
+			}
+			let detail = raw.trim();
+			if (detail.startsWith('{')) {
+				try {
+					const parsed = JSON.parse(detail) as { error?: unknown; message?: unknown };
+					if (typeof parsed.error === 'string' && parsed.error.trim()) detail = parsed.error.trim();
+					else if (typeof parsed.message === 'string' && parsed.message.trim()) detail = parsed.message.trim();
+				} catch {
+					// keep raw
+				}
+			}
+			reject(new Error(detail || xhr.statusText || `Chunk upload failed (HTTP ${xhr.status})`));
+		};
+
+		xhr.onerror = () => {
+			cleanup();
+			reject(new Error('Network error during chunk upload'));
+		};
+
+		xhr.onabort = () => {
+			cleanup();
+			reject(new DOMException('Upload cancelled by user', 'AbortError'));
+		};
+
+		xhr.send(formData);
+	});
+}
+
 export async function uploadFilesInParallel(
 	items: AttachedFileItem[],
 	session?: string,
@@ -813,7 +912,14 @@ export async function uploadFilesInParallel(
 		onProgress?: (progress: ParallelUploadProgress) => void;
 	}
 ): Promise<ParallelUploadProgress> {
-	const batches = createUploadBatches(items);
+	const smallItems = items.filter((item) => item.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES);
+	const largeItems = items.filter((item) => item.size > CHUNKED_UPLOAD_THRESHOLD_BYTES);
+	const batches = createUploadBatches(smallItems);
+	const totalChunksCount = largeItems.reduce(
+		(acc, item) => acc + Math.max(1, Math.ceil(item.size / UPLOAD_CHUNK_SIZE_BYTES)),
+		0
+	);
+	const totalBatches = batches.length + totalChunksCount;
 	const totalFiles = items.length;
 	const totalBytes = items.reduce((acc, f) => acc + f.size, 0);
 	const concurrency = Math.max(1, Math.min(options?.concurrency ?? 6, batches.length || 1));
@@ -837,31 +943,38 @@ export async function uploadFilesInParallel(
 	let completedBatches = 0;
 	let targetDir = '';
 	let stoppedUnreachable = false;
+	let currentFileName: string | undefined;
+	let currentChunk: number | undefined;
+	let currentFileTotalChunks: number | undefined;
 	const typeSet = new Set<string>();
 	const savedPaths: string[] = [];
 	const savedFiles: RustStoredFileMeta[] = [];
 	const errors: string[] = [];
 
-	function emitProgress() {
+	function emitProgress(inFlightBytes = 0) {
+		const effectiveBytes = Math.min(totalBytes, uploadedBytes + inFlightBytes);
 		const elapsedSecs = Math.max((performance.now() - startedAt) / 1000, 0.001);
-		const throughputMbS = Math.round(((uploadedBytes / (1024 * 1024)) / elapsedSecs) * 100) / 100;
+		const throughputMbS = Math.round(((effectiveBytes / (1024 * 1024)) / elapsedSecs) * 100) / 100;
 		options?.onProgress?.({
 			clientIp: resolvedClientIp,
 			session: resolvedSession,
 			sessionNumber: resolvedSessionNumber,
 			uploadedFiles,
 			failedFiles,
-			uploadedBytes,
+			uploadedBytes: effectiveBytes,
 			totalFiles,
 			totalBytes,
 			completedBatches,
-			totalBatches: batches.length,
+			totalBatches,
 			throughputMbS,
 			targetDir,
 			typeDirs: Array.from(typeSet).sort(),
 			savedPaths: [...savedPaths],
 			savedFiles: [...savedFiles],
-			errors: [...errors]
+			errors: [...errors],
+			currentFileName,
+			currentChunk,
+			totalChunks: currentFileTotalChunks
 		});
 	}
 
@@ -956,7 +1069,101 @@ export async function uploadFilesInParallel(
 		}
 	}
 
-	await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+	if (batches.length > 0) {
+		await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+	}
+
+	if (!stoppedUnreachable && largeItems.length > 0) {
+		for (const item of largeItems) {
+			if (options?.signal?.aborted) {
+				throw new DOMException('Upload cancelled by user', 'AbortError');
+			}
+			const fileChunks = Math.max(1, Math.ceil(item.size / UPLOAD_CHUNK_SIZE_BYTES));
+			const uploadId = makeChunkUploadId();
+			const sendName = item.relativePath || item.name;
+			currentFileName = item.name;
+			currentFileTotalChunks = fileChunks;
+			let fileFailed = false;
+
+			for (let chunkIdx = 0; chunkIdx < fileChunks; chunkIdx += 1) {
+				if (options?.signal?.aborted) {
+					throw new DOMException('Upload cancelled by user', 'AbortError');
+				}
+				currentChunk = chunkIdx + 1;
+				const start = chunkIdx * UPLOAD_CHUNK_SIZE_BYTES;
+				const end = Math.min(item.size, start + UPLOAD_CHUNK_SIZE_BYTES);
+				const chunkBlob = item.file.slice(start, end);
+				const chunkBytes = end - start;
+
+				const formData = new FormData();
+				formData.append('chunk', chunkBlob, sendName);
+
+				const query = new URLSearchParams();
+				if (resolvedSession) query.set('session', resolvedSession);
+				query.set('upload_id', uploadId);
+				query.set('filename', sendName);
+				query.set('chunk_index', String(chunkIdx));
+				query.set('total_chunks', String(fileChunks));
+
+				try {
+					let lastEmitAt = 0;
+					const payload = await postChunkWithProgress(
+						`/api/upload/chunk?${query.toString()}`,
+						formData,
+						chunkBytes,
+						options?.signal,
+						(loadedBytes) => {
+							const now = performance.now();
+							if (now - lastEmitAt >= 120 || loadedBytes >= chunkBytes) {
+								lastEmitAt = now;
+								emitProgress(loadedBytes);
+							}
+						}
+					);
+
+					if (payload.client_ip) resolvedClientIp = payload.client_ip;
+					if (payload.session) resolvedSession = payload.session;
+					if (payload.session_number) resolvedSessionNumber = payload.session_number;
+					if (payload.target_dir) targetDir = payload.target_dir;
+
+					uploadedBytes += chunkBytes;
+					completedBatches += 1;
+
+					if (payload.completed && payload.file) {
+						uploadedFiles += 1;
+						const fmeta = payload.file;
+						if (fmeta.file_type) typeSet.add(fmeta.file_type);
+						if (fmeta.relative_path && savedPaths.length < 2000) {
+							savedPaths.push(fmeta.relative_path);
+						}
+						if (savedFiles.length < 2000) {
+							savedFiles.push(fmeta);
+						}
+					}
+					emitProgress();
+				} catch (err) {
+					if (err instanceof DOMException && err.name === 'AbortError') {
+						throw err;
+					}
+					fileFailed = true;
+					failedFiles += 1;
+					completedBatches += fileChunks - chunkIdx;
+					const msg = err instanceof Error ? err.message : 'Chunk upload failed';
+					if (errors.length < 30) {
+						errors.push(`${item.name} (chunk ${chunkIdx + 1}/${fileChunks}): ${msg.slice(0, 140)}`);
+					}
+					emitProgress();
+					break;
+				}
+			}
+
+			if (fileFailed) continue;
+		}
+	}
+
+	currentFileName = undefined;
+	currentChunk = undefined;
+	currentFileTotalChunks = undefined;
 
 	if (stoppedUnreachable) {
 		failedFiles = Math.max(failedFiles, totalFiles - uploadedFiles);
@@ -973,7 +1180,7 @@ export async function uploadFilesInParallel(
 		totalFiles,
 		totalBytes,
 		completedBatches,
-		totalBatches: batches.length,
+		totalBatches,
 		throughputMbS: Math.round(((uploadedBytes / (1024 * 1024)) / elapsedSecs) * 100) / 100,
 		targetDir,
 		typeDirs: Array.from(typeSet).sort(),

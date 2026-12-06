@@ -1841,11 +1841,13 @@
 							</button>
 						</div>
 
-						{#if uploadProgress && (isUploadingToRust || uploadProgress.completedBatches > 0)}
-							{@const savedPct =
-								uploadProgress.totalFiles > 0
-									? Math.round((uploadProgress.uploadedFiles / uploadProgress.totalFiles) * 100)
-									: 0}
+						{#if uploadProgress && (isUploadingToRust || uploadProgress.completedBatches > 0 || uploadProgress.uploadedBytes > 0)}
+							{@const bytePct =
+								uploadProgress.totalBytes > 0
+									? Math.min(100, Math.round((uploadProgress.uploadedBytes / uploadProgress.totalBytes) * 100))
+									: uploadProgress.totalFiles > 0
+										? Math.round((uploadProgress.uploadedFiles / uploadProgress.totalFiles) * 100)
+										: 0}
 							{@const allFailed =
 								!isUploadingToRust &&
 								uploadProgress.uploadedFiles === 0 &&
@@ -1853,21 +1855,32 @@
 							{@const hasPartialFail = uploadProgress.failedFiles > 0 && uploadProgress.uploadedFiles > 0}
 							<div class="upload-progress-box mono">
 								<div class="progress-meta">
-									<span>{uploadProgress.uploadedFiles} / {uploadProgress.totalFiles} Files</span>
+									<span>
+										{uploadProgress.uploadedFiles} / {uploadProgress.totalFiles} Files ·
+										{formatBytes(uploadProgress.uploadedBytes)} / {formatBytes(uploadProgress.totalBytes)}
+									</span>
 									<span>
 										{#if uploadProgress.failedFiles > 0}
-											{savedPct}% · {uploadProgress.failedFiles} failed
+											{bytePct}% · {uploadProgress.failedFiles} failed
 										{:else}
-											{savedPct}% · {uploadProgress.throughputMbS} MB/s
+											{bytePct}% · {uploadProgress.throughputMbS} MB/s
 										{/if}
 									</span>
 								</div>
+								{#if uploadProgress.currentChunk && uploadProgress.totalChunks}
+									<div class="progress-meta">
+										<span>
+											Chunk {uploadProgress.currentChunk}/{uploadProgress.totalChunks} ·
+											{uploadProgress.currentFileName ?? ''}
+										</span>
+									</div>
+								{/if}
 								<div class="progress-track">
 									<div
 										class="progress-fill"
 										class:progress-fill-error={allFailed}
 										class:progress-fill-warn={hasPartialFail}
-										style={`width: ${allFailed ? 100 : savedPct}%`}
+										style={`width: ${allFailed ? 100 : bytePct}%`}
 									></div>
 								</div>
 							</div>
