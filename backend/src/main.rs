@@ -12,7 +12,9 @@ use crate::merge::{
     MAX_PREVIEW_BYTES, MergeLinkAudit, MergeMode, MergeOptions, merge_files_blocking,
     truncate_utf8_preview,
 };
-use crate::storage::{MediaEntryInfo, MediaStorage, SessionInventoryInfo, StoredFileMeta};
+use crate::storage::{
+    ChunkStoreOutcome, MediaEntryInfo, MediaStorage, SessionInventoryInfo, StoredFileMeta,
+};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Multipart, Query, State};
 use axum::http::request::Parts;
@@ -140,6 +142,30 @@ struct UploadBatchResponse {
 #[derive(Deserialize)]
 struct UploadQuery {
     session: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UploadChunkQuery {
+    session: Option<String>,
+    upload_id: String,
+    filename: String,
+    chunk_index: usize,
+    total_chunks: usize,
+}
+
+#[derive(Serialize)]
+struct UploadChunkResponse {
+    ok: bool,
+    completed: bool,
+    client_ip: String,
+    session: String,
+    session_number: u64,
+    chunk_index: usize,
+    total_chunks: usize,
+    chunk_bytes: u64,
+    total_received_bytes: u64,
+    target_dir: String,
+    file: Option<StoredFileMeta>,
 }
 
 #[derive(Deserialize)]
@@ -349,6 +375,7 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/upload/session", post(allocate_upload_session_handler))
+        .route("/api/upload/chunk", post(upload_chunk_handler))
         .route("/api/upload", post(upload_handler))
         .route("/api/media", get(media_list_handler))
         .route(
@@ -571,6 +598,126 @@ async fn upload_handler(
         files,
         errors,
     }))
+}
+
+async fn upload_chunk_handler(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Query(query): Query<UploadChunkQuery>,
+    mut multipart: Multipart,
+) -> Result<Json<UploadChunkResponse>, (StatusCode, Json<ApiError>)> {
+    let requested_session = query
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (session, session_number, _) = state
+        .storage
+        .resolve_or_allocate_session(&client_ip, requested_session)
+        .await;
+
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                ok: false,
+                error: format!("Malformed chunk multipart stream: {e}"),
+            }),
+        )
+    })? {
+        let field_name = field.name().unwrap_or("");
+        if field_name != "chunk" && field_name != "file" && field_name != "files" {
+            continue;
+        }
+
+        let outcome = state
+            .storage
+            .store_upload_chunk(
+                &client_ip,
+                &session,
+                &query.upload_id,
+                &query.filename,
+                query.chunk_index,
+                query.total_chunks,
+                &mut field,
+            )
+            .await
+            .map_err(|err| {
+                let status = if err.contains("only CSV (.csv) and JSON (.json) files are allowed.") {
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE
+                } else if err.contains("Invalid") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                if query.chunk_index == 0 {
+                    // Best-effort rollback if first chunk failed before saving anything
+                    let storage = state.storage.clone();
+                    let ip = client_ip.clone();
+                    tokio::spawn(async move {
+                        storage.rollback_unused_session(&ip, session_number).await;
+                    });
+                }
+                (
+                    status,
+                    Json(ApiError {
+                        ok: false,
+                        error: err,
+                    }),
+                )
+            })?;
+
+        let target_dir = state
+            .storage
+            .root_dir
+            .join(&client_ip)
+            .join(&session)
+            .to_string_lossy()
+            .to_string();
+
+        return match outcome {
+            ChunkStoreOutcome::Partial {
+                chunk_index,
+                total_chunks,
+                chunk_bytes,
+                total_received_bytes,
+            } => Ok(Json(UploadChunkResponse {
+                ok: true,
+                completed: false,
+                client_ip,
+                session,
+                session_number,
+                chunk_index,
+                total_chunks,
+                chunk_bytes,
+                total_received_bytes,
+                target_dir,
+                file: None,
+            })),
+            ChunkStoreOutcome::Completed(meta) => Ok(Json(UploadChunkResponse {
+                ok: true,
+                completed: true,
+                client_ip,
+                session,
+                session_number,
+                chunk_index: query.chunk_index,
+                total_chunks: query.total_chunks,
+                chunk_bytes: meta.bytes,
+                total_received_bytes: meta.bytes,
+                target_dir,
+                file: Some(meta),
+            })),
+        };
+    }
+
+    Err((
+        StatusCode::BAD_REQUEST,
+        Json(ApiError {
+            ok: false,
+            error: "Missing 'chunk' field in multipart payload".to_string(),
+        }),
+    ))
 }
 
 async fn media_list_handler(

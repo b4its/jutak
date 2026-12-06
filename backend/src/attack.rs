@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 20_000;
 const MAX_PROBE_TIMEOUT_MS: u64 = 60_000;
 const MAX_TARGETS: usize = 5_000;
-const MAX_ATTACK_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ATTACK_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_URL_LEN: usize = 2_048;
 const MAX_REDIRECTS: usize = 6;
 

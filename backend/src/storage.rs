@@ -64,6 +64,17 @@ pub struct StoredFileMeta {
     pub sha256: String,
 }
 
+#[derive(Debug)]
+pub enum ChunkStoreOutcome {
+    Partial {
+        chunk_index: usize,
+        total_chunks: usize,
+        chunk_bytes: u64,
+        total_received_bytes: u64,
+    },
+    Completed(StoredFileMeta),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MediaEntryInfo {
     pub relative_path: String,
@@ -572,6 +583,184 @@ impl MediaStorage {
         }
 
         write_result
+    }
+
+    fn sanitize_upload_id(raw: &str) -> Result<String, String> {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect();
+        if cleaned.len() < 4 {
+            return Err("Invalid upload_id".to_string());
+        }
+        Ok(cleaned)
+    }
+
+    pub async fn store_upload_chunk(
+        &self,
+        client_ip: &str,
+        session: &str,
+        upload_id: &str,
+        raw_filename: &str,
+        chunk_index: usize,
+        total_chunks: usize,
+        field: &mut Field<'_>,
+    ) -> Result<ChunkStoreOutcome, String> {
+        if total_chunks == 0 || chunk_index >= total_chunks {
+            return Err(format!(
+                "Invalid chunk_index {chunk_index} for total_chunks {total_chunks}"
+            ));
+        }
+
+        let safe_ip = Self::sanitize_ip_dir(client_ip);
+        let safe_sesi = if Self::parse_sesi_number(session).is_some() {
+            session.trim().to_string()
+        } else {
+            "sesi1".to_string()
+        };
+        let safe_id = Self::sanitize_upload_id(upload_id)?;
+        let safe_rel = Self::sanitize_relative_path(raw_filename);
+        let file_type = Self::classify_type_dir(raw_filename, &safe_rel)?;
+
+        let chunk_dir = self.root_dir.join(".chunks").join(&safe_ip);
+        self.ensure_dir_cached(&chunk_dir)
+            .await
+            .map_err(|e| format!("Failed creating chunk staging directory: {e}"))?;
+        let part_path = chunk_dir.join(format!("{safe_id}.part"));
+
+        let _permit = self
+            .io_semaphore
+            .acquire()
+            .await
+            .map_err(|_| "Storage semaphore closed".to_string())?;
+
+        self.active_uploads.fetch_add(1, Ordering::Relaxed);
+        let append_res: Result<(u64, u64), String> = async {
+            let file = if chunk_index == 0 {
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&part_path)
+                    .await
+                    .map_err(|e| format!("Failed creating chunk staging file: {e}"))?
+            } else {
+                OpenOptions::new()
+                    .write(true)
+                    .append(true)
+                    .open(&part_path)
+                    .await
+                    .map_err(|e| format!("Chunk staging file missing (restart from chunk 0): {e}"))?
+            };
+
+            let mut writer = BufWriter::with_capacity(STREAM_WRITE_BUF_BYTES, file);
+            let mut chunk_bytes: u64 = 0;
+
+            loop {
+                match field.chunk().await {
+                    Ok(Some(bytes)) => {
+                        chunk_bytes += bytes.len() as u64;
+                        writer
+                            .write_all(&bytes)
+                            .await
+                            .map_err(|e| format!("Chunk disk write error: {e}"))?;
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(format!("Multipart chunk stream error: {e}")),
+                }
+            }
+
+            writer
+                .flush()
+                .await
+                .map_err(|e| format!("Chunk flush error: {e}"))?;
+
+            let meta = fs::metadata(&part_path)
+                .await
+                .map_err(|e| format!("Failed reading staged chunk size: {e}"))?;
+            Ok((chunk_bytes, meta.len()))
+        }
+        .await;
+        self.active_uploads.fetch_sub(1, Ordering::Relaxed);
+
+        let (chunk_bytes, total_received_bytes) = append_res?;
+
+        if chunk_index + 1 < total_chunks {
+            return Ok(ChunkStoreOutcome::Partial {
+                chunk_index,
+                total_chunks,
+                chunk_bytes,
+                total_received_bytes,
+            });
+        }
+
+        let type_dir = self.root_dir.join(&safe_ip).join(&safe_sesi).join(&file_type);
+        self.ensure_dir_cached(&type_dir)
+            .await
+            .map_err(|e| format!("Failed creating target directory: {e}"))?;
+
+        let hashed_filename = Self::generate_hashed_filename(&file_type);
+        let candidate_path = type_dir.join(&hashed_filename);
+        let (final_path, temp_file) = self
+            .open_unique_file(&candidate_path)
+            .await
+            .map_err(|e| format!("Failed allocating final target path: {e}"))?;
+        drop(temp_file);
+
+        let part_for_move = part_path.clone();
+        let final_for_move = final_path.clone();
+        let (final_bytes, sha256) = tokio::task::spawn_blocking(move || -> Result<(u64, String), String> {
+            use std::io::Read;
+            let mut src = std::fs::File::open(&part_for_move)
+                .map_err(|e| format!("Failed opening staged file for hashing: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = src
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed reading staged file: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                hasher.update(&buf[..n]);
+            }
+            drop(src);
+
+            if let Err(rename_err) = std::fs::rename(&part_for_move, &final_for_move) {
+                std::fs::copy(&part_for_move, &final_for_move).map_err(|copy_err| {
+                    format!("Failed finalizing staged file (rename: {rename_err}, copy: {copy_err})")
+                })?;
+                let _ = std::fs::remove_file(&part_for_move);
+            }
+
+            Ok((total, hex::encode(hasher.finalize())))
+        })
+        .await
+        .map_err(|e| format!("Chunk finalization task failed: {e}"))??;
+
+        self.total_uploaded_files.fetch_add(1, Ordering::Relaxed);
+        self.total_uploaded_bytes
+            .fetch_add(final_bytes, Ordering::Relaxed);
+
+        let relative = final_path
+            .strip_prefix(&self.root_dir)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| raw_filename.to_string());
+
+        Ok(ChunkStoreOutcome::Completed(StoredFileMeta {
+            original_name: raw_filename.to_string(),
+            stored_path: final_path.to_string_lossy().to_string(),
+            relative_path: relative,
+            client_ip: safe_ip,
+            session: safe_sesi,
+            file_type,
+            bytes: final_bytes,
+            sha256,
+        }))
     }
 
     async fn write_streaming(
