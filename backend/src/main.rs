@@ -7,7 +7,9 @@ use crate::attack::{
     AttackProbeRequest, AttackProbeResponse, AttackService, AttackTargetsRequest,
     AttackTargetsResponse,
 };
-use crate::flood::{AttackRunRequest, AttackRunResponse, FloodEngine};
+use crate::flood::{
+    AttackAssaultRequest, AttackAssaultResponse, AttackRunRequest, AttackRunResponse, FloodEngine,
+};
 use crate::merge::{
     MAX_PREVIEW_BYTES, MergeLinkAudit, MergeMode, MergeOptions, merge_files_blocking,
     truncate_utf8_preview,
@@ -388,6 +390,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/attack/targets", post(attack_targets_handler))
         .route("/api/attack/probe", post(attack_probe_handler))
         .route("/api/attack/run", post(attack_run_handler))
+        .route("/api/attack/assault", post(attack_assault_handler))
         .layer(DefaultBodyLimit::disable())
         .layer(cors)
         .with_state(state)
@@ -1234,6 +1237,26 @@ async fn attack_run_handler(
     Json(response)
 }
 
+async fn attack_assault_handler(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Json(req): Json<AttackAssaultRequest>,
+) -> Json<AttackAssaultResponse> {
+    let response = state.flood.assault(req).await;
+    info!(
+        client_ip = %client_ip,
+        url = %response.url,
+        status = %response.status,
+        cycles_run = response.cycles_run,
+        sent = response.sent,
+        bytes_sent = response.bytes_sent,
+        errors = response.errors,
+        shells = response.shells.len(),
+        "Attack assault finished"
+    );
+    Json(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1812,6 +1835,56 @@ mod tests {
         .await;
         assert_eq!(del_status, 200, "Delete failed: {del_body}");
         assert!(!temp_media.join(&renamed_csv_rel).exists());
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&temp_media).await;
+    }
+
+    #[tokio::test]
+    async fn attack_assault_route_rejects_loopback_targets() {
+        let temp_media = std::env::temp_dir().join(format!(
+            "jutak-assault-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = MediaStorage::new(temp_media.clone(), 16).await.unwrap();
+        let state = AppState {
+            storage,
+            attack: AttackService::new().unwrap(),
+            flood: FloodEngine::new().unwrap(),
+            max_concurrent_io: 16,
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let payload = serde_json::json!({
+            "url": "http://127.0.0.1:8080/",
+            "cycles": 2,
+            "stage_ms": 1000,
+            "concurrency": 4,
+            "include_raw": false,
+            "shell_hunt": false
+        })
+        .to_string();
+        let (status, _, body) = send_http_request_with_ip(
+            addr,
+            "POST",
+            "/api/attack/assault",
+            Some("203.0.113.55"),
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(status, 200, "Unexpected status: {body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["status"], "invalid");
+        assert_eq!(json["cycles_requested"], 2);
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&temp_media).await;
