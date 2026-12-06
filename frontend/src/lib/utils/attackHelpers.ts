@@ -649,6 +649,19 @@ export async function inspectAndPrepareFile(
 			: new TextDecoder('utf-8', { fatal: false }).decode(sampleBytes);
 
 	const analyzed = analyzeCsvJsonContent(analysisText, ext === 'csv' ? 'csv' : ext === 'json' ? 'json' : 'auto');
+	const trimmedStart = analysisText.trimStart();
+	const normalizedAnalysis: DataAnalysis =
+		previewTruncated &&
+		!analyzed.valid &&
+		analyzed.formatKind === 'json' &&
+		(trimmedStart.startsWith('{') || trimmedStart.startsWith('['))
+			? {
+					...analyzed,
+					valid: true,
+					formatLabel: 'JSON (PREVIEW)',
+					error: undefined
+				}
+			: analyzed;
 
 	return {
 		sha256,
@@ -657,7 +670,7 @@ export async function inspectAndPrepareFile(
 		previewTruncated,
 		hexPreview,
 		analysis: {
-			...analyzed,
+			...normalizedAnalysis,
 			inspected: true
 		}
 	};
