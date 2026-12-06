@@ -344,13 +344,32 @@
 					`${modeSummaryLabel}: ${summary.okCount}/${totalRuns} sukses · ${summary.sent.toLocaleString('id-ID')} paket`
 				);
 			} else {
-				error = `Semua ${totalRuns} eksekusi gagal dijalankan.`;
+				const firstReason = results.map(failureReason).find((r): r is string => Boolean(r));
+				error = firstReason
+					? `Semua ${totalRuns} eksekusi gagal: ${firstReason}`
+					: `Semua ${totalRuns} eksekusi gagal dijalankan.`;
 				notify('warning', 'ARSENAL GAGAL', error);
 			}
 		} finally {
 			running = false;
 			controller = null;
 		}
+	}
+
+	function failureReason(entry: TargetRunEntry): string | null {
+		if (entry.error) return entry.error;
+		const r = entry.result;
+		if (!r) return 'Eksekusi gagal tanpa detail dari server.';
+		if (r.error && r.error.trim()) return r.error.trim();
+		if (!r.ok) {
+			if (r.notes.length > 0) return r.notes.join(' · ');
+			const statuses = Object.entries(r.status_counts)
+				.map(([k, v]) => `${k}×${v}`)
+				.join(', ');
+			if (statuses) return `Target merespons gagal (${statuses}, ${r.errors} error).`;
+			return `Eksekusi gagal (${r.errors} error, ${r.sent} paket terkirim).`;
+		}
+		return null;
 	}
 
 	function stop() {
@@ -611,6 +630,7 @@
 
 				<ul class="target-results">
 					{#each results as entry (`${entry.mode}:${entry.url}`)}
+						{@const reason = failureReason(entry)}
 						<li class="target-result-item" class:bad={!entry.result?.ok}>
 							<div class="target-result-head mono">
 								<span class="target-result-url">
@@ -629,9 +649,10 @@
 									<strong class="bad">ERROR</strong>
 								{/if}
 							</div>
-							{#if entry.error}
-								<p class="result-note mono">{entry.error}</p>
-							{:else if entry.result?.notes.length}
+							{#if reason}
+								<p class="result-note result-error mono">Alasan: {reason}</p>
+							{/if}
+							{#if entry.result?.notes.length && (!reason || entry.result.notes.join(' · ') !== reason)}
 								{#each entry.result.notes as note}
 									<p class="result-note mono">{note}</p>
 								{/each}
@@ -884,6 +905,10 @@
 		font-size: 0.7rem;
 		color: var(--text-dim, #7d9bbd);
 		word-break: break-word;
+	}
+
+	.result-error {
+		color: #f87171;
 	}
 
 	.findings {
