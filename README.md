@@ -11,6 +11,15 @@ JUTAK Data Studio untuk preprocessing dataset CSV/JSON dan menyerang target yang
 - Setiap IP terisolasi: target, hasil, dan antrian hanya memakai file dari `media/<ip>/`.
 - Request aktif per IP diserialisasi di backend, sehingga tab/klien lain dengan IP yang sama tetap antri.
 
+### Hybrid Assault (Attack Queue)
+
+Antrian `/attack` bekerja **per link**: setiap target menerima seluruh vektor
+(UDP, SYN, ICMP, DNS amplification, Slowloris, HTTP GET/POST, recon) secara
+paralel dalam satu siklus, lalu di-probe. Bila target masih hidup, siklus
+diulang sampai batas `SIKLUS MAKS` atau target berhenti merespons (`LUMPUH`).
+Progress per record menampilkan siklus, jumlah vektor selesai, dan persentase.
+Preset **TANPA AMPUN** memakai 3 detik × 5 siklus × 64 concurrency tanpa jeda.
+
 ### Attack Arsenal (`POST /api/attack/run`)
 
 Panel **Attack Arsenal** di `/attack` menjalankan satu mode serangan ke target
