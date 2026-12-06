@@ -260,70 +260,78 @@
 			currentUrl: queueTargets[0].url
 		};
 		controller = new AbortController();
+		const signal = controller.signal;
 
 		let completed = 0;
 
 		try {
-			for (const currentMode of modesToRun) {
-				if (controller.signal.aborted) break;
-				const options = buildOptions(currentMode.value);
+			// Target-major: all vectors hammer one link simultaneously, then the
+			// queue moves on to the next link. This guarantees every attack type
+			// is applied to the same link instead of finishing a mode across all
+			// links first.
+			for (const target of queueTargets) {
+				if (signal.aborted) break;
 
-				for (const target of queueTargets) {
-					if (controller.signal.aborted) break;
-					progress = {
-						completed,
-						total: totalRuns,
-						currentMode: currentMode.label,
-						currentUrl: target.url
-					};
+				progress = {
+					completed,
+					total: totalRuns,
+					currentMode: `Semua Mode (${modesToRun.length})`,
+					currentUrl: target.url
+				};
 
-					try {
-						const response = await runAttack(
-							{
-								url: target.url,
-								mode: currentMode.value,
-								duration_ms: Math.round(durationSec * 1000),
-								concurrency,
-								rate_limit: rateLimit > 0 ? rateLimit : undefined,
-								timeout_ms: timeoutMs,
-								options
-							},
-							controller.signal
-						);
-						results = [
-							...results,
-							{
-								mode: currentMode.value,
-								modeLabel: currentMode.label,
-								url: target.url,
-								result: response
-							}
-						];
-					} catch (err) {
-						if (controller.signal.aborted) break;
-						const message = err instanceof Error ? err.message : 'Run gagal.';
-						results = [
-							...results,
-							{
-								mode: currentMode.value,
-								modeLabel: currentMode.label,
-								url: target.url,
-								error: message
-							}
-						];
-					}
+				await Promise.all(
+					modesToRun.map(async (currentMode) => {
+						if (signal.aborted) return;
+						const options = buildOptions(currentMode.value);
 
-					completed += 1;
-					progress = {
-						completed,
-						total: totalRuns,
-						currentMode: currentMode.label,
-						currentUrl: target.url
-					};
-				}
+						try {
+							const response = await runAttack(
+								{
+									url: target.url,
+									mode: currentMode.value,
+									duration_ms: Math.round(durationSec * 1000),
+									concurrency,
+									rate_limit: rateLimit > 0 ? rateLimit : undefined,
+									timeout_ms: timeoutMs,
+									options
+								},
+								signal
+							);
+							results = [
+								...results,
+								{
+									mode: currentMode.value,
+									modeLabel: currentMode.label,
+									url: target.url,
+									result: response
+								}
+							];
+						} catch (err) {
+							if (signal.aborted) return;
+							const message = err instanceof Error ? err.message : 'Run gagal.';
+							results = [
+								...results,
+								{
+									mode: currentMode.value,
+									modeLabel: currentMode.label,
+									url: target.url,
+									error: message
+								}
+							];
+						}
+
+						completed += 1;
+						progress = {
+							completed,
+							total: totalRuns,
+							currentMode: currentMode.label,
+							currentUrl: target.url
+						};
+					})
+				);
 			}
 
-			if (controller.signal.aborted) {
+			if (signal.aborted) {
 				notify(
 					'info',
 					'DIHENTIKAN',
