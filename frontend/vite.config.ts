@@ -71,6 +71,8 @@ function createApiProxy(): Record<string, string | ProxyOptions> {
 			target: backendTarget,
 			changeOrigin: true,
 			xfwd: true,
+			timeout: 600_000,
+			proxyTimeout: 600_000,
 			configure: (proxy) => {
 				const emitter = proxy as unknown as ProxyErrorEventTarget;
 				emitter.on?.('error', (err, _req, res) => {

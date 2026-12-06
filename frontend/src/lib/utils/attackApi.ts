@@ -119,6 +119,47 @@ export interface AttackRunResult {
 	error: string | null;
 }
 
+export interface AttackAssaultRequest {
+	url: string;
+	cycles?: number;
+	stage_ms?: number;
+	concurrency?: number;
+	timeout_ms?: number;
+	include_raw?: boolean;
+	shell_hunt?: boolean;
+	hold_ms?: number;
+	budget_ms?: number;
+}
+
+export interface AttackStageFailure {
+	stage: string;
+	reason: string;
+}
+
+export interface AttackAssaultResult {
+	ok: boolean;
+	url: string;
+	status: 'down' | 'alive' | 'blocked' | 'invalid' | 'failed' | string;
+	target_ip: string | null;
+	target_port: number;
+	cycles_run: number;
+	cycles_requested: number;
+	vectors: number;
+	duration_ms: number;
+	sent: number;
+	bytes_sent: number;
+	bytes_received: number;
+	errors: number;
+	status_counts: Record<string, number>;
+	findings: ReconFinding[];
+	shells: string[];
+	stage_failures: AttackStageFailure[];
+	notes: string[];
+	last_status: number | null;
+	last_error: string | null;
+	error: string | null;
+}
+
 export interface AttackTargetsRequest {
 	session?: string;
 	include_merged?: boolean;
@@ -200,6 +241,22 @@ export async function runAttack(
 		throw new Error(await readApiError(res, 'Attack run failed'));
 	}
 	return (await res.json()) as AttackRunResult;
+}
+
+export async function runAssault(
+	request: AttackAssaultRequest,
+	signal?: AbortSignal
+): Promise<AttackAssaultResult> {
+	const res = await fetch('/api/attack/assault', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(request),
+		signal
+	});
+	if (!res.ok) {
+		throw new Error(await readApiError(res, 'Attack assault failed'));
+	}
+	return (await res.json()) as AttackAssaultResult;
 }
 
 export function verdictFromProbe(result: AttackProbeResult): AttackVerdict {
