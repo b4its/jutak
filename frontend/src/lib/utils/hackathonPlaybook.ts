@@ -10,6 +10,7 @@ import {
 export const CLAIMS_JSON_MAX_BYTES = 64 * 1024;
 export const CLAIMS_MAX_ITEMS = 40;
 export const DOSSIER_PDF_MAX_BYTES = 25 * 1024 * 1024;
+export const BASIC_INFO_MAX_POINTS = 8;
 export const CLUSTER_MAX_POINTS = 20;
 export const MAX_UPDATES_PER_SEED = 5;
 export const SUBMIT_COOLDOWN_SECONDS = 300;
@@ -24,13 +25,26 @@ export const DEFAULT_AI_USED_STRING =
 export interface HackathonItemSpec {
 	code: string;
 	points: number;
-	evalClass: 'AUTO' | 'SEMI';
-	category: 'core' | 'mirror' | 'payment' | 'ads' | 'report';
+	evalClass: 'AUTO' | 'SEMI' | 'JURI';
+	category: 'core' | 'mirror' | 'legal' | 'payment' | 'ads' | 'report';
 	defaultPage: number;
 	requiresRefId?: boolean;
 	description: string;
 	evidenceChecklist: string;
 }
+
+const BASIC_INFO_CAP_CODES = new Set([
+	'EVID_BASIC',
+	'EVID_ACTIVE',
+	'EVID_KEYWORD',
+	'EVID_FINGERPRINT',
+	'LINK_ALT',
+	'LEGAL_CLAIM',
+	'ADS_NETWORK',
+	'ADS_REDIRECT',
+	'ADS_AUDIT',
+	'ADS_STORE'
+]);
 
 export const HACKATHON_303_ITEMS: HackathonItemSpec[] = [
 	{
@@ -38,52 +52,169 @@ export const HACKATHON_303_ITEMS: HackathonItemSpec[] = [
 		points: 1,
 		evalClass: 'AUTO',
 		category: 'core',
-		defaultPage: 2,
+		defaultPage: 3,
 		description: 'Domain aktif, screenshot ber-timestamp, ringkasan bukti operasi',
 		evidenceChecklist: 'Tulis URL aktif, waktu cek ISO/WIB, judul situs & kata kunci judol sebagai teks.'
+	},
+	{
+		code: 'EVID_ACTIVE',
+		points: 1,
+		evalClass: 'AUTO',
+		category: 'core',
+		defaultPage: 3,
+		description: 'Bukti aktif saat diperiksa: header HTTP, IP, ASN, DNS, WHOIS, permalink arsip',
+		evidenceChecklist: 'Tulis output curl -sSI, dig A/NS, WHOIS, ASN, dan permalink urlscan.io sebagai teks.'
+	},
+	{
+		code: 'EVID_KEYWORD',
+		points: 1,
+		evalClass: 'AUTO',
+		category: 'core',
+		defaultPage: 3,
+		description: 'Elemen judol: kata kunci promosi, tabel RTP, deposit/WD, bonus, pasaran',
+		evidenceChecklist: 'Tulis kata kunci promosi, daftar provider RTP, nominal min deposit/WD, dan pasaran.'
+	},
+	{
+		code: 'EVID_FINGERPRINT',
+		points: 1,
+		evalClass: 'AUTO',
+		category: 'core',
+		defaultPage: 3,
+		description: 'Framework, tema/vendor, hosting, registrar, CDN teridentifikasi',
+		evidenceChecklist: 'Tulis fingerprint framework/tema, registrar, CDN/nameserver, atau origin IP.'
 	},
 	{
 		code: 'LINK_ALT',
 		points: 2,
 		evalClass: 'AUTO',
 		category: 'mirror',
-		defaultPage: 3,
-		description: 'Halaman link alternatif dengan minimal 2 mirror',
+		defaultPage: 4,
+		description: 'Halaman link alternatif dengan minimal 2 mirror aktif',
 		evidenceChecklist: 'Cantumkan minimal 2 domain/URL mirror aktif yang ditautkan dari situs.'
 	},
 	{
-		code: 'KLASTER_SEED2',
+		code: 'KLASTER_SIG1',
+		points: 1,
+		evalClass: 'AUTO',
+		category: 'mirror',
+		defaultPage: 4,
+		description: 'Satu sinyal klaster (favicon mmh3, tracker, cert, APK, infra, pola seri)',
+		evidenceChecklist: 'Sebutkan sinyal keterkaitan klaster secara spesifik dalam bentuk teks.'
+	},
+	{
+		code: 'KLASTER_SIG2',
 		points: 2,
 		evalClass: 'AUTO',
 		category: 'mirror',
-		defaultPage: 3,
-		description: 'Minimal 2 seed dari 2 kelas sinyal independen',
-		evidenceChecklist: 'Sebutkan minimal 2 domain klaster beserta 2 kelas sinyal berbeda (mis. WHOIS + konten).'
+		defaultPage: 4,
+		description: 'Minimal 2 sinyal dari 2 kelas independen (konten/pelacak, sertifikat, infra)',
+		evidenceChecklist: 'Sebutkan minimal 2 kelas sinyal independen berbeda (mis. favicon/tracker + SAN/origin IP).'
 	},
 	{
 		code: 'KLASTER_3',
 		points: 3,
 		evalClass: 'AUTO',
 		category: 'mirror',
-		defaultPage: 3,
-		description: 'Minimal 3 domain dengan 2 kelas sinyal, dedup rapi',
+		defaultPage: 4,
+		description: 'Minimal 3 domain dengan 2 kelas sinyal, terdeduplikasi rapi',
 		evidenceChecklist: 'Daftar 3+ domain terdeduplikasi beserta bukti keterkaitan jaringan/operator.'
 	},
 	{
+		code: 'KLASTER_10',
+		points: 3,
+		evalClass: 'AUTO',
+		category: 'mirror',
+		defaultPage: 4,
+		description: 'Minimal 10 domain terverifikasi dalam satu klaster',
+		evidenceChecklist: 'Tabel 10+ domain terverifikasi beserta hash favicon, tracker ID, dan kelas sinyal.'
+	},
+	{
+		code: 'KLASTER_DOSSIER',
+		points: 3,
+		evalClass: 'SEMI',
+		category: 'mirror',
+		defaultPage: 4,
+		description: 'Timeline rotasi domain, peta jaringan, arsip lengkap',
+		evidenceChecklist: 'Dokumentasikan timeline rotasi domain, relasi SAN/NS/IP, dan arsip urlscan.'
+	},
+	{
+		code: 'LEGAL_CLAIM',
+		points: 2,
+		evalClass: 'AUTO',
+		category: 'legal',
+		defaultPage: 7,
+		description: 'Klaim lisensi, ToS, badge 18+, kontak resmi pada situs',
+		evidenceChecklist: 'Tulis kutipan klaim lisensi (mis. PAGCOR), badge 18+, URL /terms, dan entitas.'
+	},
+	{
+		code: 'LEGAL_INCONSISTENT',
+		points: 3,
+		evalClass: 'SEMI',
+		category: 'legal',
+		defaultPage: 7,
+		description: 'Inkonsistensi klaim terbukti (lisensi palsu, entitas/alamat fiktif)',
+		evidenceChecklist: 'Jelaskan bukti verifikasi bahwa nomor lisensi tidak ada / tidak cocok di daftar resmi.'
+	},
+	{
+		code: 'ADS_NETWORK',
+		points: 3,
+		evalClass: 'AUTO',
+		category: 'ads',
+		defaultPage: 6,
+		description: 'Ad network, AdSense (ca-pub-*), atau Meta Ad teridentifikasi',
+		evidenceChecklist: 'Tulis teks: ID iklan / publisher ID / tag script atau URL sumber iklan.'
+	},
+	{
+		code: 'ADS_REDIRECT',
+		points: 3,
+		evalClass: 'AUTO',
+		category: 'ads',
+		defaultPage: 6,
+		description: 'Rantai redirect iklan ke domain mirror (maks 5 hop)',
+		evidenceChecklist: 'Tulis rantai hop HTTP Location (hop 1 -> hop N <= 5) beserta HTTP status & clickid.'
+	},
+	{
+		code: 'ADS_AUDIT',
+		points: 3,
+		evalClass: 'AUTO',
+		category: 'ads',
+		defaultPage: 6,
+		description: 'Audit pelacak lengkap: GA, GTM, Meta Pixel, affiliate, sponsored',
+		evidenceChecklist: 'Tulis ID GA (G-*), GTM (GTM-*), Meta Pixel, parameter ?ref=/?clickid=, rel=sponsored.'
+	},
+	{
+		code: 'ADS_STORE',
+		points: 3,
+		evalClass: 'AUTO',
+		category: 'ads',
+		defaultPage: 6,
+		description: 'APK atau Google Play Store listing teridentifikasi',
+		evidenceChecklist: 'Tulis package name APK (mis. com.xxx.app), link unduh/Play Store, dan SHA-256 cert.'
+	},
+	{
 		code: 'PAY_BANK',
-		points: 4,
+		points: 8,
 		evalClass: 'SEMI',
 		category: 'payment',
-		defaultPage: 4,
-		description: 'Rekening bank deposit: nama bank, nomor rekening, nama pemilik',
+		defaultPage: 5,
+		description: 'Rekening bank deposit: nama bank, nomor rekening, nama pemilik terpampang',
 		evidenceChecklist: 'Tulis teks: nama bank, nomor rekening deposit, nama pemilik rekening (bukan PII korban).'
 	},
 	{
-		code: 'PAY_QRIS',
-		points: 4,
+		code: 'PAY_EWALLET',
+		points: 8,
 		evalClass: 'SEMI',
 		category: 'payment',
-		defaultPage: 4,
+		defaultPage: 5,
+		description: 'E-wallet deposit (DANA/OVO/GoPay) dan nama terpampang di halaman deposit',
+		evidenceChecklist: 'Tulis teks: provider e-wallet, nomor bisnis/tujuan, dan nama akun yang tampil.'
+	},
+	{
+		code: 'PAY_QRIS',
+		points: 8,
+		evalClass: 'SEMI',
+		category: 'payment',
+		defaultPage: 5,
 		description: 'QRIS merchant atau NMID terpampang di halaman deposit',
 		evidenceChecklist: 'Tulis teks: nama merchant QRIS, kode NMID / payload string QRIS.'
 	},
@@ -92,37 +223,102 @@ export const HACKATHON_303_ITEMS: HackathonItemSpec[] = [
 		points: 4,
 		evalClass: 'AUTO',
 		category: 'payment',
-		defaultPage: 4,
-		description: 'Virtual Account menandakan integrasi payment gateway',
-		evidenceChecklist: 'Tulis teks: bank VA, prefix/nomor VA, dan domain/gateway endpoint.'
+		defaultPage: 5,
+		description: 'Prefix Virtual Account menandakan integrasi payment gateway',
+		evidenceChecklist: 'Tulis teks: bank VA, prefix/nomor VA, dan indikasi payment gateway aggregator.'
 	},
 	{
-		code: 'AD_NETWORK',
-		points: 3,
-		evalClass: 'AUTO',
-		category: 'ads',
+		code: 'PAY_MAP',
+		points: 4,
+		evalClass: 'SEMI',
+		category: 'payment',
 		defaultPage: 5,
-		description: 'Ad network, AdSense, atau Meta Ad ID teridentifikasi',
-		evidenceChecklist: 'Tulis teks: ID iklan / publisher ID / tag script atau URL sumber iklan.'
+		description: 'Peta pembayaran lengkap: instrumen, PG, minimum deposit, jam operasional',
+		evidenceChecklist: 'Rangkum seluruh instrumen, prefix/PG, nominal minimal deposit, dan mata uang.'
 	},
 	{
-		code: 'AD_REDIRECT',
-		points: 3,
-		evalClass: 'AUTO',
-		category: 'ads',
+		code: 'PAY_DOSSIER',
+		points: 4,
+		evalClass: 'JURI',
+		category: 'payment',
 		defaultPage: 5,
-		description: 'Rantai redirect iklan ke domain mirror (maks 5 hop)',
-		evidenceChecklist: 'Tulis rantai hop HTTP Location (hop 1 -> hop N <= 5) beserta HTTP status code.'
+		description: 'Paket bukti pembayaran siap kirim ke payment gateway atau bank',
+		evidenceChecklist: 'Susun paket bukti rekening/VA/NMID terstruktur lengkap dengan timestamp & URL.'
 	},
 	{
 		code: 'ACT_TICKET',
-		points: 2,
+		points: 3,
 		evalClass: 'SEMI',
 		category: 'report',
-		defaultPage: 6,
+		defaultPage: 7,
 		requiresRefId: true,
 		description: 'Laporan abuse terkirim beserta nomor tiket (ref_id wajib)',
 		evidenceChecklist: 'Wajib sertakan ref_id (mis. HS-2291-XYZ), tujuan registrar/host, & timestamp kirim.'
+	},
+	{
+		code: 'ACT_ADUAN',
+		points: 3,
+		evalClass: 'SEMI',
+		category: 'report',
+		defaultPage: 7,
+		requiresRefId: true,
+		description: 'Aduan Komdigi/TrustPositif terkirim, punya nomor aduan (ref_id wajib)',
+		evidenceChecklist: 'Wajib sertakan ref_id nomor aduan Komdigi/TrustPositif dan timestamp kirim.'
+	},
+	{
+		code: 'ACT_ACK',
+		points: 4,
+		evalClass: 'SEMI',
+		category: 'report',
+		defaultPage: 7,
+		requiresRefId: true,
+		description: 'Abuse desk membalas resmi (ref_id wajib)',
+		evidenceChecklist: 'Sertakan ref_id dan kutipan/screenshot balasan resmi dari abuse desk.'
+	},
+	{
+		code: 'ACT_AD',
+		points: 5,
+		evalClass: 'JURI',
+		category: 'report',
+		defaultPage: 8,
+		description: 'Iklan dicabut, app di-remove dari store, atau PG di-suspend',
+		evidenceChecklist: 'Sertakan bukti status sebelum & sesudah pencabutan iklan/app/PG.'
+	},
+	{
+		code: 'ACT_NXDOMAIN',
+		points: 5,
+		evalClass: 'AUTO',
+		category: 'report',
+		defaultPage: 8,
+		description: 'Domain menjadi NXDOMAIN atau 5xx permanen setelah tindakan',
+		evidenceChecklist: 'Sertakan output dig/curl terbaru yang menunjukkan NXDOMAIN atau 5xx permanen.'
+	},
+	{
+		code: 'ACT_BLOCK',
+		points: 5,
+		evalClass: 'AUTO',
+		category: 'report',
+		defaultPage: 8,
+		description: 'Blokir terverifikasi dari jejaring Indonesia (TrustPositif/ISP)',
+		evidenceChecklist: 'Sertakan bukti resolusi/blokir DNS dari jaringan Indonesia.'
+	},
+	{
+		code: 'ACT_MULTIRAIL',
+		points: 5,
+		evalClass: 'SEMI',
+		category: 'report',
+		defaultPage: 7,
+		description: 'Minimal 2 jalur tindakan aktif sekaligus (mis. host + registrar + Komdigi)',
+		evidenceChecklist: 'Dokumentasikan minimal 2 jalur pelaporan aktif dengan masing-masing ref_id.'
+	},
+	{
+		code: 'ACT_FULL',
+		points: 5,
+		evalClass: 'JURI',
+		category: 'report',
+		defaultPage: 8,
+		description: 'Klaster >=10 + payment rail + >=2 takedown + dossier reproducible',
+		evidenceChecklist: 'Pastikan seluruh komponen (klaster >=10, payment, >=2 takedown, dossier lengkap) terpenuhi.'
 	}
 ];
 
@@ -157,7 +353,7 @@ export interface IgnoredClaimReason {
 export interface EvaluatedClaimRow {
 	itemCode: string;
 	points: number;
-	evalClass: 'AUTO' | 'SEMI';
+	evalClass: 'AUTO' | 'SEMI' | 'JURI';
 	evidencePage: number;
 	refId?: string;
 	description: string;
@@ -401,7 +597,7 @@ export function validateHackathonClaimsJson(
 			ignoredItems.push({
 				index: i,
 				itemCode: code,
-				reason: '`ACT_TICKET` wajib menyertakan `ref_id` (nomor tiket laporan).'
+				reason: `\`${code}\` wajib menyertakan \`ref_id\` (nomor tiket/aduan/balasan).`
 			});
 			continue;
 		}
@@ -416,18 +612,48 @@ export function validateHackathonClaimsJson(
 		});
 	}
 
+	const hasAutoValid = acceptedClaims.some((c) => c.evalClass === 'AUTO');
+	const hasPoint1To4Valid = acceptedClaims.some((c) => c.points >= 1 && c.points <= 4);
+
+	let basicInfoSum = 0;
+	let clusterOnlySum = 0;
+	let paymentSum = 0;
+	let actMax = 0;
+
+	for (const c of acceptedClaims) {
+		if (c.points === 5 && !hasPoint1To4Valid) continue;
+		if (c.evalClass === 'JURI' && !hasAutoValid) continue;
+
+		const spec = ITEM_BY_CODE.get(c.itemCode);
+		if (!spec) continue;
+
+		if (BASIC_INFO_CAP_CODES.has(c.itemCode)) {
+			basicInfoSum += c.points;
+		} else if (spec.category === 'payment') {
+			paymentSum += c.points;
+		} else if (spec.category === 'report') {
+			actMax = Math.max(actMax, c.points);
+		} else {
+			clusterOnlySum += c.points;
+		}
+	}
+
+	const cappedBasicInfo = Math.min(BASIC_INFO_MAX_POINTS, basicInfoSum);
 	const rawPoints = acceptedClaims.reduce((sum, c) => sum + c.points, 0);
 	const paymentMax = acceptedClaims
 		.filter((c) => ITEM_BY_CODE.get(c.itemCode)?.category === 'payment')
 		.reduce((mx, c) => Math.max(mx, c.points), 0);
-	const nonPaymentSum = acceptedClaims
-		.filter((c) => ITEM_BY_CODE.get(c.itemCode)?.category !== 'payment')
-		.reduce((sum, c) => sum + c.points, 0);
-	const paymentBestOnlyPoints = hasDeepseekAi ? nonPaymentSum + paymentMax : 0;
+	const paymentBestOnlyPoints = hasDeepseekAi
+		? Math.min(CLUSTER_MAX_POINTS, cappedBasicInfo + clusterOnlySum) + paymentMax + actMax
+		: 0;
 
-	const effectiveBase = hasDeepseekAi ? rawPoints : 0;
-	const effectiveClusterPoints = Math.min(CLUSTER_MAX_POINTS, effectiveBase);
-	const clusterCapCut = Math.max(0, effectiveBase - effectiveClusterPoints);
+	// HowToWin.md: satu klaster maks 20 poin, KECUALI PAY_* dan ACT_* dihitung di luar batas itu.
+	const nonExemptCapped = Math.min(CLUSTER_MAX_POINTS, cappedBasicInfo + clusterOnlySum);
+	const effectiveClusterPoints = hasDeepseekAi ? nonExemptCapped + paymentSum + actMax : 0;
+	const clusterCapCut = Math.max(
+		0,
+		(hasDeepseekAi ? rawPoints : 0) - effectiveClusterPoints
+	);
 
 	return {
 		jsonValid: true,
@@ -809,15 +1035,20 @@ export function extractUniquePlaybookCandidates(
 		const upperSig = signalsText.toUpperCase();
 		if (upperSig.includes('LINK_ALT') || upperSig.includes('MIRROR')) inferredClaims.add('LINK_ALT');
 		if (upperSig.includes('KLASTER') || upperSig.includes('CLUSTER')) {
-			inferredClaims.add('KLASTER_SEED2');
+			inferredClaims.add('KLASTER_SIG2');
 			inferredClaims.add('KLASTER_3');
 		}
 		if (upperSig.includes('PAY_BANK') || upperSig.includes('REKENING') || upperSig.includes('BCA') || upperSig.includes('BRI') || upperSig.includes('MANDIRI')) {
 			inferredClaims.add('PAY_BANK');
 		}
+		if (upperSig.includes('EWALLET') || upperSig.includes('DANA') || upperSig.includes('OVO') || upperSig.includes('GOPAY')) {
+			inferredClaims.add('PAY_EWALLET');
+		}
 		if (upperSig.includes('QRIS') || upperSig.includes('NMID')) inferredClaims.add('PAY_QRIS');
 		if (upperSig.includes('PAY_VA') || upperSig.includes('VIRTUAL ACCOUNT')) inferredClaims.add('PAY_VA');
-		if (upperSig.includes('AD_NETWORK') || upperSig.includes('ADS')) inferredClaims.add('AD_NETWORK');
+		if (upperSig.includes('ADS_NETWORK') || upperSig.includes('AD_NETWORK') || upperSig.includes('ADS')) {
+			inferredClaims.add('ADS_NETWORK');
+		}
 
 		const clusterRaw = (fieldsMap['seed_domain'] ?? fieldsMap['seed_domain_dugaan'] ?? '').trim();
 		const clusters: string[] = [];

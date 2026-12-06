@@ -6,7 +6,9 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
-    # Raw sockets for ICMP/SYN/DNS amplification. Layer 7 + UDP work without it.
+    # Raw sockets for ICMP/SYN/DNS amplification. The capability alone is not
+    # consent: the backend also requires JUTAK_ALLOW_RAW_SOCKET=1 and a target
+    # in JUTAK_RAW_SOCKET_ALLOWLIST. Layer 7 + UDP work without it.
     cap_add:
       - NET_RAW
     ports:
@@ -15,6 +17,8 @@ services:
       JUTAK_PORT: 8080
       JUTAK_MEDIA_DIR: /app/media
       JUTAK_MAX_IO: ${JUTAK_MAX_IO:-128}
+      JUTAK_ALLOW_RAW_SOCKET: ${JUTAK_ALLOW_RAW_SOCKET:-0}
+      JUTAK_RAW_SOCKET_ALLOWLIST: ${JUTAK_RAW_SOCKET_ALLOWLIST:-}
       RUST_LOG: ${RUST_LOG:-backend=info,tower_http=warn}
     volumes:
       - ./media:/app/media

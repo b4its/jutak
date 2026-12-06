@@ -586,7 +586,7 @@
 		{#if needsRaw}
 			<div class="linear-note mono">
 				<CyberIcon name="alert" size={12} />
-				<span>Mode ini butuh raw socket (CAP_NET_RAW). Bila container non-root, aktifkan cap_add: NET_RAW.</span>
+				<span>Mode ini memakai raw socket. Backend menolaknya kecuali JUTAK_ALLOW_RAW_SOCKET=1, target ada di JUTAK_RAW_SOCKET_ALLOWLIST, dan container punya CAP_NET_RAW.</span>
 			</div>
 		{/if}
 

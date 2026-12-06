@@ -14,9 +14,10 @@ JUTAK Data Studio untuk preprocessing dataset CSV/JSON dan menyerang target yang
 ### Hybrid Assault (Attack Queue)
 
 Antrian `/attack` bekerja **per link** dan seluruh siklus serangan dijalankan
-oleh backend melalui `POST /api/attack/assault`. Setiap target menerima seluruh
-vektor (UDP, SYN, ICMP, DNS amplification, TCP connect, TLS handshake,
-Slowloris, HTTP GET/POST) secara paralel dalam satu siklus, lalu di-probe.
+oleh backend melalui `POST /api/attack/assault`. Setiap target menerima vektor
+non-raw (UDP, TCP connect, TLS handshake, Slowloris, HTTP GET/POST) secara
+paralel dalam satu siklus, lalu di-probe. Vektor raw (SYN, ICMP, DNS
+amplification) hanya ikut bila policy raw socket mengizinkan target tersebut.
 
 Bila target masih hidup, beban **dieskalasi** tiap siklus (durasi dan
 concurrency naik hingga 15 detik dan 128 worker/vektor). Assault berhenti saat
@@ -77,9 +78,13 @@ Catatan:
 
 - Layer 7, `udp_flood`, `tcp_connect_flood`, dan `tls_flood` berjalan tanpa hak
   istimewa. `icmp_flood`, `syn_flood`, dan `dns_amplification` memakai raw
-  socket sehingga butuh `CAP_NET_RAW` (compose sudah menambahkan
-  `cap_add: NET_RAW`; bila container tetap non-root tanpa ambient capability,
-  mode ini akan melaporkan error dan tidak memblokir mode lain).
+  socket dan **ditolak secara default**. Untuk target berizin, set
+  `JUTAK_ALLOW_RAW_SOCKET=1`, daftarkan target di
+  `JUTAK_RAW_SOCKET_ALLOWLIST`, lalu pastikan container punya `CAP_NET_RAW`.
+  Tanpa policy tersebut backend mengembalikan `raw_socket_blocked`; mode lain
+  tetap berjalan.
+- Raw socket memungkinkan source IP spoofing. Jangan arahkan ke sistem publik
+  tanpa izin tertulis; gunakan hanya pada target yang diizinkan.
 - `recon` tidak pernah menulis/menghapus data: hanya probe `'`, cek file umum,
   dan `../../../../etc/passwd`. Tidak ada `DROP TABLE` otomatis.
 - `shell_hunt` adalah satu-satunya mode yang **menulis**: ia mengunggah file
