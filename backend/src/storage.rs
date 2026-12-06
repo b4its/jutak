@@ -598,6 +598,7 @@ impl MediaStorage {
         Ok(cleaned)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn store_upload_chunk(
         &self,
         client_ip: &str,
