@@ -32,6 +32,11 @@
 	type QueueFilter = 'all' | 'queued' | 'running' | 'success' | 'blocked' | 'failed' | 'down';
 	type LogLevel = 'SYS' | 'SCAN' | 'QUEUE' | 'HIT' | 'WARN' | 'ERR';
 
+	interface HybridStageFailure {
+		stage: string;
+		reason: string;
+	}
+
 	interface HybridSummary {
 		sent: number;
 		bytes_sent: number;
@@ -40,6 +45,7 @@
 		stages: number;
 		cycles: number;
 		findings: number;
+		stageFailures?: HybridStageFailure[];
 	}
 
 	interface AttackQueueItem extends AttackTargetInfo {
@@ -451,7 +457,8 @@
 			errors: 0,
 			stages: 0,
 			cycles: 0,
-			findings: 0
+			findings: 0,
+			stageFailures: []
 		};
 		let finalProbe: AttackProbeResult | null = null;
 		let targetDown = false;
@@ -528,8 +535,29 @@
 							summary.findings += outcome.result.findings.filter(
 								(finding) => finding.severity === 'warn'
 							).length;
+							if (!outcome.result.ok) {
+								const reason =
+									outcome.result.error?.trim() ||
+									outcome.result.notes.join(' · ').trim() ||
+									`Stage gagal (${outcome.result.errors} error)`;
+								if ((summary.stageFailures?.length ?? 0) < 12) {
+									summary.stageFailures = [
+										...(summary.stageFailures ?? []),
+										{ stage: outcome.stage.label, reason }
+									];
+								}
+								pushLog('WARN', `[${outcome.stage.label}] gagal pada ${item.url}: ${reason}`);
+							}
 						} else {
 							summary.errors++;
+							const reason = outcome.error || 'Stage gagal tanpa respons';
+							if ((summary.stageFailures?.length ?? 0) < 12) {
+								summary.stageFailures = [
+									...(summary.stageFailures ?? []),
+									{ stage: outcome.stage.label, reason }
+								];
+							}
+							pushLog('WARN', `[${outcome.stage.label}] error pada ${item.url}: ${reason}`);
 						}
 					}
 					summary.cycles = cycle;
@@ -575,6 +603,16 @@
 					: 'failed';
 			const finishedAt = new Date().toISOString();
 
+			const probeReason =
+				finalProbe?.error?.trim() ||
+				(finalProbe && !finalProbe.ok
+					? finalProbe.error_kind
+						? `Probe gagal (${finalProbe.error_kind})`
+						: 'Target gagal merespons probe'
+					: finalProbe && finalProbe.status && finalProbe.status >= 400
+						? `HTTP ${finalProbe.status}${finalProbe.status_text ? ` ${finalProbe.status_text}` : ''}`
+						: undefined);
+
 			const updated: AttackQueueItem = {
 				...item,
 				status,
@@ -584,7 +622,7 @@
 				finishedAt,
 				stage: undefined,
 				hybrid: hybridEnabled ? summary : undefined,
-				error: finalProbe?.error ?? undefined
+				error: probeReason
 			};
 			patchItem(id, updated);
 			recordResult(updated);
@@ -1323,6 +1361,11 @@
 									{:else}
 										<span>Belum diserang</span>
 									{/if}
+									{#if (item.result || item.status === 'down') && (item.error || item.result?.error)}
+										<span class="status-failed" title={item.error ?? item.result?.error ?? ''}>
+											· Alasan: {(item.error ?? item.result?.error ?? '').slice(0, 190)}
+										</span>
+									{/if}
 									{#if item.hybrid}
 										<span class="hybrid-summary">
 											· {item.hybrid.stages} vektor · {item.hybrid.cycles} siklus ·
@@ -1348,6 +1391,15 @@
 									</a>
 								</div>
 							</div>
+							{#if item.hybrid?.stageFailures && item.hybrid.stageFailures.length > 0}
+								<div class="stage-failures mono">
+									{#each item.hybrid.stageFailures as sf, sfIdx (`${item.id}-sf-${sfIdx}`)}
+										<span class="stage-failure-chip" title={sf.reason}>
+											<strong>[{sf.stage}]</strong> {sf.reason}
+										</span>
+									{/each}
+								</div>
+							{/if}
 						</article>
 					{/each}
 				</div>
@@ -2037,6 +2089,22 @@
 		color: var(--text-dim);
 		display: inline-flex;
 		flex-wrap: wrap;
+	}
+
+	.stage-failures {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+		margin-top: 0.35rem;
+	}
+
+	.stage-failure-chip {
+		font-size: 0.68rem;
+		color: #fca5a5;
+		background: rgba(248, 113, 113, 0.08);
+		border: 1px solid rgba(248, 113, 113, 0.28);
+		padding: 0.14rem 0.42rem;
+		word-break: break-word;
 	}
 
 	.stage-line {
